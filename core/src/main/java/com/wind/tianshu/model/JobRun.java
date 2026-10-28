@@ -1,0 +1,30 @@
+package com.wind.tianshu.model;
+
+import com.wind.tianshu.enums.JobRunState;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
+import java.time.Instant;
+
+/**
+ * 一轮逻辑运行的不可变查询视图；受理成功仅表示持久化意图。
+ *
+ * @param runId 受理时生成的运行标识
+ * @param jobKey 所属任务
+ * @param definitionVersion 受理时冻结的定义版本
+ * @param handlerKey 冻结的业务处理能力
+ * @param parameters 冻结的任务级参数
+ * @param executionPolicy 冻结的执行参数，重试不读取最新定义
+ * @param triggerId 任务作用域内的触发去重身份；人工请求与计划触发须区分命名空间
+ * @param scheduledAt 原计划时间，使用 UTC 时间点，不随实际开始时间改变
+ * @param acceptedAt 本轮受理时间，整轮运行期限从此计算，不从历史计划时间计算
+ * @param state 运行状态
+ * @param cancelRequestedAt 取消请求的接受时间；不表示已经停止
+ * @param version 存储生成的运行版本，供并发条件更新
+ *
+ * @author wuxp
+ * @since 2026-10-13
+ */
+@NullMarked
+public record JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy, String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version) {
+}

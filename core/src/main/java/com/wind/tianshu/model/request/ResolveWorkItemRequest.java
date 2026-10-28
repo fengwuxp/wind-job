@@ -1,0 +1,22 @@
+package com.wind.tianshu.model.request;
+
+import com.wind.tianshu.enums.WorkItemResolutionAction;
+import org.jspecify.annotations.NullMarked;
+
+/**
+ * 对待核实工作的有依据处置；保留原尝试历史，不重置预算，不突破运行停止条件。
+ *
+ * @param workItemId 待核实工作
+ * @param expectedVersion 本次判断所依据的工作版本
+ * @param requestId 本次处置请求身份，相同请求可幂等重放
+ * @param action 明确的处置动作
+ * @param reason 处置原因
+ * @param evidence 核实或放弃所依据的记录引用，不直接携带敏感正文
+ * @param operatorId 由可信调用边界确认的操作人，不能据此字段授予权限
+ *
+ * @author wuxp
+ * @since 2026-10-13
+ */
+@NullMarked
+public record ResolveWorkItemRequest(String workItemId, long expectedVersion, String requestId, WorkItemResolutionAction action, String reason, String evidence, String operatorId) {
+}
