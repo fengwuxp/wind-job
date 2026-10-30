@@ -22,6 +22,8 @@
     </properties>
     <modules>
         <module>core</module>
+        <module>client</module>
+        <module>server</module>
         <module>tests</module>
     </modules>
 </project>
