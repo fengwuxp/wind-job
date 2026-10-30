@@ -16,6 +16,10 @@
 
     <dependencies>
         <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
             <groupId>com.wind.tianshu</groupId>
             <artifactId>wind-tianshu-core</artifactId>
             <version>${project.version}</version>
