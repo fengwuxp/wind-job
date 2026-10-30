@@ -1,6 +1,5 @@
 package com.wind.tianshu.spi.model;
 
-import com.wind.tianshu.model.JobContext;
 import org.jspecify.annotations.NullMarked;
 
 import java.time.Instant;
@@ -18,5 +17,5 @@ import java.time.Instant;
  * @since 2026-10-13
  */
 @NullMarked
-public record ExecutionAssignment(JobContext context, String handlerKey, String parameters, Instant leaseExpiresAt, Instant deadlineAt) {
+public record ExecutionAssignment(WorkContext context, String handlerKey, String parameters, Instant leaseExpiresAt, Instant deadlineAt) {
 }

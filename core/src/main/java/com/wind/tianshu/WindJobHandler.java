@@ -1,6 +1,5 @@
 package com.wind.tianshu;
 
-import com.wind.tianshu.model.JobContext;
 import org.jspecify.annotations.NullMarked;
 
 /**
@@ -13,15 +12,15 @@ import org.jspecify.annotations.NullMarked;
  */
 @NullMarked
 @FunctionalInterface
-public interface JobHandler<P> {
+public interface WindJobHandler<P> {
 
     /**
      * 同步完成一个工作单元；异步操作必须在返回前确认结束。
      * 正常返回表示工作完成，抛异常不证明业务副作用未发生；框架不承诺外部操作恰好一次。
      *
      * @param parameters 本工作单元的业务输入
-     * @param context 本次执行事实
+     * @param execution 本次执行事实与协作控制
      * @throws Exception 业务未正常完成；Worker 根据明确契约保留失败或结果未确认的事实
      */
-    void execute(P parameters, JobContext context) throws Exception;
+    void execute(P parameters, WindJobExecution execution) throws Exception;
 }

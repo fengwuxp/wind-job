@@ -1,6 +1,8 @@
 package com.wind.tianshu;
 
 import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.enums.RecoveryMode;
+import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.support.AdjustableClock;
 import com.wind.tianshu.support.H2SchedulerStore;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
 import java.time.Instant;
+import java.util.Map;
 
 /**
  * 参照 Wind 的独立 tests 模块，统一最小 Spring 上下文、H2 和 SQL 初始化。
@@ -35,6 +38,8 @@ import java.time.Instant;
 abstract class AbstractJdbcTests {
 
     protected static final Instant NOW = Instant.parse("2026-10-13T00:00:00Z");
+
+    protected static final HandlerCapability TEST_CAPABILITY = new HandlerCapability("test-v1", RecoveryMode.INCLUDING_UNCONFIRMED);
 
     @Autowired
     protected SchedulerStore store;
@@ -58,6 +63,14 @@ abstract class AbstractJdbcTests {
     @BeforeEach
     void resetClock() {
         clock.set(NOW);
+    }
+
+    protected void declareTestHandler(String handlerKey) {
+        store.declareHandler("billing", handlerKey, TEST_CAPABILITY);
+    }
+
+    protected Map<String, HandlerCapability> testHandler(String handlerKey) {
+        return Map.of(handlerKey, TEST_CAPABILITY);
     }
 
     @Configuration(proxyBeanMethods = false)

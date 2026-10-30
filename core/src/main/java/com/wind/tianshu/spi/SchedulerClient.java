@@ -4,6 +4,8 @@ import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ExecutionAssignment;
 import com.wind.tianshu.spi.model.LeaseRenewal;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
+import com.wind.tianshu.spi.model.ShardExecutionAssignment;
+import com.wind.tianshu.model.HandlerCapability;
 import org.jspecify.annotations.NullMarked;
 
 import java.util.List;
@@ -19,8 +21,15 @@ import java.util.List;
 public interface SchedulerClient {
 
     /**
+     * 声明本地处理器的稳定安全上限；应用范围由宿主的可信内网或可选认证边界约束，声明字段本身不是凭据。
+     */
+    void declareHandler(String application, String handlerKey, HandlerCapability capability);
+
+    /**
      * 领取能够立即执行的工作。已经授予工作的相同请求返回原批授权，包括原到期点；过期不能隐式换一批工作。
-     * 非空批次的请求内容冲突应拒绝；回执须覆盖有效授权的重放窗口。
+     * 非空批次的请求内容冲突应拒绝；重放时须检查全部授权仍有效且仍属于原工作，以及同任务其他运行的未知执行风险，
+     * 授权失效则整个批次报告 EXECUTION_EXPIRED，其他运行存在未知执行风险时报告 STATE_CONFLICT；
+     * 均不返回缩减批次或新授权。
      * 空领取不产生授权或回执，相同请求再次调用允许发现新工作。
      *
      * @param request 能力、容量和请求身份
@@ -29,8 +38,28 @@ public interface SchedulerClient {
     List<ExecutionAssignment> claim(ClaimWorkRequest request);
 
     /**
+     * 领取固定分片，使用与旧领取相同的请求身份作用域。非空批次仅在全部授权仍有效时重放原批次及原期限；
+     * 任一失效时整个批次报告 EXECUTION_EXPIRED；其他运行存在未知执行风险时报告 STATE_CONFLICT，均不返回缩减批次或新授权；
+     * 相同身份不可跨旧协议重用。每次响应携带本次存储侧授权校验时间，重放保持原授权和期限并刷新时间样本；
+     * 不得根据调用端或 Server 本地时钟补造缺失样本。空领取不建立回执，通信失败必须抛错。
+     */
+    List<ShardExecutionAssignment> claimShards(ClaimWorkRequest request);
+
+    /**
+     * 对新协议授权获取开始许可；重复相同请求只在授权仍有效时返回，不延长租约。
+     * 返回许可只表示允许执行，不证明业务已经开始。
+     */
+    LeaseRenewal startAttempt(String attemptId, String workerId, String startRequestId);
+
+    /**
+     * 仅在未提交开始许可请求时，确认新协议授权尚未开始并释放。
+     * 相同请求可重放；操作不代表旧执行风险已解除。
+     */
+    void releaseNotStarted(String attemptId, String workerId, String releaseRequestId, String reason);
+
+    /**
      * 续租当前有效授权；不得复活过期授权或突破固定执行期限。
-     * 停止请求通过返回值协作传递，不据此认定 Handler 已退出。
+     * 停止请求通过返回值协作传递，不据此认定 Handler 已退出；响应包含本次存储侧时间样本。
      *
      * @param attemptId 本次尝试身份
      * @param workerId 获授权的 Worker 进程身份

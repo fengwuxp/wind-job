@@ -21,10 +21,19 @@ import java.time.Instant;
  * @param state 运行状态
  * @param cancelRequestedAt 取消请求的接受时间；不表示已经停止
  * @param version 存储生成的运行版本，供并发条件更新
+ * @param sharding 受理时冻结的固定分片配置；null 表示旧任意工作协议
+ * @param handlerCapability 受理时冻结的处理器声明；null 表示旧定义
  *
  * @author wuxp
  * @since 2026-10-13
  */
 @NullMarked
-public record JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy, String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version) {
+public record JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy, String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version, @Nullable Sharding sharding, @Nullable HandlerCapability handlerCapability) {
+    public JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy, String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version) {
+        this(runId, jobKey, definitionVersion, handlerKey, parameters, executionPolicy, triggerId, scheduledAt, acceptedAt, state, cancelRequestedAt, version, null, null);
+    }
+
+    public JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy, String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version, @Nullable Sharding sharding) {
+        this(runId, jobKey, definitionVersion, handlerKey, parameters, executionPolicy, triggerId, scheduledAt, acceptedAt, state, cancelRequestedAt, version, sharding, null);
+    }
 }

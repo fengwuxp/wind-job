@@ -18,21 +18,25 @@ import java.time.Instant;
  * @param unresolvedExecution 由尝试及处置记录投影的未核实执行事实，不是另一份独立真相
  * @param availableAt 最早可领取时间，重试等待也使用此字段
  * @param version 存储生成的工作版本，供并发处置与状态更新
+ * @param shard 受理时冻结的分片事实；null 表示旧任意工作，不表示默认单片
  *
  * @author wuxp
  * @since 2026-10-13
  */
 @NullMarked
-public record JobWorkItem(String workItemId, String runId, String workKey, String parameters, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolvedExecution, Instant availableAt, long version) {
+public record JobWorkItem(String workItemId, String runId, String workKey, String parameters, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolvedExecution, Instant availableAt, long version, @Nullable Shard shard) {
+
+    public JobWorkItem(String workItemId, String runId, String workKey, String parameters, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolvedExecution, Instant availableAt, long version) {
+        this(workItemId, runId, workKey, parameters, state, currentAttemptId, unresolvedExecution, availableAt, version, null);
+    }
 
     public JobWorkItem {
         boolean hasCurrentAttempt = currentAttemptId != null;
         if ((state == JobWorkItemState.CLAIMED) != hasCurrentAttempt) {
             throw new IllegalArgumentException("仅 CLAIMED 工作可以持有当前执行授权");
         }
-        boolean confirmedStop = state == JobWorkItemState.CANCELLED || state == JobWorkItemState.FAILED;
-        if (confirmedStop && unresolvedExecution) {
-            throw new IllegalArgumentException("历史执行未核实时，应保留 BLOCKED 或明确放弃");
+        if (state == JobWorkItemState.CANCELLED && unresolvedExecution) {
+            throw new IllegalArgumentException("历史执行未核实时不能确认取消");
         }
     }
 }

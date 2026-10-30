@@ -1,5 +1,7 @@
 package com.wind.tianshu.support.design;
 
+import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.support.design.JobExecutionDesign.ExecutionAttempt;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobRun;
@@ -26,10 +28,19 @@ final class ExecutionTransitions {
     }
 
     static Transition afterReport(JobRun run, JobShard shard, ExecutionAttempt attempt, ExecutionOutcome outcome,
-                                  boolean unresolvedHistory, Instant now) {
+                                  boolean retryable, boolean unresolvedHistory, Instant now) {
         return switch (outcome) {
             case SUCCEEDED -> finish(AttemptState.SUCCEEDED, ShardState.SUCCEEDED, shard);
-            case FAILED -> recover(run, shard, AttemptState.FAILED, unresolvedHistory, now);
+            case FAILED -> {
+                if (retryable) {
+                    yield recover(run, shard, AttemptState.FAILED, unresolvedHistory, now);
+                }
+                ShardState state = ShardState.FAILED;
+                if (unresolvedHistory) {
+                    state = uncertainState(run.snapshot().recoveryPolicy());
+                }
+                yield finish(AttemptState.FAILED, state, shard);
+            }
             case UNCONFIRMED -> recover(run, shard, AttemptState.UNCONFIRMED, true, now);
             case STOPPED -> afterStop(run, shard, attempt, unresolvedHistory, now);
         };
@@ -51,7 +62,7 @@ final class ExecutionTransitions {
             return finish(AttemptState.CANCELLED, afterCancellation(run, unresolvedHistory), shard);
         }
         if (!attempt.yieldRequested()) {
-            return recover(run, shard, AttemptState.FAILED, unresolvedHistory, now);
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "没有协作停止意图");
         }
         RecoveryPolicy policy = run.snapshot().recoveryPolicy();
         if (unresolvedHistory && policy.mode() != RecoveryMode.INCLUDING_UNCONFIRMED) {

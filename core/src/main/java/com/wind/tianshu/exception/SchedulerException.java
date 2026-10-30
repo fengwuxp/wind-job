@@ -12,7 +12,7 @@ import java.io.Serial;
  * @since 2026-10-13
  */
 @NullMarked
-public class SchedulerException extends RuntimeException {
+public class SchedulerException extends WindJobException {
 
     @Serial
     private static final long serialVersionUID = 1L;

@@ -7,34 +7,42 @@ import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.support.design.ExecutionTransitions.Transition;
 import com.wind.tianshu.support.design.JobExecutionDesign.ExecutionAssignment;
 import com.wind.tianshu.support.design.JobExecutionDesign.ExecutionAttempt;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobContext;
+import com.wind.tianshu.exception.WindJobFailureException;
+import com.wind.tianshu.exception.WindJobFailureException.Kind;
+import com.wind.tianshu.support.design.JobExecutionDesign.HandlerBinding;
+import com.wind.tianshu.support.design.JobExecutionDesign.HandlerCapability;
+import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobDefinition;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobExecution;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobHandler;
+import com.wind.tianshu.WindJobExecution;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobRun;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobShard;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobSpec;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobStoppedException;
+import com.wind.tianshu.exception.JobStoppedException;
 import com.wind.tianshu.support.design.enums.AttemptState;
 import com.wind.tianshu.support.design.enums.RecoveryMode;
 import com.wind.tianshu.support.design.enums.RunState;
 import com.wind.tianshu.support.design.enums.ShardState;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.support.CronExpression;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
+import java.util.Optional;
+import java.util.Map;
 import java.util.UUID;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -70,6 +78,7 @@ public final class H2JobExecutionDesign {
                 require(previous.spec().equals(spec), SchedulerError.REQUEST_CONFLICT, "已存在的定义不能被启动配置覆盖");
                 return previous;
             }
+            requireConfiguredCapability(key.application(), spec);
             JobDefinition definition = new JobDefinition(key, spec, 1L);
             insert("design_job", key(key.application(), key.name()), definition);
             return definition;
@@ -80,10 +89,35 @@ public final class H2JobExecutionDesign {
         return atomic(() -> {
             JobDefinition current = getJob(key);
             require(current.version() == expectedVersion, SchedulerError.STATE_CONFLICT, "定义版本已经变化");
+            requireConfiguredCapability(key.application(), spec);
             JobDefinition updated = new JobDefinition(key, spec, current.version() + 1);
             save("design_job", key(key.application(), key.name()), updated);
             return updated;
         });
+    }
+
+    /**
+     * 声明应用处理器的安全上限；相同声明幂等，不兼容变更使用新的处理器标识。
+     */
+    public void declareHandler(String application, String handlerKey, HandlerCapability capability) {
+        atomic(() -> {
+            String declarationKey = key(application, handlerKey);
+            HandlerCapability previous = read("design_capability", declarationKey, HandlerCapability.class);
+            if (previous != null) {
+                require(previous.equals(capability), SchedulerError.REQUEST_CONFLICT, "处理器能力声明冲突");
+            } else {
+                insert("design_capability", declarationKey, capability);
+            }
+            return true;
+        });
+    }
+
+    private void requireConfiguredCapability(String application, JobSpec spec) {
+        HandlerCapability declared = read("design_capability", key(application, spec.handlerKey()), HandlerCapability.class);
+        RecoveryMode requested = spec.recoveryPolicy().mode();
+        if (requested != RecoveryMode.NONE) {
+            require(declared != null && declared.supports(requested), SchedulerError.STATE_CONFLICT, "恢复策略超出处理器声明");
+        }
     }
 
     public JobRun triggerJob(JobKey jobKey, String requestId, @Nullable String parameters) {
@@ -96,27 +130,79 @@ public final class H2JobExecutionDesign {
             }
             requireNoUnsafeExecution(jobKey);
             JobDefinition definition = getJob(jobKey);
-            JobSpec configured = definition.spec();
-            String effectiveParameters = configured.parameters();
-            if (parameters != null) {
-                effectiveParameters = parameters;
-            }
-            JobSpec snapshot = new JobSpec(configured.handlerKey(), effectiveParameters, configured.sharding(), configured.recoveryPolicy());
-            JobRun run = new JobRun(newId(), jobKey, definition.version(), snapshot, clock.instant(), RunState.OPEN, false);
-            insert("design_run", run.runId(), run);
-            int count = snapshot.sharding().count();
-            for (int index = 0; index < count; index++) {
-                String parameter = snapshot.sharding().parameters().get(index);
-                JobShard shard = new JobShard(newId(), run.runId(), index, count, parameter, ShardState.READY, null, 0, clock.instant());
-                insert("design_shard", shard.shardId(), shard);
-            }
+            JobRun run = createRun(definition, clock.instant(), parameters);
             insert("design_trigger", triggerKey, new TriggerReceipt(parameters, run.runId()));
             return run;
         });
     }
 
-    public List<ExecutionAssignment> claim(String workerId, Set<String> handlerKeys, int capacity) {
+    public void configureSchedule(JobKey jobKey, long definitionVersion, String expression, ZoneId zone) {
+        atomic(() -> {
+            JobDefinition definition = getJob(jobKey);
+            require(definition.version() == definitionVersion, SchedulerError.STATE_CONFLICT, "定义版本已经变化");
+            String scheduleKey = key(jobKey.application(), jobKey.name());
+            ScheduleCursor previous = read("design_schedule", scheduleKey, ScheduleCursor.class);
+            if (previous != null && previous.definitionVersion() == definitionVersion) {
+                require(previous.expression().equals(expression) && previous.zone().equals(zone.getId()),
+                        SchedulerError.REQUEST_CONFLICT, "同一版本的计划配置不能改变");
+                return true;
+            }
+            ScheduleCursor cursor = new ScheduleCursor(definitionVersion, expression, zone.getId(), nextFire(expression, zone, clock.instant()));
+            if (previous == null) {
+                insert("design_schedule", scheduleKey, cursor);
+            } else {
+                save("design_schedule", scheduleKey, cursor);
+            }
+            return true;
+        });
+    }
+
+    public Instant nextScheduledAt(JobKey jobKey) {
+        return required(read("design_schedule", key(jobKey.application(), jobKey.name()), ScheduleCursor.class)).nextFireAt();
+    }
+
+    public Optional<JobRun> scanDue(JobKey jobKey, long definitionVersion) {
+        return atomic(() -> {
+            String scheduleKey = key(jobKey.application(), jobKey.name());
+            ScheduleCursor cursor = required(read("design_schedule", scheduleKey, ScheduleCursor.class));
+            JobDefinition definition = getJob(jobKey);
+            require(cursor.definitionVersion() == definitionVersion && definition.version() == definitionVersion,
+                    SchedulerError.STATE_CONFLICT, "扫描使用的定义版本已经变化");
+            if (cursor.nextFireAt().isAfter(clock.instant())) {
+                return Optional.empty();
+            }
+            requireNoUnsafeExecution(jobKey);
+            Instant scheduledAt = cursor.nextFireAt();
+            Instant next = nextFire(cursor.expression(), ZoneId.of(cursor.zone()), scheduledAt);
+            save("design_schedule", scheduleKey, new ScheduleCursor(definitionVersion, cursor.expression(), cursor.zone(), next));
+            return Optional.of(createRun(definition, scheduledAt, null));
+        });
+    }
+
+    private JobRun createRun(JobDefinition definition, Instant scheduledAt, @Nullable String parameters) {
+        JobSpec configured = definition.spec();
+        String effectiveParameters = parameters == null ? configured.parameters() : parameters;
+        JobSpec snapshot = new JobSpec(configured.handlerKey(), effectiveParameters, configured.sharding(), configured.recoveryPolicy());
+        JobRun run = new JobRun(newId(), definition.key(), definition.version(), snapshot, scheduledAt, RunState.OPEN, false);
+        insert("design_run", run.runId(), run);
+        int count = snapshot.sharding().count();
+        for (int index = 0; index < count; index++) {
+            String parameter = snapshot.sharding().parameters().get(index);
+            JobShard shard = new JobShard(newId(), run.runId(), index, count, parameter, ShardState.READY, null, 0, clock.instant());
+            insert("design_shard", shard.shardId(), shard);
+        }
+        return run;
+    }
+
+    private Instant nextFire(String expression, ZoneId zone, Instant after) {
+        ZonedDateTime next = CronExpression.parse(expression).next(after.atZone(zone));
+        require(next != null, SchedulerError.STATE_CONFLICT, "计划没有下一个触发时间");
+        return Objects.requireNonNull(next).toInstant();
+    }
+
+    public List<ExecutionAssignment> claim(String application, String workerId, Map<String, HandlerCapability> handlers, int capacity) {
         require(capacity > 0, SchedulerError.STATE_CONFLICT, "领取容量必须为正数");
+        Map<String, HandlerCapability> capabilities = Map.copyOf(handlers);
         return atomic(() -> {
             List<ExecutionAssignment> result = new ArrayList<>();
             for (JobShard shard : all("design_shard", JobShard.class)) {
@@ -127,15 +213,23 @@ public final class H2JobExecutionDesign {
                     continue;
                 }
                 JobRun run = getRun(shard.runId());
-                boolean capable = handlerKeys.contains(run.snapshot().handlerKey());
+                if (!run.jobKey().application().equals(application)) {
+                    continue;
+                }
+                String handlerKey = run.snapshot().handlerKey();
+                HandlerCapability local = capabilities.get(handlerKey);
+                HandlerCapability declared = read("design_capability", key(run.jobKey().application(), handlerKey), HandlerCapability.class);
+                boolean capable = local != null && declared != null && declared.permits(local)
+                        && local.supports(run.snapshot().recoveryPolicy().mode());
                 if (!capable || run.cancelRequested() || run.state() != RunState.OPEN) {
                     continue;
                 }
                 Instant expiresAt = clock.instant().plusSeconds(30);
                 int number = shardAttempts(shard.shardId()).size() + 1;
                 ExecutionAttempt attempt = new ExecutionAttempt(newId(), run.runId(), shard.shardId(), workerId, number,
-                        AttemptState.ACTIVE, expiresAt, false, null, null);
+                        AttemptState.ACTIVE, expiresAt, false, false, null, false, null);
                 insert("design_attempt", attempt.attemptId(), attempt);
+                insert("design_attempt_capability", attempt.attemptId(), local);
                 saveShard(shard, ShardState.CLAIMED, attempt.attemptId());
                 JobContext context = new JobContext(run.jobKey(), run.runId(), shard.shardId(), shard.index(), shard.count(), shard.shardParameter(),
                         attempt.attemptId(), number, run.scheduledAt());
@@ -148,24 +242,80 @@ public final class H2JobExecutionDesign {
     /**
      * 测试 Worker 的执行路径：前置校验、解码、业务调用和回报；调用者不传目标状态。
      */
-    public <P> void execute(ExecutionAssignment assignment, Function<String, P> decoder, JobHandler<P> handler) {
-        requireActive(assignment);
-        JobExecution execution = new LocalExecution(assignment);
+    public <P> void execute(ExecutionAssignment assignment, HandlerBinding<P> binding) {
+        if (!startExecution(assignment, binding)) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "本地处理器绑定不兼容，执行尚未开始");
+        }
+        WindJobExecution execution = new LocalExecution(assignment);
         ExecutionOutcome outcome = ExecutionOutcome.SUCCEEDED;
+        boolean retryable = false;
         String detail = null;
         try {
-            execution.checkpoint();
-            P parameters = decoder.apply(assignment.parameters());
-            execution.checkpoint();
-            handler.execute(parameters, execution);
+            execution.checkActive();
+            P parameters;
+            try {
+                parameters = binding.decoder().apply(assignment.parameters());
+            } catch (JobStoppedException | ControlFailureException controlFailure) {
+                throw controlFailure;
+            } catch (WindJobFailureException businessFailure) {
+                throw businessFailure;
+            } catch (IllegalArgumentException | DateTimeParseException invalidParameters) {
+                throw new WindJobFailureException(Kind.NON_RETRYABLE, "参数解码失败", invalidParameters);
+            }
+            execution.checkActive();
+            binding.handler().execute(parameters, execution);
         } catch (JobStoppedException stopped) {
             outcome = ExecutionOutcome.STOPPED;
             detail = stopped.getMessage();
+        } catch (WindJobFailureException failure) {
+            if (failure.getKind() == Kind.UNCONFIRMED) {
+                outcome = ExecutionOutcome.UNCONFIRMED;
+                detail = "业务结果未确认";
+            } else {
+                outcome = ExecutionOutcome.FAILED;
+                detail = "业务失败不可重试";
+            }
+        } catch (ControlFailureException controlFailure) {
+            throw controlFailure.failure;
         } catch (Exception failure) {
             outcome = ExecutionOutcome.FAILED;
-            detail = failure.getClass().getSimpleName() + ": " + failure.getMessage();
+            retryable = true;
+            detail = "业务执行失败";
         }
-        report(assignment, outcome, detail);
+        report(assignment, outcome, detail, retryable);
+    }
+
+    private boolean startExecution(ExecutionAssignment assignment, HandlerBinding<?> binding) {
+        return atomic(() -> {
+            ExecutionAttempt attempt = requireActive(assignment);
+            JobRun run = getRun(attempt.runId());
+            JobShard shard = required(read("design_shard", attempt.shardId(), JobShard.class));
+            JobContext expected = new JobContext(run.jobKey(), run.runId(), shard.shardId(), shard.index(), shard.count(),
+                    shard.shardParameter(), attempt.attemptId(), attempt.number(), run.scheduledAt());
+            require(expected.equals(assignment.context()), SchedulerError.STATE_CONFLICT, "执行上下文与授权事实不匹配");
+            require(assignment.handlerKey().equals(run.snapshot().handlerKey()), SchedulerError.STATE_CONFLICT, "处理器身份不匹配");
+            require(assignment.parameters().equals(run.snapshot().parameters()), SchedulerError.STATE_CONFLICT, "运行参数不匹配");
+            require(!attempt.started(), SchedulerError.STATE_CONFLICT, "本次授权已进入执行");
+            HandlerCapability claimed = required(read("design_attempt_capability", attempt.attemptId(), HandlerCapability.class));
+            boolean compatible = binding.handlerKey().equals(run.snapshot().handlerKey()) && binding.capability().equals(claimed)
+                    && binding.capability().supports(run.snapshot().recoveryPolicy().mode());
+            if (!compatible) {
+                ExecutionAttempt rejected = new ExecutionAttempt(attempt.attemptId(), attempt.runId(), attempt.shardId(), attempt.workerId(), attempt.number(),
+                        AttemptState.REJECTED, attempt.expiresAt(), attempt.yieldRequested(), false, null, false, "本地处理器绑定不兼容，未开始执行");
+                save("design_attempt", attempt.attemptId(), rejected);
+                ShardState next = ShardState.READY;
+                if (run.cancelRequested()) {
+                    next = ExecutionTransitions.afterCancellation(run, hasUnresolvedHistory(shard.shardId()));
+                }
+                saveShard(shard, next, null);
+                closeIfComplete(run.runId());
+                return false;
+            }
+            ExecutionAttempt started = new ExecutionAttempt(attempt.attemptId(), attempt.runId(), attempt.shardId(), attempt.workerId(), attempt.number(),
+                    attempt.state(), attempt.expiresAt(), attempt.yieldRequested(), true, attempt.reportedOutcome(), attempt.retryable(), attempt.detail());
+            save("design_attempt", attempt.attemptId(), started);
+            return true;
+        });
     }
 
     public JobRun cancelRun(String runId) {
@@ -206,20 +356,22 @@ public final class H2JobExecutionDesign {
     /**
      * Worker 只报告事实；当前取消、让出、历史不确定性和预算在提交边界统一裁决。
      */
-    public void report(ExecutionAssignment assignment, ExecutionOutcome outcome, @Nullable String detail) {
+    public void report(ExecutionAssignment assignment, ExecutionOutcome outcome, @Nullable String detail, boolean retryable) {
+        require(!retryable || outcome == ExecutionOutcome.FAILED, SchedulerError.STATE_CONFLICT, "只有失败回报可以指定可重试");
         atomic(() -> {
             ExecutionAttempt previous = required(read("design_attempt", assignment.context().attemptId(), ExecutionAttempt.class));
             require(previous.workerId().equals(assignment.workerId()), SchedulerError.EXECUTION_EXPIRED, "执行者不匹配");
             if (previous.reportedOutcome() != null) {
-                boolean sameContent = previous.reportedOutcome() == outcome && Objects.equals(previous.detail(), detail);
+                boolean sameContent = previous.reportedOutcome() == outcome && previous.retryable() == retryable
+                        && Objects.equals(previous.detail(), detail);
                 require(sameContent, SchedulerError.REQUEST_CONFLICT, "同一尝试的回报内容不能改变");
                 return true;
             }
             ExecutionAttempt current = requireActive(assignment);
             JobShard shard = required(read("design_shard", current.shardId(), JobShard.class));
             JobRun run = getRun(current.runId());
-            Transition transition = ExecutionTransitions.afterReport(run, shard, current, outcome, hasUnresolvedHistory(shard.shardId()), clock.instant());
-            applyTransition(current, shard, transition, outcome, detail);
+            Transition transition = ExecutionTransitions.afterReport(run, shard, current, outcome, retryable, hasUnresolvedHistory(shard.shardId()), clock.instant());
+            applyTransition(current, shard, transition, outcome, retryable, detail);
             closeIfComplete(current.runId());
             return true;
         });
@@ -231,8 +383,10 @@ public final class H2JobExecutionDesign {
     public void requestYield(ExecutionAssignment assignment) {
         atomic(() -> {
             ExecutionAttempt attempt = requireActive(assignment);
+            HandlerCapability capability = required(read("design_attempt_capability", attempt.attemptId(), HandlerCapability.class));
+            require(capability.yieldAllowed(), SchedulerError.STATE_CONFLICT, "处理器未声明安全让出");
             ExecutionAttempt requested = new ExecutionAttempt(attempt.attemptId(), attempt.runId(), attempt.shardId(), attempt.workerId(), attempt.number(),
-                    attempt.state(), attempt.expiresAt(), true, attempt.reportedOutcome(), attempt.detail());
+                    attempt.state(), attempt.expiresAt(), true, attempt.started(), attempt.reportedOutcome(), attempt.retryable(), attempt.detail());
             save("design_attempt", attempt.attemptId(), requested);
             return true;
         });
@@ -254,7 +408,7 @@ public final class H2JobExecutionDesign {
                     continue;
                 }
                 Transition transition = ExecutionTransitions.afterExpiry(getRun(attempt.runId()), shard, now);
-                applyTransition(attempt, shard, transition, null, "执行授权到期，业务结果未确认");
+                applyTransition(attempt, shard, transition, null, false, "执行授权到期，业务结果未确认");
                 closeIfComplete(attempt.runId());
                 recovered++;
             }
@@ -262,9 +416,10 @@ public final class H2JobExecutionDesign {
         });
     }
 
-    private void applyTransition(ExecutionAttempt attempt, JobShard shard, Transition transition, @Nullable ExecutionOutcome outcome, @Nullable String detail) {
+    private void applyTransition(ExecutionAttempt attempt, JobShard shard, Transition transition, @Nullable ExecutionOutcome outcome,
+                                 boolean retryable, @Nullable String detail) {
         ExecutionAttempt completed = new ExecutionAttempt(attempt.attemptId(), attempt.runId(), attempt.shardId(), attempt.workerId(), attempt.number(),
-                transition.attemptState(), attempt.expiresAt(), attempt.yieldRequested(), outcome, detail);
+                transition.attemptState(), attempt.expiresAt(), attempt.yieldRequested(), attempt.started(), outcome, retryable, detail);
         save("design_attempt", attempt.attemptId(), completed);
         JobShard updated = new JobShard(shard.shardId(), shard.runId(), shard.index(), shard.count(), shard.shardParameter(),
                 transition.shardState(), null, transition.retries(), transition.availableAt());
@@ -377,7 +532,25 @@ public final class H2JobExecutionDesign {
     private record TriggerReceipt(@Nullable String parameters, String runId) {
     }
 
-    private final class LocalExecution implements JobExecution {
+    private record ScheduleCursor(long definitionVersion, String expression, String zone, Instant nextFireAt) {
+    }
+
+    /**
+     * 仅用于区分运行时控制读取失败和业务自己抛出的异常。
+     */
+    private static final class ControlFailureException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final SchedulerException failure;
+
+        private ControlFailureException(SchedulerException failure) {
+            super(failure);
+            this.failure = failure;
+        }
+    }
+
+    private final class LocalExecution implements WindJobExecution {
 
         private final ExecutionAssignment assignment;
 
@@ -392,8 +565,14 @@ public final class H2JobExecutionDesign {
 
         @Override
         public boolean isStopRequested() {
-            ExecutionAttempt attempt = requireActive(assignment);
-            return getRun(assignment.context().runId()).cancelRequested() || attempt.yieldRequested();
+            try {
+                ExecutionAttempt attempt = requireActive(assignment);
+                return getRun(assignment.context().runId()).cancelRequested() || attempt.yieldRequested();
+            } catch (SchedulerException failure) {
+                throw new ControlFailureException(failure);
+            } catch (DataAccessException unavailable) {
+                throw new ControlFailureException(new SchedulerException(SchedulerError.UNAVAILABLE, "无法确认执行授权和停止请求", unavailable));
+            }
         }
     }
 }

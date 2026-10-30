@@ -19,10 +19,15 @@ import java.time.Instant;
  * @param deadlineAt 本次尝试的固定截止时间，续租不能延长
  * @param finishedAt 尝试结束时间；ACTIVE 时为 null
  * @param detail 必要的脱敏结果说明或停止原因
+ * @param startRequestId 新协议已发开始许可的请求身份；null 不推断旧 ACTIVE 是否开始
  *
  * @author wuxp
  * @since 2026-10-13
  */
 @NullMarked
-public record ExecutionAttempt(String attemptId, String workItemId, int attemptNumber, String workerId, ExecutionAttemptState state, Instant claimedAt, Instant leaseExpiresAt, Instant deadlineAt, @Nullable Instant finishedAt, @Nullable String detail) {
+public record ExecutionAttempt(String attemptId, String workItemId, int attemptNumber, String workerId, ExecutionAttemptState state, Instant claimedAt, Instant leaseExpiresAt, Instant deadlineAt, @Nullable Instant finishedAt, @Nullable String detail, @Nullable String startRequestId) {
+
+    public ExecutionAttempt(String attemptId, String workItemId, int attemptNumber, String workerId, ExecutionAttemptState state, Instant claimedAt, Instant leaseExpiresAt, Instant deadlineAt, @Nullable Instant finishedAt, @Nullable String detail) {
+        this(attemptId, workItemId, attemptNumber, workerId, state, claimedAt, leaseExpiresAt, deadlineAt, finishedAt, detail, null);
+    }
 }

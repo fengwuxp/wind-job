@@ -1,5 +1,7 @@
 package com.wind.tianshu.support.design;
 
+import com.wind.tianshu.WindJobHandler;
+import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.support.design.enums.AttemptState;
@@ -11,8 +13,8 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * C05 的候选使用契约集中放在测试作用域，避免把尚未验证的类型发布为 core API。
@@ -28,50 +30,34 @@ public final class JobExecutionDesign {
     }
 
     /**
-     * 业务完成当前逻辑片；共享处理器不得保存本次执行的可变状态。
+     * 处理器允许的恢复与安全让出上限，由业务声明而非由任务配置推断。
      */
-    @FunctionalInterface
-    public interface JobHandler<P> {
+    public record HandlerCapability(String contractId, RecoveryMode maxRecovery, boolean yieldAllowed) {
 
-        void execute(P parameters, JobExecution execution) throws Exception;
-    }
-
-    /**
-     * 业务提供取数和批次处理，模板提供循环及批次边界控制。
-     */
-    public interface DataflowJobHandler<P, T> {
-
-        List<T> fetch(P parameters, JobExecution execution) throws Exception;
-
-        void process(P parameters, List<T> batch, JobExecution execution) throws Exception;
-    }
-
-    /**
-     * 本地运行时能力，区别于不可变且可传输的 JobContext；不暴露存储或续约协议。
-     */
-    public interface JobExecution {
-
-        JobContext context();
-
-        boolean isStopRequested();
-
-        default void checkpoint() {
-            if (isStopRequested()) {
-                throw new JobStoppedException();
+        public HandlerCapability {
+            if (contractId.isBlank()) {
+                throw new IllegalArgumentException("处理器契约标识不能为空");
             }
         }
+
+        public boolean supports(RecoveryMode mode) {
+            return switch (mode) {
+                case NONE -> true;
+                case AFTER_FAILURE -> maxRecovery != RecoveryMode.NONE;
+                case INCLUDING_UNCONFIRMED -> maxRecovery == RecoveryMode.INCLUDING_UNCONFIRMED;
+            };
+        }
+
+        public boolean permits(HandlerCapability other) {
+            return contractId.equals(other.contractId()) && supports(other.maxRecovery()) && (!other.yieldAllowed() || yieldAllowed);
+        }
     }
 
     /**
-     * 只表示业务明确响应协作检查，不能用普通异常或发送中断替代。
+     * Worker 的本地绑定将稳定处理器标识、能力声明、解码和业务执行保持在一起。
      */
-    public static final class JobStoppedException extends RuntimeException {
-
-        private static final long serialVersionUID = 1L;
-
-        public JobStoppedException() {
-            super("业务在检查点协作退出");
-        }
+    public record HandlerBinding<P>(String handlerKey, HandlerCapability capability,
+                                    Function<String, P> decoder, WindJobHandler<P> handler) {
     }
 
     /**
@@ -121,13 +107,6 @@ public final class JobExecutionDesign {
     }
 
     /**
-     * 可传输的执行事实，不持有 Supplier、数据库或动态控制状态。
-     */
-    public record JobContext(JobKey jobKey, String runId, String shardId, int shardIndex, int shardCount,
-                             @Nullable String shardParameter, String attemptId, int attemptNumber, Instant scheduledAt) {
-    }
-
-    /**
      * 受理结果与执行快照，取消意图不等于业务已经停止。
      */
     public record JobRun(String runId, JobKey jobKey, long definitionVersion, JobSpec snapshot, Instant scheduledAt,
@@ -142,39 +121,17 @@ public final class JobExecutionDesign {
     }
 
     /**
-     * 一次授权与回报的持久事实；业务文本日志不塞入该对象。
+     * 一次授权与回报的持久事实；started 表示执行入口已被占用，不证明 Handler 已开始。
      */
     public record ExecutionAttempt(String attemptId, String runId, String shardId, String workerId, int number,
-                                   AttemptState state, Instant expiresAt, boolean yieldRequested,
-                                   @Nullable ExecutionOutcome reportedOutcome, @Nullable String detail) {
+                                   AttemptState state, Instant expiresAt, boolean yieldRequested, boolean started,
+                                   @Nullable ExecutionOutcome reportedOutcome, boolean retryable, @Nullable String detail) {
     }
 
     /**
-     * 可序列化的领取结果；执行时在本地绑定 JobExecution 控制能力。
+     * 可序列化的领取结果；执行时在本地绑定 WindJobExecution 控制能力。
      */
     public record ExecutionAssignment(JobContext context, String workerId, String handlerKey, String parameters, Instant expiresAt) {
     }
 
-    public static <P, T> JobHandler<P> singleBatch(DataflowJobHandler<P, T> handler) {
-        return (parameters, execution) -> processBatch(handler, parameters, execution);
-    }
-
-    public static <P, T> JobHandler<P> streaming(DataflowJobHandler<P, T> handler) {
-        return (parameters, execution) -> {
-            while (processBatch(handler, parameters, execution)) {
-                // 下一次取数前再次检查，避免持续数据源无法协作退出。
-            }
-        };
-    }
-
-    private static <P, T> boolean processBatch(DataflowJobHandler<P, T> handler, P parameters, JobExecution execution) throws Exception {
-        execution.checkpoint();
-        List<T> batch = handler.fetch(parameters, execution);
-        if (batch.isEmpty()) {
-            return false;
-        }
-        execution.checkpoint();
-        handler.process(parameters, batch, execution);
-        return true;
-    }
 }

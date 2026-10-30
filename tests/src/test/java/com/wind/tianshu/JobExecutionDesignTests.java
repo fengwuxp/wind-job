@@ -1,5 +1,6 @@
 package com.wind.tianshu;
 
+import com.wind.tianshu.support.design.enums.RecoveryMode;
 import com.wind.tianshu.support.design.enums.AttemptState;
 import com.wind.tianshu.support.design.enums.RunState;
 import com.wind.tianshu.support.design.enums.ShardState;
@@ -7,13 +8,11 @@ import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.support.design.H2JobExecutionDesign;
-import com.wind.tianshu.support.design.JobExecutionDesign;
-import com.wind.tianshu.support.design.JobExecutionDesign.DataflowJobHandler;
 import com.wind.tianshu.support.design.JobExecutionDesign.ExecutionAssignment;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobContext;
+import com.wind.tianshu.support.design.JobExecutionDesign.HandlerBinding;
+import com.wind.tianshu.support.design.JobExecutionDesign.HandlerCapability;
+import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobDefinition;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobExecution;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobHandler;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobRun;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobSpec;
 import com.wind.tianshu.support.design.JobExecutionDesign.Sharding;
@@ -32,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -54,6 +54,8 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
 
     private static final LocalDate BUSINESS_DATE = LocalDate.of(2026, 10, 27);
 
+    private static final HandlerCapability CAPABILITY = new HandlerCapability("v1", RecoveryMode.INCLUDING_UNCONFIRMED, true);
+
     private H2JobExecutionDesign scheduler;
 
     private H2JobExecutionDesign second;
@@ -61,6 +63,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     @BeforeEach
     void prepareBusinessRows() {
         scheduler = new H2JobExecutionDesign(jdbc, transactionManager, mapper, clock);
+        scheduler.declareHandler("sample", "scan", CAPABILITY);
         second = new H2JobExecutionDesign(jdbc, transactionManager, mapper, clock);
         jdbc.execute("DROP TABLE IF EXISTS design_business_row");
         jdbc.execute("CREATE TABLE design_business_row (id INTEGER PRIMARY KEY, business_date VARCHAR(10) NOT NULL, processed_count INTEGER NOT NULL)");
@@ -74,7 +77,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     void testSingleBatchCompletesAfterProcessingOneBatch() {
         JobRun run = createRun(new Sharding(1, Map.of()));
 
-        executeAll(JobExecutionDesign.singleBatch(new RowDataflow()));
+        executeAll(WindDataflowJobHandlers.singleBatch(new RowDataflow()));
 
         assertEquals(2, processedRows());
         assertEquals(RunState.SUCCEEDED, second.getRun(run.runId()).state());
@@ -85,7 +88,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     void testStreamingProcessesUntilNoBusinessRowsRemain() {
         JobRun run = createRun(new Sharding(1, Map.of()));
 
-        executeAll(JobExecutionDesign.streaming(new RowDataflow()));
+        executeAll(WindDataflowJobHandlers.streaming(new RowDataflow()));
 
         assertEquals(8, processedRows());
         assertEquals(8, totalWrites());
@@ -130,7 +133,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
         }
 
         for (ExecutionAssignment assignment : assignments) {
-            scheduler.execute(assignment, LocalDate::parse, (date, execution) -> {
+            executeOn(scheduler, assignment, LocalDate::parse, (date, execution) -> {
                 JobContext context = execution.context();
                 jdbc.update("UPDATE design_business_row SET processed_count = processed_count + 1 WHERE business_date = ? AND MOD(id, ?) = ?",
                         date.toString(), context.shardCount(), context.shardIndex());
@@ -192,7 +195,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     void testNoMatchingCapabilityDoesNotAllocateAttempt() {
         JobRun run = createRun(new Sharding(1, Map.of()));
 
-        assertTrue(scheduler.claim("worker-a", Set.of("other-handler"), 1).isEmpty());
+        assertTrue(scheduler.claim("sample", "worker-a", Map.of("other-handler", CAPABILITY), 1).isEmpty());
         assertTrue(second.attempts(run.runId()).isEmpty());
         assertEquals(ShardState.READY, second.shards(run.runId()).getFirst().state());
     }
@@ -202,7 +205,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
         scheduler.createJob(JOB, new JobSpec("scan", BUSINESS_DATE.minusDays(1).toString(), new Sharding(1, Map.of())));
         JobRun run = scheduler.triggerJob(JOB, "empty", null);
 
-        executeAll(JobExecutionDesign.streaming(new RowDataflow()));
+        executeAll(WindDataflowJobHandlers.streaming(new RowDataflow()));
 
         assertEquals(0, processedRows());
         assertEquals(RunState.SUCCEEDED, second.getRun(run.runId()).state());
@@ -211,35 +214,35 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     @Test
     void testFailureKeepsCommittedBusinessEffectsAndStopsStreaming() {
         JobRun run = createRun(new Sharding(1, Map.of()));
-        DataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
+        WindDataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
             @Override
-            public void process(LocalDate date, List<Integer> batch, JobExecution execution) {
+            public void process(LocalDate date, List<Integer> batch, WindJobExecution execution) {
                 jdbc.update("UPDATE design_business_row SET processed_count = processed_count + 1 WHERE id = ?", batch.getFirst());
                 throw new IllegalStateException("部分写入后失败");
             }
         };
 
-        executeAll(JobExecutionDesign.streaming(handler));
+        executeAll(WindDataflowJobHandlers.streaming(handler));
 
         assertEquals(1, processedRows());
         assertEquals(RunState.FAILED, second.getRun(run.runId()).state());
         assertEquals(AttemptState.FAILED, second.attempts(run.runId()).getFirst().state());
-        assertTrue(second.attempts(run.runId()).getFirst().detail().contains("部分写入后失败"));
+        assertEquals("业务执行失败", second.attempts(run.runId()).getFirst().detail());
     }
 
     @Test
     void testCancellationDuringFetchPreventsProcessingFetchedBatch() {
         JobRun run = createRun(new Sharding(1, Map.of()));
-        DataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
+        WindDataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
             @Override
-            public List<Integer> fetch(LocalDate date, JobExecution execution) {
+            public List<Integer> fetch(LocalDate date, WindJobExecution execution) {
                 List<Integer> rows = super.fetch(date, execution);
                 second.cancelRun(run.runId());
                 return rows;
             }
         };
 
-        executeAll(JobExecutionDesign.streaming(handler));
+        executeAll(WindDataflowJobHandlers.streaming(handler));
 
         assertEquals(0, processedRows());
         assertEquals(RunState.CANCELLED, second.getRun(run.runId()).state());
@@ -249,15 +252,15 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     @Test
     void testCancellationAtBatchBoundaryPreservesCompletedBatch() {
         JobRun run = createRun(new Sharding(1, Map.of()));
-        DataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
+        WindDataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
             @Override
-            public void process(LocalDate date, List<Integer> batch, JobExecution execution) {
+            public void process(LocalDate date, List<Integer> batch, WindJobExecution execution) {
                 super.process(date, batch, execution);
                 second.cancelRun(run.runId());
             }
         };
 
-        executeAll(JobExecutionDesign.streaming(handler));
+        executeAll(WindDataflowJobHandlers.streaming(handler));
 
         assertEquals(2, processedRows());
         assertEquals(RunState.CANCELLED, second.getRun(run.runId()).state());
@@ -283,7 +286,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
 
         second.cancelRun(run.runId());
 
-        assertTrue(scheduler.claim("worker-a", Set.of("scan"), 4).isEmpty());
+        assertTrue(scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 4).isEmpty());
         assertTrue(second.attempts(run.runId()).isEmpty());
         assertEquals(RunState.CANCELLED, second.getRun(run.runId()).state());
     }
@@ -291,14 +294,14 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     @Test
     void testNullBatchIsFailureRatherThanEmptySuccess() {
         JobRun run = createRun(new Sharding(1, Map.of()));
-        DataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
+        WindDataflowJobHandler<LocalDate, Integer> handler = new RowDataflow() {
             @Override
-            public List<Integer> fetch(LocalDate date, JobExecution execution) {
+            public List<Integer> fetch(LocalDate date, WindJobExecution execution) {
                 return null;
             }
         };
 
-        executeAll(JobExecutionDesign.streaming(handler));
+        executeAll(WindDataflowJobHandlers.streaming(handler));
 
         assertEquals(0, processedRows());
         assertEquals(RunState.FAILED, second.getRun(run.runId()).state());
@@ -318,11 +321,11 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     @Test
     void testRepeatedExecutionAssignmentCannotRepeatBusinessWork() {
         JobRun run = createRun(new Sharding(1, Map.of()));
-        ExecutionAssignment assignment = scheduler.claim("worker-a", Set.of("scan"), 1).getFirst();
-        JobHandler<LocalDate> handler = (date, execution) -> jdbc.update("UPDATE design_business_row SET processed_count = processed_count + 1 WHERE id = 0");
-        scheduler.execute(assignment, LocalDate::parse, handler);
+        ExecutionAssignment assignment = scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 1).getFirst();
+        WindJobHandler<LocalDate> handler = (date, execution) -> jdbc.update("UPDATE design_business_row SET processed_count = processed_count + 1 WHERE id = 0");
+        executeOn(scheduler, assignment, LocalDate::parse, handler);
 
-        SchedulerException repeated = assertThrows(SchedulerException.class, () -> second.execute(assignment, LocalDate::parse, handler));
+        SchedulerException repeated = assertThrows(SchedulerException.class, () -> executeOn(second, assignment, LocalDate::parse, handler));
 
         assertEquals(SchedulerError.EXECUTION_EXPIRED, repeated.getError());
         assertEquals(1, totalWrites());
@@ -332,11 +335,11 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
     @Test
     void testExpiredAssignmentDoesNotInvokeBusinessHandler() {
         JobRun run = createRun(new Sharding(1, Map.of()));
-        ExecutionAssignment assignment = scheduler.claim("worker-a", Set.of("scan"), 1).getFirst();
+        ExecutionAssignment assignment = scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 1).getFirst();
         clock.advance(Duration.ofSeconds(30));
 
         SchedulerException expired = assertThrows(SchedulerException.class,
-                () -> scheduler.execute(assignment, LocalDate::parse, (date, execution) -> jdbc.update("UPDATE design_business_row SET processed_count = 1")));
+                () -> executeOn(scheduler, assignment, LocalDate::parse, (date, execution) -> jdbc.update("UPDATE design_business_row SET processed_count = 1")));
 
         assertEquals(SchedulerError.EXECUTION_EXPIRED, expired.getError());
         assertEquals(0, processedRows());
@@ -373,14 +376,18 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
         assertFalse(sharding.parameters().containsKey(0));
     }
 
+    private <P> void executeOn(H2JobExecutionDesign owner, ExecutionAssignment assignment, Function<String, P> decoder, WindJobHandler<P> handler) {
+        owner.execute(assignment, new HandlerBinding<>(assignment.handlerKey(), CAPABILITY, decoder, handler));
+    }
+
     private JobRun createRun(Sharding sharding) {
         scheduler.createJob(JOB, new JobSpec("scan", BUSINESS_DATE.toString(), sharding));
         return scheduler.triggerJob(JOB, "run-one", null);
     }
 
-    private void executeAll(JobHandler<LocalDate> handler) {
-        for (ExecutionAssignment assignment : scheduler.claim("worker-a", Set.of("scan"), 16)) {
-            scheduler.execute(assignment, LocalDate::parse, handler);
+    private void executeAll(WindJobHandler<LocalDate> handler) {
+        for (ExecutionAssignment assignment : scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 16)) {
+            executeOn(scheduler, assignment, LocalDate::parse, handler);
         }
     }
 
@@ -389,7 +396,7 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
         if (!start.await(5, TimeUnit.SECONDS)) {
             throw new IllegalStateException("并发领取未能开始");
         }
-        return candidate.claim(worker, Set.of("scan"), 2);
+        return candidate.claim("sample", worker, Map.of("scan", CAPABILITY), 2);
     }
 
     private int processedRows() {
@@ -400,17 +407,17 @@ class JobExecutionDesignTests extends AbstractJdbcTests {
         return jdbc.queryForObject("SELECT SUM(processed_count) FROM design_business_row", Integer.class);
     }
 
-    private class RowDataflow implements DataflowJobHandler<LocalDate, Integer> {
+    private class RowDataflow implements WindDataflowJobHandler<LocalDate, Integer> {
 
         @Override
-        public List<Integer> fetch(LocalDate date, JobExecution execution) {
+        public List<Integer> fetch(LocalDate date, WindJobExecution execution) {
             JobContext context = execution.context();
             return jdbc.queryForList("SELECT id FROM design_business_row WHERE business_date = ? AND processed_count = 0 AND MOD(id, ?) = ? ORDER BY id LIMIT 2",
                     Integer.class, date.toString(), context.shardCount(), context.shardIndex());
         }
 
         @Override
-        public void process(LocalDate date, List<Integer> batch, JobExecution execution) {
+        public void process(LocalDate date, List<Integer> batch, WindJobExecution execution) {
             for (int id : batch) {
                 jdbc.update("UPDATE design_business_row SET processed_count = processed_count + 1 WHERE id = ?", id);
             }

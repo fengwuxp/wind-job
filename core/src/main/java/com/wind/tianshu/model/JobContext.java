@@ -1,6 +1,7 @@
 package com.wind.tianshu.model;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
 
@@ -9,8 +10,10 @@ import java.time.Instant;
  *
  * @param jobKey 任务身份
  * @param runId 本轮运行标识
- * @param workItemId 稳定工作标识，可辅助限定运行内的业务去重
- * @param workKey 本轮工作名称
+ * @param shardRunId 本轮分片运行标识
+ * @param shardIndex 分片序号，从零开始
+ * @param shardCount 本轮冻结的总片数
+ * @param shardParameter 可选分片参数
  * @param attemptId 本次尝试标识，不能单独用作重试间的业务幂等键
  * @param attemptNumber 本次执行代次
  * @param scheduledAt 冻结的原计划时间，业务日期由业务输入明确表达
@@ -19,5 +22,6 @@ import java.time.Instant;
  * @since 2026-10-13
  */
 @NullMarked
-public record JobContext(JobKey jobKey, String runId, String workItemId, String workKey, String attemptId, int attemptNumber, Instant scheduledAt) {
+public record JobContext(JobKey jobKey, String runId, String shardRunId, int shardIndex, int shardCount,
+                         @Nullable String shardParameter, String attemptId, int attemptNumber, Instant scheduledAt) {
 }

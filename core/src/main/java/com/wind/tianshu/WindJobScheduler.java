@@ -7,6 +7,7 @@ import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobWorkItem;
+import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -15,16 +16,16 @@ import java.util.List;
 
 /**
  * 供业务和管理调用方使用的调度能力。调用方必须处于可信应用作用域，失败使用 SchedulerException 明确区分。
- * 此能力负责已登记任务的运行控制与历史查询，不负责触发计划解析和工作生成。
+ * 此能力负责已登记任务的运行控制与历史查询；受理时由提供者生成完整分片。
  *
  * @author wuxp
  * @since 2026-10-13
  */
 @NullMarked
-public interface JobScheduler {
+public interface WindJobScheduler {
 
     /**
-     * 创建任务执行定义，初始版本由存储生成；不附带 Cron 或工作生成策略。
+     * 创建任务执行定义，初始版本由存储生成；默认使用单个逻辑分片。
      * 相同身份和相同内容重复创建返回已有定义，已有内容不同则报告冲突，不能覆盖。
      *
      * @param key 应用内稳定任务身份
@@ -36,15 +37,19 @@ public interface JobScheduler {
      */
     JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState);
 
+    /** 创建固定分片任务定义；不同的已有定义内容应报告冲突。 */
+    JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState, Sharding sharding);
+
     /**
      * 显式受理一轮运行；先识别已受理请求，再检查首次受理的启停和并发前提。
      * 请求身份在任务范围内唯一，重放返回原运行，不读取新定义重新执行。
      *
      * @param jobKey 任务身份
      * @param requestId 本次人工触发的稳定请求身份
+     * @param parameters 本次业务输入，null 表示使用定义默认输入，非 null 时整体覆盖
      * @return 已持久化的运行，不表示已经开始执行
      */
-    JobRun triggerJob(JobKey jobKey, String requestId);
+    JobRun triggerJob(JobKey jobKey, String requestId, @Nullable String parameters);
 
     /**
      * 条件暂停新运行受理；已受理运行及其合法重试继续执行。
@@ -85,6 +90,7 @@ public interface JobScheduler {
     /**
      * 处置待核实工作；操作需授权、依据及版本条件，不修改旧尝试结果。
      * 原运行的预算耗尽、已经取消或超期时不能通过人工重试绕过限制。
+     * 已终态工作仍可单独核实旧执行风险；此操作不改变业务终态或历史尝试。
      *
      * @param request 处置动作及依据
      * @return 处置后的工作视图；重复相同请求返回原处置结果

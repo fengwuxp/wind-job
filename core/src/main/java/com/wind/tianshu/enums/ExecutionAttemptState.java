@@ -9,9 +9,19 @@ package com.wind.tianshu.enums;
 public enum ExecutionAttemptState {
 
     /**
+     * 新协议已授权但尚未发放开始许可。
+     */
+    GRANTED,
+
+    /**
      * 当前执行授权有效，不证明 Handler 已开始。
      */
     ACTIVE,
+
+    /**
+     * 在许可开始前确认未执行并释放。
+     */
+    REJECTED,
 
     /**
      * 已接受成功回报。

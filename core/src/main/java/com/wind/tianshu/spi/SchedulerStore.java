@@ -4,20 +4,24 @@ import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.ExecutionPolicy;
+import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobWorkItem;
+import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ExecutionAssignment;
 import com.wind.tianshu.spi.model.LeaseRenewal;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
+import com.wind.tianshu.spi.model.ShardExecutionAssignment;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -30,6 +34,12 @@ import java.util.List;
  */
 @NullMarked
 public interface SchedulerStore {
+
+    /**
+     * 记录可信应用的稳定处理器声明；相同声明幂等，不同内容冲突。
+     * 应用信任边界由宿主的可信内网或可选认证适配承担；声明字段本身不是认证凭据。
+     */
+    void declareHandler(String application, String handlerKey, HandlerCapability capability);
 
     /**
      * 创建任务执行定义，初始版本由存储生成；不附带 Cron 或工作生成策略。
@@ -45,6 +55,42 @@ public interface SchedulerStore {
     JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState);
 
     /**
+     * 创建具有固定分片配置的定义。相同内容重放返回原定义，不同内容报告冲突。
+     * 此重载不会把旧任意工作定义转换为分片定义。
+     */
+    JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState, Sharding sharding);
+
+    /**
+     * 使用当前持久定义受理运行并在同一事务中冻结配置、有效参数和完整分片集合。
+     * 首次受理检查定义版本、启停、已有开放运行和未解除的旧执行风险；旧策略允许未知恢复也不能代替跨运行风险核实。
+     * 无版本定义可在新运行受理时按可信应用声明冻结处理器能力，不改写定义或已受理运行。
+     * 显式触发的相同身份重放比较原始参数，
+     * 不同参数或与旧工作协议共用触发身份均报告冲突；重放不重新检查版本或重新计算计划时间。
+     * null 参数表示使用定义默认值，周期触发身份及其幂等语义尚未定义。
+     */
+    JobRun acceptShardRun(JobKey key, long expectedVersion, String triggerId, Instant scheduledAt, @Nullable String parameters);
+
+    /**
+     * 只领取固定分片工作，不得将旧任意工作映射为分片。领取和旧协议共享请求身份作用域；
+     * 已发授权的同请求仅在整个批次授权和绑定仍有效且其他运行无未知执行风险时重放原批次及原到期时间；
+     * 任一失效则整个批次报告 EXECUTION_EXPIRED，发现其他运行的未知执行风险则报告状态冲突；
+     * 跨协议复用同一身份须拒绝。
+     * 同一批的 storeTime 使用本次事务中的同一次存储时间样本；重放不延长授权，但必须重新采样。
+     * 空领取不保存回执，可再次轮询；授权仍受租约与运行期限约束。
+     */
+    List<ShardExecutionAssignment> claimShards(ClaimWorkRequest request, Duration leaseDuration);
+
+    /**
+     * 原子发放开始许可，仅限新协议 GRANTED 授权；许可不是业务开始事实。
+     */
+    LeaseRenewal startAttempt(String attemptId, String workerId, String startRequestId);
+
+    /**
+     * 原子确认新协议授权尚未发放开始许可并释放；同请求幂等，旧授权不可释放。
+     */
+    void releaseNotStarted(String attemptId, String workerId, String releaseRequestId, String reason);
+
+    /**
      * 原子改变定义启停状态及版本，须与新运行受理协调。
      * ENABLED 与 PAUSED 可以互转，两者均可退役；RETIRED 不得恢复，操作不修改已有运行。
      *
@@ -58,7 +104,11 @@ public interface SchedulerStore {
     /**
      * 原子受理运行及完整工作集合。先按任务和 triggerId 查重，已受理时返回原运行。
      * 去重不能因重新加载了定义或重新计算工作输入而否认此前受理；入口负责稳定绑定原始触发身份。
-     * 首次受理核对当前定义版本、启停及适用并发条件；本契约不包含尚未确定的周期计划推进协议。
+     * 首次受理核对当前定义版本、启停及适用并发条件，并原子检查此前运行的未核实执行风险，
+     * 包括尚未被扫描为过期的失效授权；运行结束、确认业务结果或旧策略允许未知恢复均不能代替风险核实。
+     * 在新旧处理器的跨运行安全能力尚无法核实前，任何未解除的旧执行风险都会阻止新运行。
+     * 默认同一任务仅允许一个 OPEN 运行，不受 replaySafe 策略影响。
+     * 本契约不包含尚未确定的周期计划推进协议。
      * 当前命令只接受已经完整确定的工作集合，不代表动态生成协议。
      *
      * @param request 冻结定义及完整工作输入
@@ -68,8 +118,11 @@ public interface SchedulerStore {
 
     /**
      * 原子保存领取请求及授权批次；筛选可领取工作、创建尝试、递增代次须一起提交。
-     * 必须复核运行未停止、工作可领取和剩余预算，不能仅依赖先前查询。
-     * 已授予工作的相同请求返回原授权，重放不延长租约。空领取不保存回执，允许后续轮询发现新工作。
+     * 必须复核运行未停止、工作可领取、剩余预算和同一任务的其他运行是否存在未核实执行，不能仅依赖先前查询。
+     * 当前无法核实新旧处理器的跨运行安全能力时，对其他运行的未解除风险保守阻断；不限制同一运行内的安全恢复。
+     * 已授予工作的相同请求仅在批次内所有授权仍有效、仍属当前工作且其他运行无未知执行风险时返回原授权，重放不延长租约；
+     * 任一授权已失效时整个批次报告 EXECUTION_EXPIRED，不返回缩减批次或发新授权。
+     * 空领取不保存回执，允许后续轮询发现新工作。
      *
      * @param request 领取范围和幂等请求
      * @param leaseDuration 调度运行时选定的正数租约时长
@@ -80,6 +133,7 @@ public interface SchedulerStore {
     /**
      * 条件续租当前执行授权，到期点不能晚于本次尝试的固定截止时间。
      * 已过期、代次不符或执行者不符应返回明确错误；与回收竞争须以提交时事实裁决。
+     * 返回的 storeTime 是此次续租事务中检查授权及计算到期点使用的存储时间。
      *
      * @param attemptId 当前尝试身份，工作归属及代次从持久记录定位
      * @param workerId 获授权的 Worker 进程身份
@@ -89,7 +143,16 @@ public interface SchedulerStore {
     LeaseRenewal renew(String attemptId, String workerId, Duration leaseDuration);
 
     /**
-     * 原子确认结果并推进工作。先返回已接受的重复回报，再检查本次条件；冲突结果不可覆盖。
+     * 原子确认执行事实并根据冻结策略及当前事实决定工作后继。相同回报重放返回原结果，分类变化须冲突。
+     * 首次回报须持有有效授权；不可重试的失败不能自动重试。异常或停止不代表外部副作用已回滚。
+     *
+     * @param request 执行事实，失败是否可重试由执行者明确报告
+     */
+    void reportAttempt(ReportExecutionRequest request);
+
+    /**
+     * 过渡入口：原子确认结果并推进工作。先返回已接受的重复回报，再检查本次条件；冲突结果不可覆盖。
+     * 首次提交的 nextState 必须与提供者决策一致；不再允许调用方自行选择后继。
      * 首次确认须同时核对有效授权、运行和工作版本；READY 后继仅在未停止且预算、期限允许时成立。
      * FAILED/CANCELLED 后继不能隐藏任何相关未核实执行，未知须保留 BLOCKED；不得改写历史尝试。
      * READY 的可领取时间由提交边界按当前存储时间与运行快照的 retryDelay 计算，调用方不传绝对时间。
@@ -104,6 +167,17 @@ public interface SchedulerStore {
                             JobWorkItemState nextState);
 
     /**
+     * 原子回收过期的当前尝试，依据持久事实及冻结策略决定后继；未到期或非当前授权时返回 false。
+     * 未确认执行始终保留风险，重复扫描不改变结果或延迟时间。
+     *
+     * @param attemptId 被回收的尝试身份
+     * @param workerId 原获授权的进程身份
+     * @return 本次回收成功为 true，条件不成立为 false
+     */
+    boolean expireAttempt(String attemptId, String workerId);
+
+    /**
+     * 过渡入口：首次提交时所给后继必须等于提供者根据当前事实计算的结果。
      * 原子回收已过期的当前尝试并保留 EXPIRED 历史；提交时重新检查当前到期条件，避免覆盖并发续租。
      * 仅允许推进到 READY 或 BLOCKED；安全重试不清除旧尝试的未核实事实。
      * READY 的可领取时间与回收结果在同一提交边界内根据冻结 retryDelay 生成。
@@ -128,6 +202,16 @@ public interface SchedulerStore {
     JobRun requestCancellation(String runId);
 
     /**
+     * 依据存储侧时间、运行停止事实及未知历史，原子结束待领取工作。
+     * 工作非 READY 或运行尚未停止时返回 false，存储失败仍须抛错。
+     *
+     * @param workItemId 指定工作
+     * @return 本次处理成功为 true，条件不成立时为 false
+     */
+    boolean stopWorkItem(String workItemId);
+
+    /**
+     * 过渡入口：所给后继必须等于提供者根据当前事实计算的结果。
      * 条件结束已停止运行中的待领取工作。存在未核实历史时必须保留 BLOCKED，不能仅看 READY。
      * 仅允许 CANCELLED、FAILED 或 BLOCKED；不能处理仍有有效授权的工作。
      *
@@ -142,6 +226,9 @@ public interface SchedulerStore {
     /**
      * 原子保存核实处置及工作变化；先识别相同请求，再检查版本、授权范围和运行控制条件。
      * 重试不能突破预算或停止条件；历史尝试及原处置依据必须保留。
+     * 业务结果确认本身不证明旧执行不再产生副作用，不能仅因此清除未核实执行风险。
+     * CONFIRM_EXECUTION_SAFE 仅在无活动授权且风险存在时记录全部旧执行不再产生冲突的核实依据，
+     * 清除风险但不更改业务状态、运行终态或历史尝试；已结束工作也可核实。
      *
      * @param request 可信调用边界确认的处置请求
      * @return 实际提交或幂等命中的工作结果

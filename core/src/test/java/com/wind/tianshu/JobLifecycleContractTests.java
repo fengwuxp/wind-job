@@ -82,9 +82,10 @@ class JobLifecycleContractTests {
     }
 
     @Test
-    void testFinalFailureCannotHideUnconfirmedHistory() {
-        assertThrows(IllegalArgumentException.class, () -> new JobWorkItem("work-1", "run-1", "account-range", "{}",
-                JobWorkItemState.FAILED, null, true, AVAILABLE_AT, 3L));
+    void testConfirmedFailureCanRetainUnconfirmedExecution() {
+        JobWorkItem work = new JobWorkItem("work-1", "run-1", "account-range", "{}",
+                JobWorkItemState.FAILED, null, true, AVAILABLE_AT, 3L);
+        assertTrue(work.unresolvedExecution());
     }
 
     @Test

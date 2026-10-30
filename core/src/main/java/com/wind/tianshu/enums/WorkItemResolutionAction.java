@@ -24,6 +24,11 @@ public enum WorkItemResolutionAction {
     RETRY,
 
     /**
+     * 已核实所有未确认尝试及迟到下游副作用不会产生冲突，不改变业务结果。
+     */
+    CONFIRM_EXECUTION_SAFE,
+
+    /**
      * 明确放弃继续处理，不声明业务未发生或旧进程已经退出。
      */
     ABANDON;

@@ -5,11 +5,9 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.support.design.H2JobExecutionDesign;
-import com.wind.tianshu.support.design.JobExecutionDesign;
-import com.wind.tianshu.support.design.JobExecutionDesign.DataflowJobHandler;
 import com.wind.tianshu.support.design.JobExecutionDesign.ExecutionAssignment;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobExecution;
-import com.wind.tianshu.support.design.JobExecutionDesign.JobHandler;
+import com.wind.tianshu.support.design.JobExecutionDesign.HandlerBinding;
+import com.wind.tianshu.support.design.JobExecutionDesign.HandlerCapability;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobRun;
 import com.wind.tianshu.support.design.JobExecutionDesign.JobSpec;
 import com.wind.tianshu.support.design.JobExecutionDesign.RecoveryPolicy;
@@ -50,6 +48,8 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
 
     private static final JobKey JOB = new JobKey("sample", "recoverable-scan");
 
+    private static final HandlerCapability CAPABILITY = new HandlerCapability("v1", RecoveryMode.INCLUDING_UNCONFIRMED, true);
+
     private H2JobExecutionDesign scheduler;
 
     private H2JobExecutionDesign second;
@@ -57,6 +57,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
     @BeforeEach
     void prepareRecoveryRows() {
         scheduler = new H2JobExecutionDesign(jdbc, transactionManager, mapper, clock);
+        scheduler.declareHandler("sample", "scan", CAPABILITY);
         second = new H2JobExecutionDesign(jdbc, transactionManager, mapper, clock);
         jdbc.execute("DROP TABLE IF EXISTS design_recovery_row");
         jdbc.execute("CREATE TABLE design_recovery_row (id INTEGER PRIMARY KEY, applied_count INTEGER NOT NULL)");
@@ -75,13 +76,13 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
 
         assertEquals(ShardState.READY, second.shards(run.runId()).getFirst().state());
         assertEquals(NOW.plusSeconds(2), second.shards(run.runId()).getFirst().availableAt());
-        assertTrue(second.claim("worker-b", Set.of("scan"), 1).isEmpty());
+        assertTrue(second.claim("sample", "worker-b", Map.of("scan", CAPABILITY), 1).isEmpty());
         clock.advance(Duration.ofSeconds(2));
-        ExecutionAssignment retry = second.claim("worker-b", Set.of("scan"), 1).getFirst();
+        ExecutionAssignment retry = second.claim("sample", "worker-b", Map.of("scan", CAPABILITY), 1).getFirst();
         execute(retry, successfulWrite());
 
         assertEquals(first.context().runId(), retry.context().runId());
-        assertEquals(first.context().shardId(), retry.context().shardId());
+        assertEquals(first.context().shardRunId(), retry.context().shardRunId());
         assertNotEquals(first.context().attemptId(), retry.context().attemptId());
         assertEquals(2, retry.context().attemptNumber());
         assertEquals(first.parameters(), retry.parameters());
@@ -96,7 +97,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         execute(claim(), failingHandler());
 
         assertEquals(RunState.FAILED, second.getRun(run.runId()).state());
-        assertTrue(second.claim("worker-b", Set.of("scan"), 1).isEmpty());
+        assertTrue(second.claim("sample", "worker-b", Map.of("scan", CAPABILITY), 1).isEmpty());
         assertEquals(0, second.shards(run.runId()).getFirst().retries());
     }
 
@@ -110,7 +111,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         assertEquals(RunState.FAILED, second.getRun(run.runId()).state());
         assertEquals(1, second.shards(run.runId()).getFirst().retries());
         assertEquals(2, second.attempts(run.runId()).size());
-        assertTrue(second.claim("worker-b", Set.of("scan"), 1).isEmpty());
+        assertTrue(second.claim("sample", "worker-b", Map.of("scan", CAPABILITY), 1).isEmpty());
     }
 
     @Test
@@ -139,7 +140,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         assertEquals(ShardState.BLOCKED, second.shards(run.runId()).getFirst().state());
         assertEquals(RunState.OPEN, second.getRun(run.runId()).state());
         assertEquals(List.of(AttemptState.EXPIRED), attemptStates(run));
-        assertTrue(second.claim("worker-b", Set.of("scan"), 1).isEmpty());
+        assertTrue(second.claim("sample", "worker-b", Map.of("scan", CAPABILITY), 1).isEmpty());
     }
 
     @Test
@@ -196,11 +197,11 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         ExecutionAssignment recovered = claim();
         execute(recovered, successfulWrite());
 
-        SchedulerException late = assertThrows(SchedulerException.class, () -> second.report(lost, ExecutionOutcome.SUCCEEDED, null));
+        SchedulerException late = assertThrows(SchedulerException.class, () -> second.report(lost, ExecutionOutcome.SUCCEEDED, null, false));
 
         assertEquals(SchedulerError.EXECUTION_EXPIRED, late.getError());
         assertEquals(1, appliedWrites());
-        assertEquals(lost.context().shardId(), recovered.context().shardId());
+        assertEquals(lost.context().shardRunId(), recovered.context().shardRunId());
         assertEquals(2, recovered.context().attemptNumber());
         assertEquals(RunState.SUCCEEDED, second.getRun(run.runId()).state());
         assertEquals(List.of(AttemptState.EXPIRED, AttemptState.SUCCEEDED), attemptStates(run));
@@ -210,11 +211,11 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
     void testUnknownReportReplayDoesNotSpendBudgetOrPostponeRetry() {
         JobRun run = createRun(RecoveryMode.INCLUDING_UNCONFIRMED, 1);
         ExecutionAssignment assignment = claim();
-        scheduler.report(assignment, ExecutionOutcome.UNCONFIRMED, "下游结果未知");
+        scheduler.report(assignment, ExecutionOutcome.UNCONFIRMED, "下游结果未知", false);
         clock.advance(Duration.ofSeconds(1));
 
-        second.report(assignment, ExecutionOutcome.UNCONFIRMED, "下游结果未知");
-        SchedulerException conflict = assertThrows(SchedulerException.class, () -> second.report(assignment, ExecutionOutcome.FAILED, "已失败"));
+        second.report(assignment, ExecutionOutcome.UNCONFIRMED, "下游结果未知", false);
+        SchedulerException conflict = assertThrows(SchedulerException.class, () -> second.report(assignment, ExecutionOutcome.FAILED, "已失败", true));
 
         assertEquals(SchedulerError.REQUEST_CONFLICT, conflict.getError());
         assertEquals(1, scheduler.shards(run.runId()).getFirst().retries());
@@ -259,7 +260,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         scheduler.cancelRun(run.runId());
 
         assertEquals(RunState.UNKNOWN, second.getRun(run.runId()).state());
-        assertTrue(scheduler.claim("worker-a", Set.of("scan"), 1).isEmpty());
+        assertTrue(scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 1).isEmpty());
         assertEquals(List.of(AttemptState.EXPIRED), attemptStates(run));
     }
 
@@ -269,15 +270,15 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         String shardId = scheduler.shards(run.runId()).getFirst().shardId();
         for (int turn = 0; turn < 2; turn++) {
             ExecutionAssignment assignment = claim();
-            execute(assignment, JobExecutionDesign.streaming(new PendingRows(() -> second.requestYield(assignment))));
+            execute(assignment, WindDataflowJobHandlers.streaming(new PendingRows(() -> second.requestYield(assignment))));
         }
 
         ExecutionAssignment last = claim();
-        execute(last, JobExecutionDesign.streaming(new PendingRows(() -> { })));
+        execute(last, WindDataflowJobHandlers.streaming(new PendingRows(() -> { })));
 
         assertEquals(3, appliedWrites());
         assertEquals(3, last.context().attemptNumber());
-        assertEquals(shardId, last.context().shardId());
+        assertEquals(shardId, last.context().shardRunId());
         assertEquals(0, second.shards(run.runId()).getFirst().retries());
         assertEquals(List.of(AttemptState.YIELDED, AttemptState.YIELDED, AttemptState.SUCCEEDED), attemptStates(run));
         assertEquals(RunState.SUCCEEDED, second.getRun(run.runId()).state());
@@ -287,11 +288,11 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
     void testFailureAfterYieldCanStillUseRetryBudget() {
         JobRun run = createRun(RecoveryMode.AFTER_FAILURE, 1);
         ExecutionAssignment first = claim();
-        execute(first, JobExecutionDesign.streaming(new PendingRows(() -> second.requestYield(first))));
+        execute(first, WindDataflowJobHandlers.streaming(new PendingRows(() -> second.requestYield(first))));
         execute(claim(), failingHandler());
         clock.advance(Duration.ofSeconds(2));
 
-        execute(claim(), JobExecutionDesign.streaming(new PendingRows(() -> { })));
+        execute(claim(), WindDataflowJobHandlers.streaming(new PendingRows(() -> { })));
 
         assertEquals(3, appliedWrites());
         assertEquals(1, second.shards(run.runId()).getFirst().retries());
@@ -302,7 +303,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
     void testCancellationTakesPrecedenceOverYieldAtAtomicCompletion() {
         JobRun run = createRun(RecoveryMode.NONE, 0);
         ExecutionAssignment assignment = claim();
-        execute(assignment, JobExecutionDesign.streaming(new PendingRows(() -> {
+        execute(assignment, WindDataflowJobHandlers.streaming(new PendingRows(() -> {
             second.requestYield(assignment);
             second.cancelRun(run.runId());
         })));
@@ -310,7 +311,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         assertEquals(1, appliedWrites());
         assertEquals(List.of(AttemptState.CANCELLED), attemptStates(run));
         assertEquals(RunState.CANCELLED, second.getRun(run.runId()).state());
-        assertTrue(scheduler.claim("worker-a", Set.of("scan"), 1).isEmpty());
+        assertTrue(scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 1).isEmpty());
     }
 
     @Test
@@ -324,7 +325,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
 
         assertEquals(ShardState.BLOCKED, second.shards(run.runId()).getFirst().state());
         assertEquals(List.of(AttemptState.EXPIRED), attemptStates(run));
-        assertTrue(scheduler.claim("worker-a", Set.of("scan"), 1).isEmpty());
+        assertTrue(scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 1).isEmpty());
     }
 
     @Test
@@ -348,7 +349,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         ExecutionAssignment assignment = claim();
         jdbc.execute("ALTER TABLE simulation_record ADD CONSTRAINT reject_retry_ready CHECK (record_kind <> 'design_shard' OR record_value NOT LIKE '%\"state\":\"READY\"%')");
         try {
-            assertThrows(RuntimeException.class, () -> scheduler.report(assignment, ExecutionOutcome.FAILED, "失败回报"));
+            assertThrows(RuntimeException.class, () -> scheduler.report(assignment, ExecutionOutcome.FAILED, "失败回报", true));
             assertEquals(List.of(AttemptState.ACTIVE), attemptStates(run));
             assertEquals(0, second.shards(run.runId()).getFirst().retries());
             assertEquals(ShardState.CLAIMED, second.shards(run.runId()).getFirst().state());
@@ -356,7 +357,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
             jdbc.execute("ALTER TABLE simulation_record DROP CONSTRAINT reject_retry_ready");
         }
 
-        second.report(assignment, ExecutionOutcome.FAILED, "失败回报");
+        second.report(assignment, ExecutionOutcome.FAILED, "失败回报", true);
 
         assertEquals(List.of(AttemptState.FAILED), attemptStates(run));
         assertEquals(1, scheduler.shards(run.runId()).getFirst().retries());
@@ -375,7 +376,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
 
         assertEquals(RunState.UNKNOWN, scheduler.getRun(run.runId()).state());
         assertEquals(List.of(AttemptState.EXPIRED), attemptStates(run));
-        assertTrue(second.claim("worker-b", Set.of("scan"), 1).isEmpty());
+        assertTrue(second.claim("sample", "worker-b", Map.of("scan", CAPABILITY), 1).isEmpty());
     }
 
     @Test
@@ -383,7 +384,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         RecoveryPolicy policy = new RecoveryPolicy(RecoveryMode.NONE, 0, Duration.ZERO);
         scheduler.createJob(JOB, new JobSpec("scan", "input", new Sharding(2, Map.of()), policy));
         JobRun run = scheduler.triggerJob(JOB, "two-shards", null);
-        List<ExecutionAssignment> assignments = scheduler.claim("worker-a", Set.of("scan"), 2);
+        List<ExecutionAssignment> assignments = scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 2);
         execute(assignments.getFirst(), failingHandler());
         assertEquals(RunState.OPEN, scheduler.getRun(run.runId()).state());
 
@@ -399,7 +400,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         RecoveryPolicy policy = new RecoveryPolicy(RecoveryMode.INCLUDING_UNCONFIRMED, 0, Duration.ZERO);
         scheduler.createJob(JOB, new JobSpec("scan", "input", new Sharding(2, Map.of()), policy));
         JobRun run = scheduler.triggerJob(JOB, "mixed-result", null);
-        List<ExecutionAssignment> assignments = scheduler.claim("worker-a", Set.of("scan"), 2);
+        List<ExecutionAssignment> assignments = scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 2);
         execute(assignments.getFirst(), failingHandler());
         clock.advance(Duration.ofSeconds(30));
 
@@ -417,18 +418,18 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
     }
 
     private ExecutionAssignment claim() {
-        return scheduler.claim("worker-a", Set.of("scan"), 1).getFirst();
+        return scheduler.claim("sample", "worker-a", Map.of("scan", CAPABILITY), 1).getFirst();
     }
 
-    private void execute(ExecutionAssignment assignment, JobHandler<String> handler) {
-        scheduler.execute(assignment, Function.identity(), handler);
+    private void execute(ExecutionAssignment assignment, WindJobHandler<String> handler) {
+        scheduler.execute(assignment, new HandlerBinding<>(assignment.handlerKey(), CAPABILITY, Function.identity(), handler));
     }
 
-    private JobHandler<String> successfulWrite() {
+    private WindJobHandler<String> successfulWrite() {
         return (parameters, execution) -> jdbc.update("UPDATE design_recovery_row SET applied_count = 1 WHERE id = 1 AND applied_count = 0");
     }
 
-    private JobHandler<String> failingHandler() {
+    private WindJobHandler<String> failingHandler() {
         return (parameters, execution) -> {
             throw new IllegalStateException("业务未完成");
         };
@@ -462,7 +463,7 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         return operation.call();
     }
 
-    private class PendingRows implements DataflowJobHandler<String, Integer> {
+    private class PendingRows implements WindDataflowJobHandler<String, Integer> {
 
         private final Runnable afterBatch;
 
@@ -471,12 +472,12 @@ class JobRecoveryDesignTests extends AbstractJdbcTests {
         }
 
         @Override
-        public List<Integer> fetch(String parameters, JobExecution execution) {
+        public List<Integer> fetch(String parameters, WindJobExecution execution) {
             return jdbc.queryForList("SELECT id FROM design_recovery_row WHERE applied_count = 0 ORDER BY id LIMIT 1", Integer.class);
         }
 
         @Override
-        public void process(String parameters, List<Integer> batch, JobExecution execution) {
+        public void process(String parameters, List<Integer> batch, WindJobExecution execution) {
             for (int id : batch) {
                 jdbc.update("UPDATE design_recovery_row SET applied_count = applied_count + 1 WHERE id = ?", id);
             }

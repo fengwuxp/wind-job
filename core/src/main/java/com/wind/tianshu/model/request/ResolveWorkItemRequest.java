@@ -4,7 +4,7 @@ import com.wind.tianshu.enums.WorkItemResolutionAction;
 import org.jspecify.annotations.NullMarked;
 
 /**
- * 对待核实工作的有依据处置；保留原尝试历史，不重置预算，不突破运行停止条件。
+ * 对待核实工作或其旧执行风险的有依据处置；保留原尝试历史，不重置预算，不突破运行停止条件。
  *
  * @param workItemId 待核实工作
  * @param expectedVersion 本次判断所依据的工作版本
