@@ -3,6 +3,7 @@ package com.wind.tianshu.client.http;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.spi.SchedulerClient;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ExecutionAssignment;
@@ -27,6 +28,7 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -100,8 +102,18 @@ public final class HttpSchedulerClient implements SchedulerClient, AutoCloseable
     public void declareHandler(String application, String handlerKey, HandlerCapability capability) {
         requireApplication(application);
         ObjectNode request = request().put("handlerKey", handlerKey);
-        request.set("capability", mapper.valueToTree(capability));
+        request.set("capability", capabilityNode(capability));
         confirm(call("declarations", request, true));
+    }
+
+    @Override
+    public void reportWorkerStatus(WorkerStatus status) {
+        requireApplication(status.application());
+        requireWorker(status.workerId());
+        ObjectNode request = request().put("sequence", status.sequence()).put("phase", status.phase().name())
+                .put("capacity", status.capacity()).put("occupiedCapacity", status.occupiedCapacity());
+        request.set("handlerCapabilities", capabilitiesNode(status.handlerCapabilities()));
+        confirm(call("status", request, false));
     }
 
     /** HTTP v2 不承接旧任意工作领取；不能隐式变成固定分片。 */
@@ -118,7 +130,7 @@ public final class HttpSchedulerClient implements SchedulerClient, AutoCloseable
             throw new SchedulerException(SchedulerError.STATE_CONFLICT, "HTTP v2 需要完整处理能力和开始许可");
         }
         ObjectNode request = request().put("requestId", claim.requestId()).put("capacity", claim.capacity());
-        request.set("handlerCapabilities", mapper.valueToTree(claim.handlerCapabilities()));
+        request.set("handlerCapabilities", capabilitiesNode(claim.handlerCapabilities()));
         JsonNode result = call("claims", request, false);
         try {
             if (!result.isArray() || result.size() > claim.capacity()) {
@@ -126,6 +138,7 @@ public final class HttpSchedulerClient implements SchedulerClient, AutoCloseable
             }
             List<ShardExecutionAssignment> assignments = new ArrayList<>();
             for (JsonNode item : result) {
+                normalizeCapability(item.path("handlerCapability"));
                 ShardExecutionAssignment assignment = mapper.treeToValue(item, ShardExecutionAssignment.class);
                 var context = assignment.context();
                 if (context == null || context.jobKey() == null || !application.equals(context.jobKey().application())) {
@@ -171,8 +184,38 @@ public final class HttpSchedulerClient implements SchedulerClient, AutoCloseable
     @Override
     public void report(ReportExecutionRequest report) {
         requireWorker(report.workerId());
-        confirm(call("reports", request().put("attemptId", report.attemptId()).put("outcome", report.outcome().name())
-                .put("detail", report.detail()).put("retryable", report.retryable()), false));
+        ObjectNode request = request().put("attemptId", report.attemptId()).put("outcome", report.outcome().name())
+                .put("detail", report.detail()).put("retryable", report.retryable());
+        if (report.yieldRequested()) {
+            request.put("yieldRequested", true);
+        }
+        confirm(call("reports", request, false));
+    }
+
+    /** 缺省能力沿用旧报文；新能力必须由服务端明确接受，不能静默降级。 */
+    private ObjectNode capabilityNode(HandlerCapability capability) {
+        ObjectNode value = mapper.valueToTree(capability);
+        if (!capability.safeYield()) {
+            value.remove("safeYield");
+        }
+        return value;
+    }
+
+    private ObjectNode capabilitiesNode(Map<String, HandlerCapability> capabilities) {
+        ObjectNode value = mapper.createObjectNode();
+        capabilities.forEach((key, capability) -> value.set(key, capabilityNode(capability)));
+        return value;
+    }
+
+    /** 仅允许旧能力缺少新增字段；其它必需字段仍由严格反序列化校验。 */
+    private static void normalizeCapability(JsonNode value) {
+        if (value instanceof ObjectNode capability) {
+            if (!capability.has("safeYield")) {
+                capability.put("safeYield", false);
+            } else if (!capability.required("safeYield").isBoolean()) {
+                throw new IllegalArgumentException("让出能力必须为布尔值");
+            }
+        }
     }
 
     private JsonNode call(String operation, ObjectNode request, boolean control) {

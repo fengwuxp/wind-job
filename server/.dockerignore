@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!target/
+!target/wind-tianshu-server.jar
+!target/lib/
+!target/lib/**

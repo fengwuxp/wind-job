@@ -1,14 +1,24 @@
 # 天枢 core 顶层设计
 
-日期：2026-10-30。架构类型：分布式调度基础设施的系统架构与核心契约设计。稳定目标见[项目宗旨](项目宗旨.md)，执行约定见[AGENTS.md](../AGENTS.md)。
+日期：2026-11-03。架构类型：分布式调度基础设施的系统架构与核心契约设计。稳定目标见[项目宗旨](项目宗旨.md)，执行约定见[AGENTS.md](../AGENTS.md)。
 
 状态：**执行主链路及 HTTP v2 已有证据；Client/Server 缺省不鉴权，只保留可选认证抽象，旧会话实现已退出**。第 1—7 节描述目标及取舍，重点看第 4.3—4.4、5.5、6.5 节；当前实现和接入方式以第 8.15 节为准。完整 C05/C06 仍未完成，不以测试通过代替 ElasticJob 基线覆盖或生产可用。
+
+当前接入契约与后续目标分开如下；正文中的迁移讨论不替代此表和实际Java/HTTP契约：
+
+| 对象 | 当前实现 | 后续目标／边界 |
+| --- | --- | --- |
+| 分片运行 | JobWorkItem；业务上下文使用shardRunId，管理明细仍返回workItemId | JobShardRun是目标名称，未迁移；不因命名讨论改写历史或复制模型 |
+| 重试预算 | maxAttempts至少1，包含首次执行；已确认未开始的REJECTED及安全让出的YIELDED不占预算 | maxRetries是目标表达，当前HTTP/Java不接收该字段 |
+| 尝试期限 | attemptTimeout必填正Duration，自授权起算；runTimeout可空 | 可选业务超时仍需单独设计，不能按目标草案传null |
+| 正常让出 | safeYield默认false；显式声明后，Worker关闭在安全边界协作退出，再原子回报并同轮续做 | 不提供强制中断、业务进度引擎或远程迁移；超时/失联不能当作让出 |
+| 治理操作 | 配置更新、带请求身份的状态变更／取消与各自审计；旧签名保持兼容 | 默认内网操作者仅声明；旧无审计调用不补造历史，完整Console仍待交付 |
 
 ## 1. 结论与范围
 
 背景是现有 core 已较多表达执行留痕和恢复，却尚未完整表达定时、分片和数据流。目标是让常驻 Java/Spring 服务以少量业务接口获得这些能力，同时让管理端复用同一套治理规则。
 
-运行目标：**单集群内网中，多调度副本协同受理、Worker 拉取执行；关键依赖异常时可控暂停，恢复后依据持久事实继续。** K8s 是默认部署环境，寻址与平台适配留在外围。网络故障期间持续调度、跨地域双活、自研共识不作为首版目标；普通超时、进程重启、滚动发布和单个 Worker 失联仍需正确处理。
+运行目标：**单集群内网中，Worker 拉取执行；关键依赖异常时可控暂停，恢复后依据持久事实继续。** 当前优先验证单活动 Server 与内嵌文件存储的轻量模式，多调度副本通过共享存储协同的目标保留。两种模式均要求原子调度事实；轻量模式不承诺 Server 故障期间持续服务。K8s 是默认部署环境，寻址与平台适配留在外围。网络故障期间持续调度、跨地域双活、自研共识不作为首版目标；普通超时、进程重启、滚动发布和单个 Worker 失联仍需正确处理。
 
 保留四种独立事实：**JobDefinition → JobRun → JobShardRun → ExecutionAttempt**。JobShardRun 是某一轮中的分片运行，静态分片配置由 Sharding 表达。保留业务处理、任务调度、执行通信、原子存储四个责任边界，不按表或页面拆出更多浅服务。
 
@@ -77,8 +87,8 @@
 | `LeaseRenewal` | 保留最小表达 | 有效期及是否要求协作停止；取消/让出意图由控制面保存，无用例依据不扩张为控制协议体系 |
 | `ReportExecutionRequest` | 保留并补语义 | 执行者回报事实，提供者决定后继；结果未知及不可重试错误的映射需进一步验证 |
 | `JobDefinitionState` | 保留 | ENABLED / PAUSED / RETIRED；暂停不等于取消既有运行 |
-| `JobRunState` | 修改 | OPEN 与汇总结果；以 UNKNOWN 替代含义不清的 ABANDONED |
-| `JobWorkItemState` | 修改并改名 | `JobShardRunState`；保留必要状态，ABANDONED 改为 UNKNOWN |
+| `JobRunState` | 部分已落地 | UNKNOWN 已追加用于自动收尾；ABANDONED 暂留旧记录及人工处置，不改写历史 |
+| `JobWorkItemState` | 部分已落地 | UNKNOWN 已追加；`JobShardRunState` 改名及旧 ABANDONED 迁移仍待处理 |
 | `ExecutionAttemptState` | 修改 | 保留已确认与未确认尝试事实，增加 YIELDED |
 | `ExecutionOutcome` | 保留四类事实 | SUCCEEDED / FAILED / STOPPED / UNCONFIRMED；STOPPED 由提供者结合当前意图裁决为取消或 YIELDED，不新增 YIELDED 回报值 |
 | `WorkItemResolutionAction` | 修改并改名 | `ShardRunResolutionAction`；确认、恢复、结束处理的边界见第 5 节 |
@@ -143,11 +153,13 @@ Run 的 specSnapshot 是受理时复制并应用本次参数覆盖后的执行�
 
 ### 3.4 处理器能力、运行策略与兼容
 
-恢复意愿是任务配置，安全重复/重叠和安全让出是处理器能力。由开发者在既有绑定中声明允许范围，控制台只能在此范围内启用；有效策略取二者交集。增加少量有消费者的绑定元数据即可，不新建通用能力平台。接入声明、受理与本地绑定检查的具体协议仍需 C05 验证。
+恢复意愿是任务配置，安全重复/重叠和安全让出是处理器能力。由开发者在既有绑定中声明允许范围，控制台只能在此范围内启用；有效策略取二者交集。增加少量有消费者的绑定元数据即可，不新建通用能力平台。接入声明、受理与本地绑定检查已有正式 Java/HTTP/H2 验证，实际业务采用与生产环境仍待验证。
 
 同一 handlerKey 的参数与安全承诺应保持兼容。破坏性变更使用新的处理器标识或明确版本，不让同名、不兼容的实例领取同一任务。配置快照不能冻结代码；能力声明与当前绑定不相容时要拒绝执行并可诊断，不能用重试掩盖解码错误。Worker 应由当前本地绑定生成能力声明，并在发现绑定不兼容后刷新或停止声明，避免反复领取并产生无限拒绝记录；真实接入的刷新与退避尚未验证。
 
-业务只报告真实结果，运行时负责将结果映射到核心事实：正常返回为成功；一般异常仅说明未正常完成，不能证明没有副作用；参数错误等确定不可重试失败要停止自动重试；下游结果无法确认时必须能显式表达未知。不可重试分类需要随 FAILED 回报传递给决策处，不能只保存在日志中；禁止按异常消息字符串猜测，不新增错误策略 SPI。V13 已在测试候选中验证有限分类和重放比较，正式 core/Worker 及实际业务编码适配尚未迁移。
+业务只报告真实结果，运行时负责将结果映射到核心事实：正常返回为成功；一般异常仅说明未正常完成，不能证明没有副作用；参数错误等确定不可重试失败要停止自动重试；下游结果无法确认时必须能显式表达未知。不可重试分类需要随 FAILED 回报传递给决策处，不能只保存在日志中；禁止按异常消息字符串猜测，不新增错误策略 SPI。有限分类和重放比较已迁入正式 core/Worker。decoder 定性为纯输入转换，普通 RuntimeException 按不可重试参数失败，显式 WindJobFailureException 保留结果未知/不可重试语义；业务 Handler 的普通异常仍按冻结策略决定重试。实际业务编码适配仍需应用侧验证。
+
+Worker 失败诊断使用可选的本地 BiConsumer<JobContext, Throwable> 构造参数，不增加公共异常模型或日志平台。默认日志只包含执行关联及异常类型；宿主回调可访问原始 cause，并负责脱敏、访问和保留策略。回调同步、可能并发，必须快速且有界；RuntimeException 被隔离，不能改变业务结果。旧构造器保留，但旧 decoder 若依靠普通异常自动重试，需将临时依赖操作移入 Handler。
 
 ### 3.5 业务承接与扩展的变化位置
 
@@ -164,7 +176,7 @@ Run 的 specSnapshot 是受理时复制并应用本次参数覆盖后的执行�
 
 ## 4. 开发者使用与管理契约
 
-以下是 Java 形状和流程说明。业务执行入口、上下文及数据流组合已迁入正式 core；任务管理、调度协议及生产运行时仍未按目标设计完成。
+以下同时标明已落地能力与目标流程。业务入口、执行协议、实例观察、完整配置更新及周期计划已有正式契约；已有正式内嵌存储和最小管理HTTP；历史重跑、完整管理治理HTTP及统一操作者审计仍未完成。
 
 ### 4.1 普通与数据流任务
 
@@ -196,23 +208,24 @@ Worker 可对具备安全续做能力的任务请求正常让出，模板在安�
 | 操作草案 | 调用意图 | 核心承诺 |
 | --- | --- | --- |
 | `createJob(key, spec, initialState)` | 首次建立定义 | 内容相同可重放，已存在且不同则冲突；应用启动不能覆盖管理修改 |
-| `updateJob(key, expectedVersion, spec)` | 修改计划、参数、分片或执行规则 | 原子校验版本、保存审计；已受理运行不变；handler 及恢复能力变更需核对代码兼容与业务责任 |
+| `updateJob(UpdateJobRequest)` | 修改计划、参数、分片或执行规则 | 已实现版本条件、稳定 requestId、操作者/原因及前后审计；已受理运行不变，handler 及恢复能力变更复核声明上限 |
 | `triggerJob(request)` | 立即执行当前定义，可指定本次参数 | 返回已受理 Run，不表示执行完成；参数整体替换而非隐式 JSON 深合并 |
 | `rerun(request)` | 按旧运行快照重新执行全部或选定片 | 新 runId、记录 sourceRunId；冻结原片号/总数/有效参数，不改旧历史 |
 | `pauseJob / resumeJob / retireJob` | 治理定义 | 延续现有版本前提；暂停/退役阻止新运行，既有运行独立收尾 |
 | `cancelRun(runId)` | 请求停止本轮 | 幂等记录取消意图；未开始片停止，在途片协作退出；不是立即成功的硬终止 |
 | `resolveShardRun(request)` | 处置 BLOCKED 片或核实 UNKNOWN 片的旧执行 | 检查版本、证据、权限及执行风险，审计处置；不改写旧 Attempt |
+| `queryWorkItemResolutions(workItemId, afterVersion, limit)` | 查询已提交的人工处置事实 | 当前 Java 契约，按结果版本升序排他分页；保留动作、依据、操作人、时间及当时结果，重放不新增历史 |
 | `findJob / findRun / queryJobs / queryRuns / queryShardRuns / queryAttempts` | 开发排障与管理查询 | 应用范围、时间、状态、游标和限制清晰；返回事实视图，不返回 ORM 对象 |
 
 触发请求包含 jobKey、requestId 和可选参数覆盖；未指定时使用定义默认值。去重作用域为应用内的操作类型 + 目标 + requestId；相同身份不同内容冲突，相同内容返回原受理结果。查询当前配置再提交请求的间隙不能悄悄改变已接受请求的快照。
 
-首版的一次性执行采用立即显式触发。指定未来时刻执行一次、逐周期历史补跑暂不加入；若实际任务需要，应在 C02 补需求后扩展计划语义，不能宣称已经支持。Cron 的候选方言为六字段、含秒、无年份，使用显式时区；特殊字符、日/星期组合及 DST 规则须在 C05 选定解析实现时形成可执行例子，不能由不同适配器自行解释。
+首版的一次性执行采用立即显式触发；指定未来时刻执行一次、逐周期历史补跑暂不加入。正式 Cron 为六字段、含秒、无年份、显式时区，拒绝宏；解析与 DST 依据见第 5.4 节，不能由适配器各自解释。JobSpec 组合可变配置，JobDefinition 是带身份/状态/版本的查询事实；同名概念不再拆出独立计划管理服务。
 
 PAUSED 暂时沿用“拒绝所有新运行”的契约，包括手动触发与重跑；不暗加绕过暂停的 force 开关。resume 只恢复后续计划，不补暂停期间的触发。RETIRED 不再接受新的更新和运行，历史仍可查询。
 
 重跑旧运行要求其已结束；仍有 BLOCKED 片时先处置。默认提供“全部”与“明确选片”，管理端可查询失败片后让用户确认选择。UNKNOWN 片不能仅因 Run 已结束就绕过恢复安全要求；要依据原执行规则或可靠的业务核实证据。需要新配置或新参数时走 triggerJob；历史重跑不混用当前配置。
 
-管理入口须把已认证的应用/操作者身份绑定到调用边界，校验对实际对象的操作权。客户端的 workerId、application 或 operatorId 字段不是授权凭证。配置与人工处置审计包含操作者、对象、前后值/动作、时间、请求身份和原因；不为此把 Spring Security 类型放进 core。
+管理HTTP当前按可信内网缺省不鉴权，应用路径和操作者声明不构成认证；请求仍须核对对象的应用与父子归属。未来启用外部认证时，由宿主绑定可信身份并检查访问范围，不以客户端的workerId、application或operatorId字段授予权限。配置与人工处置审计包含操作者、对象、前后值/动作、时间、请求身份和原因；不为此把 Spring Security 类型放进 core。
 
 ### 4.3 Client/Server 的端到端流程
 
@@ -262,10 +275,10 @@ sequenceDiagram
 | 消费者与责任边界 | 能力入口 | 当前结论 |
 | --- | --- | --- |
 | Worker → Server：代码能力 | declareHandler | 保留；同应用同标识同契约幂等，不同契约冲突；不修改任务配置。逐项声明足以支持启动，暂不增加批量发布协议 |
-| Worker → Server：实例观察 | reportWorkerStatus（候选） | 一个入口承载首次观察、周期心跳、排空和停止声明；不发放身份凭据或执行授权，不额外拆 register/online/offline/health 四套接口 |
+| Worker → Server：实例观察 | reportWorkerStatus | 已实现，一个入口承载首次观察、周期心跳、排空和停止声明；不发放身份凭据或执行授权，不额外拆 register/online/offline/health 四套接口 |
 | Worker → Server：分配与开始 | claimShards、startAttempt | 保留；容量先预留、请求重放、完整能力匹配、开始许可与释放互斥。旧任意工作 claim 不作为新的 HTTP 接入目标 |
 | Worker → Server：执行与收尾 | renew、report、releaseNotStarted | 保留；停止意图通过 renew 返回。release 仅用于已知未开始的授权，不能用来表示在途让出；结果未知不改报成功/失败 |
-| 管理者 → Server：定义与计划 | createJob、updateJob、pause/resume/retire | 由 WindJobScheduler 承接；计划作为配置的一部分统一修改，不另建与定义重复的管理权威。updateJob 尚未正式实现 |
+| 管理者 → Server：定义与计划 | createJob、updateJob、pause/resume/retire | 已由 WindJobScheduler 承接；计划作为配置的一部分原子修改，不另建管理权威；更新审计已实现，旧启停操作者审计未统一 |
 | 管理者 → Server：运行控制 | triggerJob、rerun、cancelRun、resolveShardRun | 沿第 4.2 节；rerun 与目标命名迁移待实现，现有 resolveWorkItem 为过渡接口。管理入口的可信操作者和权限由宿主提供，不由 Worker 声明字段授予 |
 | 管理/开发 → Server：事实与观察 | queryJobs/queryRuns/queryShardRuns/queryAttempts、queryWorkers/queryHandlers（含候选），按执行身份查询日志 | 查询归属、时间范围、排序和分页明确；实例/处理器视图复用接入事实，完整日志由日志设施承接。是否需要独立日志适配接口由真实后端消费决定 |
 | Server 内部：自动推进 | 到期扫描、受理、过期回收、汇总、清理 | 属于内部运行驱动，不让业务或控制台调用一串底层步骤才产生正确结果 |
@@ -297,9 +310,9 @@ sequenceDiagram
 
 档位是业务安全承诺与调度允许范围，不是框架推断出的事实。由任务开发者确认，管理端不能因勾选“失败重试”就默认提升到 INCLUDING_UNCONFIRMED。重试数默认 0；高风险重复策略必须显式设置并审计。
 
-失败重试受 maxRetries、retryDelay、取消和期限限制。失联恢复还要求最高档位；调度状态的单一有效授权不能阻止旧进程继续写外部系统。业务侧幂等键、唯一约束或可验证的 fencing 才能保护对应副作用，core 不承诺业务 exactly-once。
+失败重试受预算、retryDelay、取消和期限限制；目标命名为maxRetries，当前实现使用包含首次执行的maxAttempts，不接受maxRetries字段。失联恢复还要求最高档位；调度状态的单一有效授权不能阻止旧进程继续写外部系统。业务侧幂等键、唯一约束或可验证的 fencing 才能保护对应副作用，core 不承诺业务 exactly-once。
 
-授权期限依赖权威存储时间。attemptTimeout 若设置，从授权创建开始计算，包含准备时间，不伪称 Handler 实际执行耗时；可不设置业务超时，但租约始终有期限。runTimeout 若设置，从受理开始计算，包含等待和重试。超时后停止继续授予执行，不能凭超时判定进程已经退出。
+授权期限依赖权威存储时间。当前attemptTimeout必填正时长，从授权创建开始计算，包含准备时间，不伪称Handler实际执行耗时；可选业务超时为后续目标，不能在现接口传null。runTimeout 若设置，从受理开始计算，包含等待和重试。超时后停止继续授予执行，不能凭超时判定进程已经退出。
 
 ### 5.3 分片状态与闭环
 
@@ -307,7 +320,7 @@ sequenceDiagram
 | --- | --- | --- |
 | READY | 等待首次执行、重试到期或正常让出后再分配 | 领取、取消、运行期限到达 |
 | CLAIMED | 当前有有效授权，不证明 Handler 已开始 | 成功、失败、协作取消/让出、授权过期 |
-| BLOCKED | 不能安全自动恢复，需要核实 | 确认成功/失败、证据支持的恢复、明确结束处理 |
+| BLOCKED | 旧任意工作或存量待核实状态，正式新默认不自动产生 | 确认成功/失败、证据支持的恢复、明确结束处理 |
 | SUCCEEDED | 本片目标已有被接受的成功证据 | 本轮终态；旧未知尝试仍保留 |
 | FAILED | 本片未完成且不再自动重试，结果可判定 | 本轮终态；不表示没有部分副作用 |
 | CANCELLED | 未执行即取消，或相关执行已确认退出 | 本轮终态；不是发送 interrupt 即成立 |
@@ -318,72 +331,122 @@ sequenceDiagram
 1. 成功回报有效：CLAIMED → SUCCEEDED；取消并发发生不把已确认成功改为取消。
 2. 失败、错误可重试且恢复规则允许：CLAIMED → READY；不可重试或预算耗尽且没有未确认旧执行时 → FAILED，旧未知仍按第 3/4 条保留。
 3. 授权过期且允许未知恢复：CLAIMED → READY；预算/期限耗尽时 → UNKNOWN，允许本轮收尾。
-4. 未确认且不允许未知恢复：→ BLOCKED，保持原有安全阻断；普通已确认失败不会进入该状态。
+4. 正式分片未确认且不允许同轮未知恢复，或预算/期限/取消/不可重试事实使本轮无法继续：→ UNKNOWN；不把未知当成已确认失败。旧任意工作保留原 BLOCKED 语义。
 5. 正常让出且没有取消/期限阻断：CLAIMED → READY；取消优先于重新分配。未知旧尝试仍按恢复档位处理。
 6. 取消尚未执行的片：READY → CANCELLED；若存在未确认旧尝试，不能仅因当前 READY 就取消成功，按第 3/4 条处理。
 
-Run 在所有片都终结、且没有有效执行授权时收尾。建议汇总优先级为 UNKNOWN → FAILED → CANCELLED → SUCCEEDED，并同时提供各状态计数；单一 Run 状态不抹去其它片的事实。BLOCKED 属于尚未收尾，Run 保持 OPEN。
+Run 在所有片都终结、且没有有效执行授权时收尾。目标汇总优先级为 UNKNOWN → FAILED → CANCELLED → SUCCEEDED，并提供各状态计数；当前兼容的 ABANDONED 仍保留，计数查询尚未补齐；单一 Run 状态不抹去其它片的事实。BLOCKED 属于尚未收尾，Run 保持 OPEN。
 
-人工恢复只对 BLOCKED 开放，并遵守本轮期限、取消和剩余预算；不能借人工操作重置预算。核实须分别说明业务结果与旧执行风险是否解除：确认业务目标成功不自动证明旧进程/下游操作已经退出。只有确认旧执行不会继续产生冲突副作用，或业务本身允许安全重叠，才解除相关安全阻断。明确“结束处理”可转 UNKNOWN，但不能借关闭运行绕过此条件。
+人工恢复只对 BLOCKED 开放，并遵守本轮期限、取消和剩余预算；不能借人工操作重置预算。核实须分别说明业务结果与旧执行风险是否解除：确认业务目标成功不自动证明旧进程/下游操作已经退出。只有确认旧执行不会继续产生冲突副作用，或业务本身允许安全重叠，才解除相关安全阻断。旧人工 ABANDON 仍转 ABANDONED；核实记录描述历史，不作为所有正式后续周期的通用前提。
 
-已终结的 UNKNOWN 仍可通过 resolveShardRun 补充核实证据和处置记录，解除相应安全阻断；不重开原 Run，不把已关闭的历史终态改写为成功，也不改写旧 Attempt。查询同时展示当时的 UNKNOWN 与后续核实结论。需要再次执行时走新运行的 rerun，重新检查安全条件。这给“先结束处理，后核实旧执行”保留出口。
+目标上，已终结的 UNKNOWN 可通过 resolveShardRun 补充核实证据和处置记录，解除相应安全阻断；不重开原 Run，不把已关闭的历史终态改写为成功，也不改写旧 Attempt。查询同时展示当时的 UNKNOWN 与后续核实结论。需要再次执行时走新运行的 rerun，重新检查安全条件。这给“先结束处理，后核实旧执行”保留出口。
 
-第一版对不安全未知结果保持人工阻断；对 INCLUDING_UNCONFIRMED 的扫描任务允许 UNKNOWN 自动收尾和后续轮次。C05 已用两组反例验证这一差异；具体业务是否具备安全重复与重叠能力仍需开发者确认，正式 core 的状态规则尚未迁移。
+2026-11-01 已确认并落实的默认语义是“当前轮互斥、历史结果保留”。正式固定分片不再继续本轮时，未确认结果均收为 UNKNOWN；NONE/AFTER_FAILURE 不补执行未知的当前轮，INCLUDING_UNCONFIRMED 在预算/期限允许时继续同轮恢复。回报、过期、取消、未开始重试释放及超限输入拒绝保持相同结果含义，未开始且无旧未知不会制造 UNKNOWN。所有片终态且没有 ACTIVE/GRANTED 授权记录时才关闭 Run，UNKNOWN 汇总优先，旧 ABANDONED 保留兼容。
 
-新运行的准入还要检查旧运行快照及未核实尝试；不能只看当前定义中的恢复档位，也不能等失效扫描先将 ACTIVE 改成 EXPIRED 才阻断。旧执行已经过期且原规则不允许未知恢复时，修改配置或另换触发请求均不能绕过安全条件。旧 Store/H2 已验证独立人工核实后的解阻，生产实现及可信权限仍待验证。
+后续手动或周期受理、领取、领取重放、开始许可都按同一原子门禁执行：其它同 JobKey 的 Run 为 OPEN，或仍持有未回收授权，则阻挡；授权已过期但尚未恢复扫描也不能仅因时间过去而忽略。已经收尾的正式 Run，无论 UNKNOWN、SUCCEEDED、FAILED 或 ABANDONED，其历史 unresolvedExecution 只保留为事实，不再默认封锁下一轮。处理器、参数及分片配置变更也不会反向改写旧快照；下一轮按自身冻结配置执行。
 
-让出请求本身不释放分片。Worker 回报的是“已经协作退出”这个事实，由提供者在原子边界根据当前取消/让出意图决定结果：取消优先；无取消且已请求让出才记 YIELDED；正常返回仍记成功；没有退出回报就按失联规则处理。业务必须能在安全边界退出并重新获取剩余工作。本轮只验证按已提交状态排除已处理行的数据流，不能据此把自动让出应用到所有普通任务。
+不新增 crossRunSafe、注册中心或策略 SPI。该取舍参考 ElasticJob-Lite 3.0.4 的运行标记/misfire/failover，以及 [Quartz 的故障恢复与下一正常触发区分](https://www.quartz-scheduler.org/documentation/quartz-2.3.0/configuration/ConfigJDBCJobStoreClustering.html)。只借鉴调度责任，不宣称物理旧执行已退出。外部副作用、业务日期依赖和旧结果覆盖仍由业务幂等、唯一约束或资源侧隔离承担；框架不能凭超时提供业务恰好一次。
+
+兼容边界：本轮不批量迁移存量 BLOCKED；它仍保持 OPEN，可通过已有有据处置后收尾。旧任意工作以其 Run.sharding 为 null 识别，保留旧状态与跨运行风险门禁，不能从当前定义或 workKey 追认转换。正式路径面对这种旧历史仍保守阻挡。已受理且尚未终结的正式执行，在后续回报/过期/停止时采用新规则，因此依赖旧人工阻断承诺的外部消费者需先明确暂停、排空与升级安排。没有新增模型字段，Worker HTTP v2 结构不变。
+
+CONFIRM_EXECUTION_SAFE 继续记录历史风险核实，不改变原终态、Attempt 或重开原 Run；它不再是已收尾正式轮次的必经放行条件。现有人工处置的 Java 历史查询已经补齐，业务结果补核实和历史重跑仍为后续能力。同轮重试预算与下一周期各自独立，业务级重试上限不能靠调度器的每轮 maxAttempts 推导。
+
+处置查询复用 `WorkItemResolution(request, result, resolvedAt)`，由原私有回执提升为 core 事实类型；没有新增处置命令、状态或 before 快照。Store 将工作变化与处置记录同事务保存，Server 暴露 `queryWorkItemResolutions`。`result` 是首次提交时的工作快照，`resolvedAt` 是存储记录时间，不是业务完成时间；后续工作变化与请求重放均不覆盖它。按 `result.version` 升序排他分页，首屏 0，limit 为正；没有匹配记录返回空，非法分页为 STATE_CONFLICT，存储不可用抛错。查询不修改 Run、工作或 Attempt，当前 Java 管理宿主负责访问范围与操作人来源。
+
+兼容范围：旧 H2 回执的 request/result/resolvedAt JSON 字段及请求身份不变，可直接读取和重放，无批量数据迁移。新增抽象查询方法要求外部 SchedulerStore/WindJobScheduler 实现补齐并重新编译，不提供默认空结果来掩盖未实现。`WorkItemResolution` 随当前 JobWorkItem/resolveWorkItem 命名保留，正式 JobShardRun 整体迁移时一并核对消费者、历史格式和退役安排；不提前造第二套处置模型。人工处置的管理HTTP、控制台和业务结果补核实仍未实现；已有文件适配与最小任务HTTP不代表这些治理入口已交付。
+
+本地让出请求本身不释放分片。Worker 回报的是“已经协作退出”这个事实，并在同一回报中携带本地让出原因；提供者在原子边界复核冻结能力、当前取消及截止事实：取消优先，允许重新READY时才记YIELDED；正常返回仍记成功；没有有效退出回报就按失联规则处理。业务必须能在安全边界退出并重新获取剩余工作。本轮只验证按已提交状态排除已处理行的数据流，不能据此把自动让出应用到所有普通任务。
 
 ### 5.4 触发、错过触发和配置生效
 
-默认不允许同一 JobKey 的运行重叠；可显式允许，但不同 Run 的并发安全由业务确认。该约束在运行受理的原子边界执行，不能只检查当前进程内存。手动触发遇到禁止重叠返回状态冲突，首版不积压无限手动队列。
+当前正式路径禁止同一 JobKey 的运行重叠；本片未增加允许重叠开关。当前未收尾运行、授权及旧任意工作兼容门禁在受理原子边界执行，手动与定时共用 createShardRun 规则。手动触发遇到已有开放运行返回状态冲突，不积压无限手动队列。
 
 Cron 提供两个简单策略：SKIP 跳过错过的时点，FIRE_ONCE 将多个错过时点合并为一次补偿。补偿保留所代表的最后一个计划时点，不能用实际启动时刻冒充 scheduledAt；不逐个补齐历史周期。
 
-正常扫描延迟与真正漏触发必须区分，不能将所有 scheduledAt 早于当前时间的计划都判为 misfire。具体判定和 Cron/DST 适配一起进入 V08/V12 验证，先确定可观察行为，不为缺失的计时语义提前添加一批配置。
+当前正常扫描延迟的判定是：下一个未消费时点已到，但它之后的时点尚未到，且没有阻挡/待补偿。若同时跨过至少两个时点，视为漏触发延迟；若因开放运行、未回收授权或旧任意工作风险不能受理，即使只有一个时点也按阻挡处理。不增加任意宽限阈值；发送周期及扫描间隔必须与任务精度匹配。
 
-因运行未结束而错过，与调度进程停机错过，是不同原因；首版允许共用上述补偿策略，但查询需可分辨原因。若任务要求每个业务日都执行，使用显式业务日期补跑；不要依赖合并补偿推算业务日期。
+RunTriggerType 只分类受理来源：MANUAL、SCHEDULED、MISFIRE_DELAY、MISFIRE_BLOCKED。延迟只能证明扫描落后，不能推断进程一定停机；阻挡可包含未结束运行、未回收授权和旧任意工作风险。已有阻挡 pending 又遇新到期点时，合并到最后时点并保留阻挡原因，不额外生成第二次补偿。若任务要求每个业务日都执行，使用显式业务日期补跑，不从合并补偿推算业务日期。
 
 计划游标及合并待触发标记需要持久化，是调度运行时的内部事实，不另设公共 JobTrigger 实体。消费到期时点、更新游标、建立 Run 及完整分片运行集合必须原子提交；SKIP 也必须推进游标。两个调度节点扫描同一点只能受理一次，失败后重试不能丢失这个时点。
 
+SchedulerStore 的 queryDueJobs 按 application/name 的字典全序分页，并包含 nextAt 尚未到但有 pending 的任务；不会因第一页长期阻挡而漏扫后页。acceptScheduledRun(key, expectedVersion) 是扫描推进操作：可在重试时消费新的到期点，不承诺重放上一次返回值；新运行去重由任务、定义版本、计划 Instant 决定，与手动请求使用独立持久命名空间。Run.triggerId 只是显示身份，不能根据文本前缀猜测来源。
+
+ScheduleTransitions 在 core 提供推进纯规则，ScheduleCalculator 隔离具体解析器，要求返回严格递增的整秒 Instant。合并最后时点通过严格 next 计算和有限区间二分完成，不逐秒回放长时间历史。Store 在事务中提供权威时间及当前阻挡事实并保存决策；H2 模拟器使用同一套规则，未来 JDBC 由组装根注入计算适配，不能反向依赖 server 类型。后台 startScheduling 逐页推进，配置并发变化的旧版本冲突留待下轮，未分类/存储错误仍明确报错；关闭不强制中断已进入的原子受理。
+
 定义更新以原子提交时刻生效：已受理 Run 保留快照；旧版本未受理的时点和待补偿标记失效，新计划从生效时刻之后计算。暂停清除待补偿意图，恢复从恢复时刻之后计算。这样避免配置修改后旧扫描请求重新产生运行；相关取舍需向管理用户说明。
 
-首版建议 DST 跳时的不存在本地时刻不触发，回拨重复的本地时刻按两个不同 Instant 处理；唯一触发身份以 Instant 和计划版本为基础。解析器适配必须验证此契约，不能靠默认时区或第三方默认行为蒙混通过。
+updateJob 在判断当前版本和退役前先识别已接受回执；同 requestId 同内容返回原修改后定义，不再重置游标，即使已有更高版本或已经退役。JobConfigurationChange 保存完整请求、前后定义和 Store 时间，queryJobChanges 按修改后版本分页；该事实与定义/计划同事务。旧 create/pause/resume/retire 方法保留原签名并正确管理计划状态，但没有新增可信操作者参数，因此不能声称完整管理审计已经统一；第6.8节已增加带接受审计的治理HTTP；旧入口仍不补造审计，认证接入未实现。
+
+已验证 DST 跳时不存在的本地时刻不触发，回拨重复时刻可以产生两个不同 Instant；合并补偿仍选择最后一个已到 Instant。外围复用 [Spring CronExpression 7.0.8](https://docs.spring.io/spring-framework/docs/7.0.8/javadoc-api/org/springframework/scheduling/support/CronExpression.html)，月日与星期均指定时使用 AND，星期为 0—6 且 7 也表示周日；L/W/# 沿解析器定义。DST、L、宏拒绝已直接测试，AND 经本地源码复核；不将这些证据扩张为所有表达式组合的穷举验证。server 新增 spring-context 仅消费解析工具，不启动 Spring 容器或引入 Spring Batch，core/client 没有因此依赖 Spring。
+
+兼容边界：JobDefinition 追加可空 schedule，JobRun 追加 schedule 快照和 trigger；旧构造器保留，已知旧正式 JSON 缺计划/来源按手动语义加载，测试候选历史不自动迁移。record 成分及新 SPI 方法仍有二进制/外部序列化影响，仓库内消费者已验证，外部部署需协调升级。Worker HTTP v2 的领取/开始/续租/回报载荷不变；后续第6.7节管理HTTP已支持创建时携带计划；第6.8节已提供配置整体更新HTTP，包含计划。本轮正式路径不再调用 tests/support/design 的周期候选，旧试验仅保留阶段证据。
+
+正式分片受理必须取得兼容的 Handler 能力；NONE 定义可预先保存，人工首次触发缺声明返回 STATE_CONFLICT，周期视为阻挡并按 SKIP/FIRE_ONCE 推进。声明后从既有游标/补偿继续，不改写已受理快照。旧无版本已存运行保留原兼容路径，新入口不再创建此类运行。
+
+ExecutionInputLimits 定义单片输入的 128 KiB UTF-8 总预算，包含应用/任务、处理器契约、任务和分片参数；整个领取批次的文本预算为 129 KiB，额外空间用于内部身份。新配置、更新、有效覆盖及领取在对应原子边界检查。批次保持原请求及容量，合规单片无法放入剩余字节预算时留待下一领取。HTTP 每次最多 128 片，文本最坏六倍 JSON 转义加固定字段仍在 1 MiB 消息上限内；该编码预算由真实 HTTP 边界用例校验，core 不引入 JSON 类型。
+
+旧超限数据仍可反序列化和查询。领取前记录一次未发权的 REJECTED 并保留受控原因；无旧未知工作转 FAILED，有旧未知转 UNKNOWN，避免伪造业务结果。旧已发批次预算不符报告 STATE_CONFLICT，不缩批重放或改写旧授权。旧超限计划配置拒绝时记录具体任务和错误码，继续其它任务；存储不可用或未知错误仍传播，不能伪装为空结果。修复旧配置属于管理动作，本轮没有自动改写数据。
+
+回报原子操作的授权、核心迁移和重复前提复核共用一次存储时间；不能因同事务跨越截止时刻将已接受的失败回滚为未知。实际数据库时间与事务实现仍由生产适配验证。
 
 ### 5.5 Worker 状态、通信失败与退出
 
-这是待实现的完整运行时契约；当前代码只覆盖其中部分规则。区分本地阶段（启动、接单、排空、已停止）和连接观察（最近联系时间、是否超过观察阈值），不把“离线”“繁忙”“取消”塞入同一个枚举。暂时失联不改写执行事实，排空也不等于任务取消。
+这是完整运行时的目标契约；其中有限回报等待、真实资源退出、实例观察及已确认的领取拒绝处置已实现，完整配置/发布和生产运行仍待后续切片。区分本地阶段（启动、接单、排空、已停止）和连接观察（最近接受新快照的时间、是否超过观察阈值），不把“离线”“繁忙”“取消”塞入同一个枚举。暂时失联不改写执行事实，排空也不等于任务取消。
 
-实例状态上报包含本次进程身份、报告序号、本地阶段、总容量/已占用容量和本地绑定快照。阶段变化、序号递增和完整快照生成在本地串行确定；一次报告的重试复用原序号及内容，不能以较大序号发送竞态产生的旧快照。同一进程排空后不重新接单，已停止后不复活；新的组件生命周期使用新进程 ID。Server 记录接收时间，按声明应用范围和同一进程递增序号忽略迟到快照；相同序号不同内容冲突。接入边界接受的合法请求可以更新最近联系时间，但不能用迟到请求把排空阶段或容量快照覆盖回旧值。在线判断只反映近期联系，不证明身份或 Handler 健康；实际调度仍复核领取、能力和授权。
+WorkerStatus 包含本次进程身份、报告序号、本地阶段、总容量/已占用容量和本地绑定快照。阶段、序号和完整快照在同一 Worker 锁下采样；同一报告重放保持原序号及内容，新的周期或生命周期通知生成新快照。同一进程排空后不重新接单，已停止后不复活；新的组件生命周期使用新进程 ID。Store 按应用和进程原子接受新序号并记录时间：小于当前序号的快照忽略，等于当前序号且内容不同则冲突，等于且相同则幂等，二者都不刷新时间。新序号也不能回退阶段。其它领取/续租请求当前不更新这一观察时间，避免迟到流量伪造在线。实际调度仍复核领取、能力和授权，观察不证明身份或 Handler 健康。
 
-空闲时通过状态上报保持可见，满载时不依赖 claim 才能心跳；状态上报与续租共享宿主生命周期但各自有界。停止声明只在业务线程已退出、回报已经确认或按明确规则结束等待之后发送，丢失最终声明则由观察时效收敛。停止声明本身不解除旧未知执行风险。首版不再增加专用注销/心跳续身份/远程强杀接口。
+空闲及满载实例由独立观察线程周期上报，不依赖 claim；新增 statusInterval 构造重载，旧构造器默认十秒。绑定全部声明成功后才启用观察，首个快照可直接 RUNNING；STARTING 表达协议允许的阶段，不为显示它而提前启动一套握手。容量包含领取预留、执行和结果回报等待，实际占用不是仅靠 Handler 调用数统计。
+
+关闭时触发 DRAINING；业务、控制和结果回报三个执行池的实际任务均结束后才生成 STOPPED。即使旧结果回报 Future 已取消，只要底层调用未退出，仍保留排空阶段。观察线程最多承接一个已合并的待发快照，不按任务增发队列；阶段改变在当前调用结束后补发最新阶段。最终停止快照尽力发送一次，成功或失败后都关闭观察线程；丢失则由观察时效解释，不伪造 Server 已知停止。慢观察只占自身线程，不阻塞业务，实际调用未结束仍计入 awaitTermination；通信实现须有有限超时。停止声明不解除旧未知执行风险，不新增注销/心跳续身份/远程强杀接口。
+
+管理用例通过 queryWorkers(application, afterWorkerId, limit) 按应用和 workerId 稳定分页。WorkerObservation 返回 status、observedAt 和同一页的 storeTime；isRecent(maxAge) 用存储时间差判新鲜，边界相等过期、时钟倒退保守判旧，不依赖页面时钟。新鲜的 STOPPED 仍不是在线接单；任何阶段/新鲜度均不改变领取、租约或结果。当前实例观察只提供Java管理查询，尚无实例观察HTTP或Console；观察历史清理仍待后续保留规则。
+
+兼容边界：SchedulerClient/Store 的 reportWorkerStatus、Store/WindJobScheduler 的 queryWorkers 为新增抽象方法，外部实现需要升级；旧 Worker 构造器保留不代表整体二进制兼容。HTTP v2 新增 status 路由，不改变既有执行报文；旧 Server 明确拒绝观察时只影响观察，不能伪装为上报成功。模型及枚举仅承载当前三个消费者需要的快照、存储时效和阶段，不增加注册中心 SPI。
 
 | 情况 | 框架动作与重放 | 资源、状态与恢复出口 |
 | --- | --- | --- |
-| 可选宿主认证拒绝、声明范围不符或不支持的请求协议 | 明确拒绝，不自动交换新身份或反复尝试不同协议 | 停止新领取并报告未就绪；在途动作仍按现有授权规则收尾，不能因接入被拒绝就伪报任务失败。修正部署配置后恢复组件 |
+| 领取明确返回 ACCESS_DENIED、REQUEST_CONFLICT 或 NOT_FOUND | 停止新领取并报告 DRAINING，不启动回报关闭期限 | 在途动作继续原授权和回报规则，不能因领取被拒绝就伪报任务失败。修正配置后宿主显式关闭旧组件并用新进程身份恢复；STATE_CONFLICT/EXPIRED 不归为永久拒绝 |
 | 启动声明部分成功 | 同样的声明可以重放；不撤销其他实例仍使用的合法声明 | 启动有有限预算；未全部完成则不接单，失败返回宿主，线程资源可关闭；不隐式覆盖任务配置 |
 | 空领取 | 这是成功响应，可以开始下一次轮询 | 空载采用有上限的退避/抖动，获得工作或容量释放后及时再检查；不把限流/故障当空结果 |
 | 领取响应未知 | 保留原 requestId、能力和容量，恢复通信后先重放；授权明确失效才结束该请求 | 每个 Worker 最多一个待确认领取，不追加请求队列。暂停新领取，周期恢复检查不占业务线程，并响应关闭；进程退出后未收到的授权由 Server 回收 |
 | 开始请求已发但响应未知 | 只在原授权/尝试期限内重放同一开始请求 | 不调用解码器或 Handler，不声称未开始释放；期限到达后由持久事实判断 GRANTED 或 ACTIVE 的恢复规则 |
-| 已知尚未开始且本地不能执行 | 以稳定请求释放未开始授权 | 有限等待，未确认则留给 Server；持续短授权或绑定冲突应暂停该领取路径并诊断，不能不断制造 REJECTED 历史 |
+| 已知尚未开始且本地不能执行 | 以稳定请求释放未开始授权，并对已知本地处理器冷却 | 释放重试最多一秒，且不越过原授权上界/关闭宽限；单次在途调用另受通信超时约束。未确认交给 Server；冷却只过滤下次新领取，未知 pending 原样重放 |
 | 在途续租失败 | 沿用当前保守行为，停止认可本地执行许可；通过协作检查让业务退出 | 线程没有退出就继续占用真实容量；不因观察离线而伪造 FAILED/CANCELLED，也不把业务幂等责任转给租约 |
 | Handler 已返回，回报响应未知 | 固定回报内容和身份重试，绝不再次调用 Handler | 回报有有限恢复窗口，与关闭宽限、Attempt 固定截止时间取更早者；窗口结束可以释放已经结束业务的本地占用，但不能写成远端已确认。Store 保留既有事实，未接受结果按失效/未知恢复规则收敛 |
 | 回报收到明确冲突、失效或拒绝 | 停止重放该结果，保留受控诊断；不换 Attempt 覆盖后继执行 | 不把拒绝转换为业务失败回报；必要时从管理查询进入人工核实 |
 | 进程崩溃或关闭宽限耗尽 | 不承诺持久重放本地尚未确认的结果；Server 依据原授权、期限和恢复档位处理 | 业务可能已产生副作用，保留未知。首版不新增客户端磁盘 Outbox；不能据此声称进程重启后必然补齐成功回报 |
 
-回报恢复窗口属于运行时通信参数，不是业务失败重试预算；必须有限，即使以后允许不设置业务执行期限也不能无界等待。实施时优先复用当前必填的 Attempt 截止时间，并用可控时钟验证上界；若需要在更长任务中更早释放已完成业务的占用，再由明确的 reportTimeout 表达，不新增通用重试策略 SPI。当前 reportUntilResolved 在正常运行期间仍可无限重试，不能把上表当作已完成。
+回报等待上界不属于业务失败重试预算。当前实现复用必填的 Attempt 固定截止时间：领取时根据 Store 时间样本、完整往返单调耗时及安全余量计算本地保守期限，后续续租不将它向后移动；关闭时再取 shutdown 宽限的更早值。没有增加 reportTimeout 配置或公共 SPI。若未来允许业务无固定期限或需要长任务完成后更早结束回报，须另行明确有限窗口，不能回到无界等待。
 
 剩余窗口必须约束最后一次网络等待和重试间隔，不能只在发送前检查时间后再等待完整默认超时。窗口结束时停止该 Attempt 的续租和回报等待；只有 Handler 确实已返回才释放业务占用。取消本地请求不保证远端未提交，迟到提交仍以 Store 接受的事实为准；客户端保留未确认诊断，不发送反向覆盖或补造失败。该本地期限由运行时与通信适配兑现，不作为 Server 可据以放宽执行租约的字段。
 
-Server 关闭先停止新受理/扫描入口，再处理有限在途请求；readiness 只控制接流量，不能替代后台线程关闭。恢复扫描应使可定位的坏记录不永久阻断其他运行，但全局存储不可用须停止该轮并显式报错；分页内部需检查关闭信号，不能一次扫描大运行就忽略停止。历史和回执清理只能触及已结束、无未决风险且满足保留约定的数据，不能清掉活跃授权或重放依据；生产保留窗口在 JDBC/管理切片确定，当前不自动清理。
+当前 Worker 将回报调用与业务等待分开：内部回报池至多使用与业务容量相同数量的线程，零排队；占满时只在剩余窗口内重试同一结果，不累积待发队列。提交、进入调用前及等待时复核期限，关闭和调用完成唤醒等待者；到期尝试中断 Future，并停止后续续租。Future 已取消不代表底层调用已退出，忽略中断的旧调用仍占回报池额度；awaitTermination 同时等待业务、控制和回报资源。因此可结束已完成业务的等待，但不能对未退出的调用宣称 Worker 已停止。额外资源成本最多为 capacity 个回报线程，不创建逐请求无限线程或新客户端存储。
+
+领取拒绝使用独立于 closing 的停止接单标记，避免提前触发在途回报的关闭期限；轮询和补位均检查该标记。状态仅报告排空，宿主仍需显式 shutdown 释放自有资源。短授权在响应到达后或业务线程尚未提交开始请求前过期，都可安全释放并进入处理器冷却；已经发出开始请求的未知结果仍不能按未开始释放。冷却是运行时内部每处理器最多一条记录，按 1/2/4/8/16/30 秒递增且封顶，成功获得且本地仍有效的开始许可才清零。它只过滤新的能力请求，其他处理器可以继续服务；全部冷却时不预留槽位、不发送空能力请求，不改变持久任务配置和失败预算。
+
+上述冷却针对 Worker 已获得完整授权且确认本地不能开始的情况。HTTP 适配将不完整或绑定不符的响应判为 UNAVAILABLE 时，Worker 无法可靠识别授权，仍保留原 pending，不能据此猜测未开始并换请求。未知处理器标识属于不可解释的协议结果，停止新接单并诊断；不无限增加本地冷却键。日志关联 workerId、handlerKey 或稳定错误码，不输出业务输入或异常原文。
+
+Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 只控制接流量，不能替代后台线程关闭。恢复扫描现对已经定位 Run 后出现的 NOT_FOUND、STATE_CONFLICT、REQUEST_CONFLICT、EXECUTION_EXPIRED 记录 runId/稳定错误码，保留事实并继续后续运行，下一轮仍可再检查。queryOpenRuns 本身的错误、UNAVAILABLE、ACCESS_DENIED 和未分类 RuntimeException 仍中止该轮，不能吞成单记录错误。关闭检查位于运行、页、工作项及关键读取后的下一步之间，已经进入的 Store 操作不强制中断；其它 Server 可继续收尾剩余工作。不可定位的损坏反序列化数据不在这次隔离保证内。
+
+历史和回执清理只能触及已结束、无未决风险且满足保留约定的数据，不能清掉活跃授权或重放依据；生产保留窗口在 JDBC/管理切片确定，当前不自动清理。
 
 ## 6. 原子规则、运行时与外部依赖
 
 ### 6.1 规则只有一个实现责任
 
-不把 SchedulerStore 变成泛型 CRUD，也不在每个数据库适配器复制恢复规则。候选实现组织为：core 提供具体、可测试的迁移规则；Store 的语义化操作在事务中加载事实、调用规则、条件提交。调度运行时只决定何时检查和发出什么事实输入。
+不把 SchedulerStore 变成泛型 CRUD，也不在每个数据库适配器复制恢复规则。当前正式 core 提供具体、可测试的 ExecutionTransitions；Store 的语义化操作在事务中加载事实、调用规则、条件提交。调度运行时只决定何时检查和发出什么事实输入，H2 仅为这些规则的测试适配。
 
-例如 `completeAttempt` 接收真实回报，规则根据失败分类、当前取消、预算、期限与旧尝试决定结果；调用者不再提供 READY/FAILED/BLOCKED。`recoverExpiredAttempt` 验证权威时间与当前授权；`cancelRun` 记录意图并处理未开始片；有并发变化时重新基于新事实决策。
+正式 `reportAttempt(request)` 接收真实回报，规则根据失败分类、当前取消、预算、期限与旧尝试决定结果；调用者不提供 READY/FAILED/BLOCKED/UNKNOWN。`expireAttempt(attemptId, workerId)` 在提交边界核对权威时间与当前授权；`requestCancellation(runId)` 保存取消意图，恢复扫描通过 `stopWorkItem(workItemId)` 处理待执行工作。Server 已仅使用这些事实与意图入口；业务可重试性由回报明确表达，不能由期望的后继状态反推。
+
+2026-11-01 核对本仓库及 wind-middleware、wind-integration 后，三个带版本/nextState 的写入口在已知范围内只剩测试消费；外部制品与部署消费者尚未核实。当前将其标为 Deprecated（forRemoval=false），保留签名及 H2 原子实现；常规测试迁移到正式入口，只在明确的兼容用例中传旧参数。
+
+| 保留的兼容入口 | 新调用入口 | 仍须保留的旧承诺 |
+| --- | --- | --- |
+| `completeAttempt(request, runVersion, workVersion, nextState)` | `reportAttempt(request)` | 首次提交原子检查版本与后继；已接受回报先重放，不再受旧版本、到期或错误后继断言影响 |
+| `expireAttempt(attemptId, workerId, runVersion, workVersion, nextState)` | 两参数 `expireAttempt` | 原子复核版本、当前归属及最新到期时间；后继只能与核心计算结果一致 |
+| `stopWorkItem(workItemId, runVersion, workVersion, nextState)` | 单参数 `stopWorkItem` | 版本不符返回 false；READY 且版本符合但运行未停止时旧入口抛 STATE_CONFLICT，正式入口返回 false |
+
+兼容方法不得以“事务外查版本，再转调正式方法”替代，也不得静默忽略 nextState。移除前须核实实际消费者/存储适配的迁移及版本发布边界，并保持旧任意工作、回执和未知历史的数据处理能力；Java 方法退役不等于数据迁移。当前未移除方法，因此生产 JDBC 仍须在实施前明确其兼容交付范围，不能以弃用标记宣称已经免除实现义务。
 
 适配器负责“原子地执行正确规则”，核心规则负责“什么变化合法”。不能先在事务外决定状态，再在数据库里无条件写入。公开支持类只在 H2 验证确实需要跨模块复用时落地，不先新建可插拔规则 SPI。
 
@@ -478,7 +541,7 @@ SchedulerClient 继续隔离通信；HTTP DTO、鉴权、版本与错误映射�
 | Worker 实例心跳 | 声明实例最近一次联系、能力和负载的观察视图 | 任何 Attempt 获得或延长执行权；超时失联也不证明进程已退出 |
 | Attempt 续租 | Store 复核当前授权，返回期限、时间样本及停止请求 | Handler 必然健康、业务已退出或副作用恰好一次 |
 
-实例观察建议复用接入边界接受的领取、续租和回报更新最近联系时间，超过心跳间隔仍无通信时补轻量心跳。空闲和满载实例都要覆盖；当前 Worker 满载不领取，不能只依赖 claim。观察记录可由现有存储适配保存并供跨副本查询，接收侧记录时间与清理期限，不能新增第二个执行权威。实例心跳间隔、失联阈值与执行租约分别配置和解释；数值在实际运行切片验证，不提前宣称默认 SLA。当前尚无该心跳入口或观察存储。
+实例观察现采用独立状态快照周期，空闲和满载均覆盖；为保持时间语义清楚，当前不从 claim/renew/report 旁路刷新观察时间。Store 保存每实例最新快照及接受时间，提供跨副本查询所需的持久契约，不成为执行权威。statusInterval 与查询方 maxAge 分别表达发送周期和观察窗口，均不改变执行租约；十秒默认发送周期不构成 SLA。清理策略及生产存储仍需后续验证。
 
 取消通过现有 renew 响应的 stopRequested 传到 Worker，业务在检查点协作退出；传播延迟受续租间隔与通信超时影响，实际退出还取决于业务检查点。当前实现任一次续租异常即撤销本地许可，不是已经实现多次失败容忍；业务线程未退出前仍占容量。若未来放宽到最后确认期限内重试，须另验取消延迟、超时和旧执行风险，不能由实例在线状态延长许可。
 
@@ -500,6 +563,7 @@ SchedulerClient 继续隔离通信；HTTP DTO、鉴权、版本与错误映射�
 | 路径尾部 | 请求内容（除版本与身份头） | 成功结果 |
 | --- | --- | --- |
 | declarations | handlerKey、capability | null 确认 |
+| status | sequence、phase、capacity、occupiedCapacity、handlerCapabilities | null 确认；新序号接受、重复幂等或旧序号忽略，不代表授权或健康 |
 | claims | requestId、capacity、handlerCapabilities | 固定分片授权数组；空数组表示当前无可领取工作 |
 | starts | attemptId、requestId | LeaseRenewal；只发开始许可，不证明业务已经开始 |
 | releases | attemptId、requestId、reason | null 确认 |
@@ -512,7 +576,79 @@ v2 只支持完整能力声明和开始许可的固定分片，不转换旧 clai
 
 旧 `/worker/v1/` 路径不再提供，v2 拒绝 version: 1；不将原会话端点静默改成无鉴权。仓库内已知 Client 构造器、Server 装配与 HTTP 测试已迁移；外部 v1 部署未验证，需要先停止新受理/领取并排空或核实旧执行，再协调升级。新归属键不能接管旧 Attempt，回退也不能直接复用另一协议的在途身份。
 
-WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新及相关会话实现已退出；无凭据、归属一致性、重放、可选钩子和协议拒绝用例承接现行验收。旧身份、任务和回执数据不清理、不改写，测试保留历史认证记录验证这一点。当前未提供历史清理、实例在线观察、生产存储或跨主机部署保障。
+WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新及相关会话实现已退出；无凭据、归属一致性、重放、可选钩子和协议拒绝用例承接现行验收。旧身份、任务和回执数据不清理、不改写，测试保留历史认证记录验证这一点。新增实例观察沿用相同归属键，仍不提供认证、历史清理、生产存储或跨主机部署保障。
+
+### 6.6 单 Server 宿主与部署入口
+
+消费者是单活动Server的Java进程、容器部署及平台探针。宿主位于server/bootstrap，组合既有WindJobServer、WindJobHttpHandler和EmbeddedSchedulerStore；不增加Spring Boot模块或新调度引擎。core与Client不依赖宿主，jdbc仍不依赖server。主入口WindJobServerApplication只支持init与serve（缺省serve）：init显式创建空库后退出；serve只open已有库，路径错误或缺库明确失败。它不自动导入任务；任务可通过第6.7节最小管理HTTP创建/查询/触发，配置更新/状态/取消经第6.8节治理HTTP承接，人工核实等其余能力保留Java入口。
+
+WindJobServerOptions表达目录、绑定地址、端口、HTTP线程数和关闭等待预算；环境变量及默认值见README。WindJobServerHost.start(options)拥有存储、HTTP、有限执行器、计划/恢复驱动与健康采样器，address()返回真实监听地址，支持端口0的动态分配。启动顺序是校验配置、取得存储、绑定HTTP、完成必要检查并启动扫描/健康，最后接收请求；任一步失败按反向释放已申请资源，不留下可服务的半启动实例。
+
+Worker接口继续使用/worker/v2/；请求饱和时有界执行器拒绝，客户端按既有原请求重放规则处理连接错误。JDK进程级连接/请求/响应限制由main在HTTP实现初始化前设置；直接Java装配Host时由宿主在JVM启动前配置，不偷偷改其他HttpServer的全局参数。实际单位以选定JDK实现与行为验证为准，本机Temurin25.0.4.1的maxReqTime/maxRspTime实现按秒解释，与在线模块注释有差异，不直接将毫秒值写入。
+
+GET /health/live只说明进程宿主仍可响应；GET /health/ready使用后台Store检查结果及单调时间新鲜度，反映近期依赖可用与接单状态。健康HTTP不等待文件同步，不输出任务、路径或原始异常。就绪缓存不是授权，实际Worker操作仍在Store中复核。健康与业务共享HTTP容量，满载/网络阻塞时探针也可能不可达；不宣称隔离探针或业务健康证明。
+
+关闭先撤销就绪和新接单，再停止计划/恢复/健康任务，停止HTTP并等待线程和扫描器退出，最后关闭Store。HttpServer.stop的期限只负责连接与exchange，不证明executor任务已经结束。关闭预算耗尽时报告UNAVAILABLE并保留仍在使用的Store所有权，后续close可重试；不清空旧授权，不强行中断远端业务。JVM收到SIGTERM通过shutdown hook执行该流程；底层不可中断IO和设备close仍可能超出预算，部署终止宽限与硬终止须分别理解。
+
+发行形式为server jar加运行依赖lib目录。Dockerfile复用同一入口，以非root用户运行，外部挂载持久目录，首次init与日常serve分开。基础镜像使用JDK25运行时，发布时可指定核验后的摘要。当前环境没有Docker/Podman，不自动安装；Java发行运行、镜像配方、实际容器和K8s持久卷分别计证。
+
+宿主验证（2026-11-02）：[WindJobServerHostTests](../tests/src/test/java/com/wind/tianshu/WindJobServerHostTests.java)新增13例，覆盖真实HTTP/Cron/双Worker业务、init/serve边界、端口冲突资源回收、SIGTERM与慢请求、健康撤销以及关闭超时保锁/重复关闭收敛。JDK25离线clean verify共408个独立用例通过，零失败/错误/跳过。发行目录以应用jar和lib在独立JVM完成初始化、两次启动/健康/SIGTERM及原库重开；测试和发行证据不等同Docker运行或生产部署。独立复核无遗留阻塞，源码与构建版本一致。
+
+### 6.7 最小管理 HTTP 与明细查询
+
+当前消费者是独立Server的内网管理调用及后续Console。新增WindJobManagementHttpHandler只依赖WindJobScheduler，由Host挂载/management/v1/，与Worker共享接单/关闭门；不新增管理Service、状态副本或存储SPI。首次能力仍由Worker声明，管理创建不伪造Handler能力，不由业务应用重启覆盖已有定义。
+
+资源层级为applications/{application}/jobs/{name}/runs/{runId}/shards/{workItemId}/attempts。GET读取集合或单任务/运行/片，POST集合创建任务，POST runs触发本轮；完整路径、字段和游标见[README管理接口](../README.md#管理-http-v1)。创建以任务身份与完整内容幂等，统一200，不在事务外先查后猜测201；触发明确requestId、原始parameters，统一202表示已受理，未承诺业务开始/完成。null默认输入与显式空串不同，重放返回原运行；存储仍优先识别原回执。
+
+为读取单片及核对尝试明细的父资源，WindJobScheduler新增findWorkItem，WindJobServer直接消费已有Store索引查询；不存在返回null、不可用抛错。HTTP核对Run.jobKey和Work.runId，不从workKey推测片身份，不逐页扫描整轮。应用路径只是声明范围，不证明身份认证；归属不匹配与不存在均404，不能因此称已实现跨应用访问授权。新增abstract方法要求外部WindJobScheduler实现补齐，仓库内唯一Server实现与消费者同批编译；无默认空结果，无历史数据改写。
+
+新HTTP请求为严格UTF-8 JSON，重复/未知/缺字段、坏类型、嵌套过深及整数溢出明确拒绝。身份最多256个UTF-16单元且为合法Unicode；URI先按原始斜线分段后单次严格解码，+不变空格，百分号、斜线和中文身份不归一化。业务参数原文继续由核心预算约束，JSON转义保持孤立代理项。旧Java/JDBC数据中的非合法Unicode标识仍保留，但不能通过HTTP单查或用作分页游标，应由Java入口管理或协调迁移，不自动改写。现有Worker应用头并未完成Unicode协议迁移，接入使用稳定ASCII应用标识，不把管理路径查询测试升级为全链路应用标识支持。
+
+请求与响应各1MiB，响应先限长缓冲再发送，超限503且不发送半个JSON。列表默认50、最多100，游标按已有Java顺序排他，不新增Page模型/总数；查询失败不返回空集合。列表超响应预算可减小limit，单条超大仍受HTTP表示限制。HTTP新创建和配置更新最多1024片，防止小报文直接引入巨大展开；该限制不收紧core或受控Java定义，也不在触发时按当前配置挡住历史请求重放。更大的Java定义仍按原语义受理，其资源规模由管理宿主负责。
+
+400用于协议/输入解析，409用于核心状态和REQUEST_CONFLICT等拒绝，413用于请求体过大、415用于媒体类型、503用于不可用或响应预算失败；对外只含稳定码。写入已提交但编码/发送失败可能503或断连，调用方必须保留原请求身份核对，不换请求、不据此推定回滚。新治理HTTP携带操作者声明和原因，并消费下节原子审计；不提供认证证明。人工核实、实例/日志查询和Console仍待承接。
+
+管理入口验证（2026-11-02）：[WindJobManagementHttpTests](../tests/src/test/java/com/wind/tianshu/WindJobManagementHttpTests.java)新增13例，从空库Host经管理HTTP创建/触发，再由两个真实HTTP Worker写业务文件并查询运行/分片/尝试，重开后重放原请求；另验并发、冲突、缺能力、Cron、归属、编码/游标、严格输入和响应预算、存储不可用。完整JDK25离线clean verify通过421个独立用例，零失败/错误/跳过。发行jar+lib独立进程也经HTTP创建、声明、触发、查询与两次SIGTERM重开保持同runId和完整分片；该发行检查不冒充Handler执行，真实业务证据来自双Worker用例。独立审查无遗留阻塞，Docker/容器/PVC仍未验证。
+
+### 6.8 最小运行治理闭环
+
+真实消费者是通过独立Server维护任务的内网管理调用。配置更新复用UpdateJobRequest/JobConfigurationChange；定义状态和运行取消分别以ChangeJobStateRequest/JobStateChange、CancelJobRunRequest/JobRunCancellation表达请求与接受事实，不建立通用Command、审计平台或新的管理Service。四个新增模型分别保护两个不同对象的版本、结果和审计边界，不根据字段相似合成无类型载荷。
+
+新请求包含目标、expectedVersion、requestId、operatorId和reason，状态请求另含nextState。操作人是声明元数据，当前内网HTTP不认证；旧调用无操作人时不生成虚构审计。新方法先查作用域内原回执，完整内容相同返回首次after快照，不同则REQUEST_CONFLICT；首次才检查实体版本、状态与原规则。HTTP只检查请求本身和不可变归属，不用最新配置/版本挡住历史重放。取消返回仅说明请求被处理，不证明Handler退出。
+
+定义状态命令的去重作用域为JobKey＋requestId，取消为runId＋requestId，分别使用job_state_change和run_cancellation操作空间；配置更新保持已有独立空间。同一事务保存实体/计划与完整回执。原有request表及索引承载记录，schema不变；Embedded串行门与测试H2事务内按operation/target分配MAX序号＋1，未来多Server实现也必须在同目标原子边界分配。
+
+接受记录使用独立sequence，从1递增；不能用after.version替代。首次目标已满足、已取消或终态取消，仍检查expectedVersion并记录一次接受，before/after相同，不增加实体版本、不重置计划或取消时间；同请求重放不新增sequence/时间。分页使用afterSequence排他，配置历史继续使用afterVersion；不混成一个全局历史顺序。重放返回的OPEN或PAUSED旧快照不表示当前状态，当前事实通过GET读取。
+
+旧changeJobState(key,version,state)、pause/resume/retire和cancelRun(String)/requestCancellation(String)保留原行为，不默认增加receipt/审计。新增抽象重载与历史查询要求外部Scheduler/Store实现补齐；仓库内Server、Embedded和H2同批迁移。旧记录及JSON不改写，旧操作不追补operatorId。共享原有私有变更逻辑，状态与执行后继仍由原规则负责。
+
+管理HTTP增加PUT任务configuration、GET configuration-changes、POST/GET state-changes以及POST/GET运行cancellations；路径/字段/错误码见README。PUT/状态命令200，取消202，均可重放首次结果；非法JSON/游标400，过期版本或不同请求内容409，不可用或响应预算503仍须核对原请求。默认1MiB报文和50/100分页规则保持，版本和审计游标使用Long而非截断为int。
+
+治理验证（2026-11-02）：[JobGovernanceTests](../tests/src/test/java/com/wind/tianshu/JobGovernanceTests.java)的5组行为分别在Embedded/H2运行，共10例；[JobGovernanceHttpTests](../tests/src/test/java/com/wind/tianshu/JobGovernanceHttpTests.java)新增5例，覆盖真实Worker旧快照、下一轮配置、启停取消、无变化审计、并发与旧入口、回执写失败整体回滚、重启重放及长整数游标。HTTP路由缺失先实际404失败，接入后与原13管理用例共28例定向通过；最终全量436个独立用例通过（core18、tests418），零失败/错误/跳过，Surefire/Failsafe不翻倍。发行jar+lib独立HTTP修改配置、暂停/恢复、取消、查询三类审计，重启重放原请求不增加记录且不改当前状态。该发行检查不代替真实Handler，业务结果由HTTP Worker用例提供；独立审查无遗留阻塞。
+
+### 6.9 Spring Boot Starter 接入与生命周期
+
+消费者是已有Java/Spring业务应用；本轮按用户选择仅在tests模拟业务，不迁移外部项目。新增spring-boot-starter → client → core，不依赖Server、JDBC或H2；复用HandlerBinding，不新增任务注解、反射注册器、管理配置副本或自动建任务。当前解析基线为Boot4.1.0、Spring7.0.8和JDK25，不宣称跨Boot2/3兼容。
+
+自动配置使用标准AutoConfiguration.imports发现，enabled缺省true且存在HandlerBinding Bean才装配；关闭或无绑定不产生运行资源。用户已有Worker或同生命周期Bean时退让。根Server URI与应用名是普通接入项，application缺省来自spring.application.name；可见ASCII限制承接当前Worker头格式。容量、通信/轮询/续租/观察及关闭参数提供明确默认值，详见README，不以参数替代服务端任务安全策略。配置与重复绑定在创建资源前校验，声明失败使上下文启动失败并清理自有资源。
+
+WindTianshuWorkerLifecycle是Client和Worker唯一资源所有者，二者不分别暴露为可被Spring提前销毁的Bean。每个新上下文使用新HttpClient生成的workerId。已运行时重复start无副作用；停止后不复用，isPauseable=false，新运行需新上下文。业务Bean只声明本地绑定，管理端任务配置和在途Run快照不被启动或重启覆盖。
+
+停止先调用Worker.shutdown，异步收尾只等待真实Worker退出；之后关闭Client、isRunning置false并完成Spring callback。超过shutdown-grace仅诊断未退出，保留唯一非daemon收尾等待任务，不假称业务已停止。同步stop/destroy在本地预算内等待后可报告UNAVAILABLE；Spring自身phase超时仍可能继续destroy其他Bean，destroy还可能额外等待一次本地grace。因此正常业务应在预算内完成、phase应覆盖grace，当前不保证超时后业务依赖仍可用；显式安全续做绑定的本地让出见第6.10节，不承诺强制退出。
+
+角色Loop验证：先不注册imports，真实SpringApplication虽启动但任务触发因未声明Handler返回409，形成发现红；注册后10例装配/业务/生命周期通过。一次子JVM握手失败源于继承的LOG_FORMAT=json无换行日志，测试仅隔离该进程日志格式，业务及自然退出断言未放宽。按日期分片处理H2业务记录、应用重启新身份与管理配置不覆盖、短任务关闭回报、启动失败与超时后迟到收尾均有实际行为证据。完整clean verify通过446个独立用例（core18、tests428），零失败/错误/跳过，重复报告不翻倍。独立审查、依赖树和打包资源核对通过；不把tests样本当成真实业务采用。
+
+### 6.10 本地关闭时的安全让出
+
+消费者是可依据业务持久状态续做的长批处理。复用WindJobExecution、JobStoppedException和STOPPED，不新增Handler入口、控制SPI、远程让出命令或检查点模型。HandlerCapability增加safeYield，旧构造器和旧持久JSON缺省false；可缺省的Boolean在构造时归一为false，构造后的访问值非null。该能力独立于RecoveryMode，NONE也可正常续做；冻结Run不支持时，permits拒绝本地能力提升，不能用新声明追认旧运行。
+
+Worker shutdown只对已校验safeYield绑定暴露本地停止；Handler实际退出后才发送STOPPED与yieldRequested=true。ReportExecutionRequest保留旧构造器，旧回执缺字段为false；仅STOPPED可带true。让出原因与退出事实同一回报提交，省去原目标草案的独立持久意图及额外往返，只承诺本地发布退出，不暗含管理端远程迁移。正常返回为成功，失去授权不伪造退出回报。
+
+Store在原有事务内复核执行归属/授权/开始许可、冻结能力、取消/截止、未知及预算。取消与截止优先；旧未知按原恢复档位保留。正常续做为同Run同分片READY，当前Attempt记YIELDED；REJECTED和YIELDED均不占失败预算，attemptNumber继续递增，让出立即可领而不套retryDelay。回报回执、Attempt及分片同原子提交，重复请求重放原事实，改换让出原因会冲突。没有新表或schema迁移；频繁发布会增加尝试历史，历史容量与保留仍需另行验收。
+
+HTTP v2仅增两个可选布尔字段，缺省false、显式null或非布尔拒绝。Client默认false出站省略字段，旧Server可继续处理旧能力；旧响应缺safeYield只补该字段，其它必需字段仍严格。true能力要求Server明确支持；启用时先升级Server，并使用新handlerKey/contractId配置，不在同名绑定下混用不同安全承诺。新增YIELDED枚举使旧二进制读取新历史不受保证，回退须使用升级前一致备份；没有自动数据回写或降级转换。
+
+Spring生命周期继续复用现有排空与真实退出回调。安全边界及回报必须在有效授权和关闭预算内完成；超时后Spring可能销毁业务依赖、宿主可能终止进程，均不构成退出证明。业务负责已提交记录排除、异步副作用收敛与幂等。本轮测试结果在任务计划记录，tests模拟不等于生产发布验收。
 
 ## 7. 管理、数据与扩展
 
@@ -530,13 +666,13 @@ WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新
 
 应用启动时先识别现有定义，只有不存在时才初始化；并发初始化冲突后回读现有定义。启动默认值与管理配置不同不应触发自动覆盖，也不应把“声明本地能力”误做成每次启动必须重新创建任务。实际受理时仍须原子校验当前定义与版本。
 
-现有 SchedulerClient 已提供能力声明及 claim/renew/report，但尚无空闲实例心跳和完整实例观察。允许复用接入边界接受的合法请求更新最近联系时间；最终消息形态须用真实接入用例验证，不先增加通用 Registry SPI。若管理端展示开始时间或执行耗时，还需实际开始事实及相应幂等规则，不能以 claimedAt 或开始许可冒充业务开始，观察时间也不能代替授权的权威时间。
+现有 SchedulerClient 已提供能力声明、claim/renew/report 和 reportWorkerStatus；queryWorkers 提供应用范围的最后观察、存储接收时间和时效样本。容量占用包含领取预留，不以它推断 Handler 开始。若管理端展示业务开始时间或执行耗时，仍需实际开始事实及相应幂等规则，不能以 claimedAt 或开始许可冒充业务开始，观察时间也不能代替授权的权威时间。
 
 查询至少支持应用、任务、状态、时间区间与稳定分页。游标绑定查询条件和确定排序，不把随机 ID 大小默认为业务时间。权限由可信应用/操作者边界确认，不能仅信任请求体中的 application、workerId 或 operatorId。
 
 ### 7.2 存储归属与访问边界
 
-为兑现已确认的执行历史、重试、恢复和管理诉求，需要跨进程重启保存调度事实。生产首个适配优先采用 JDBC 关系存储，具体数据库与物理 schema 在实现时确定；core 依赖 SchedulerStore 的契约，不依赖 SQL、ORM 或厂商对象。
+为兑现已确认的执行历史、重试、恢复和管理诉求，需要跨进程重启保存调度事实。2026-11-01用户确认MySQL共享存储方向，当时以H2模拟；当前已增加正式H2文件模式，见第7.2.4节。core 仍只依赖 SchedulerStore，不依赖 SQL、ORM 或厂商对象。MySQL 服务端版本及上线配置尚未确认；本节以 MySQL 8.4 官方文档校准设计，不把驱动版本或 H2 的兼容模式当作实际 MySQL 版本与运行证据。
 
 | 逻辑数据 | 主要内容 | 权威与位置 |
 | --- | --- | --- |
@@ -552,6 +688,102 @@ WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新
 
 生产存储需支撑任务身份、触发身份、runId + shardIndex、分片运行 + attemptNumber 等唯一性，并按到期计划、可领取片和管理查询建立适用索引。当前 H2 的 JSON 全表查询和全局行锁仅用于实验，不作为生产方案。历史保留/归档不能破坏活跃运行、核实依据和约定的幂等重放窗口。
 
+
+#### 7.2.1 MySQL 适配的职责与表组织
+
+本节保留共享存储、多 Server 模式的设计。2026-11-02 起，当前实施顺序先验证第 7.2.4 节轻量模式；不删除已确认的 MySQL 方向或改写旧实验结果。
+
+MySQL目标模块依赖为 jdbc → core，由 Server 组合；复用 Spring JdbcTemplate/TransactionTemplate，JSON 沿用已有 Jackson 3。该模式的 DataSource、连接池和实际部署配置归宿主，H2 模拟留在 tests；第7.2.4节正式内嵌适配则自行持有文件连接。生产适配不继承测试 H2SchedulerStore，也不增加每表 Repository 接口、通用事务 DSL、MyBatis、注册中心或新的 core SPI。
+
+物理组织围绕现有查询与原子条件，候选为以下七组表；这不是七个新的领域模型。身份、状态、时间与版本使用可查询列，JSON 仅保存无需 SQL 搜索的配置/参数快照与完整回执内容。列与快照字段不得成为两份独立权威：可变状态以列为准，快照只保存冻结事实；需要投影的字段由同一次写入生成并一致提交。
+
+| 候选表 | 主要事实与索引方向 | 同时成立的约束 |
+| --- | --- | --- |
+| t_tianshu_job | JobKey、定义版本/启停、handler、完整配置；next_fire_at、pending 时点/原因与所属版本 | JobKey 唯一；配置/计划同事务；对该任务的短行锁为首版并发入口 |
+| t_tianshu_run | 任务归属、触发种类与身份、冻结配置/分片/能力、计划与受理时间、状态、取消意图、版本 | 手动身份和周期身份分别唯一；按 job + state 查询未收尾轮次，按运行ID读取原事实 |
+| t_tianshu_work | Run归属、workKey、可空片号/总数/片参数、有效输入、状态、currentAttemptId、未知风险、availableAt、版本 | 正式分片按 run + shardIndex 唯一；旧任意工作保持独立身份；READY/可领取时间查询有索引 |
+| t_tianshu_attempt | Work归属、序号、worker、GRANTED/ACTIVE/终态、租约/固定截止、开始身份、结果及受控摘要 | work + attemptNumber 唯一；当前指针和Attempt共同提交；ACTIVE/GRANTED按任务归属可查 |
+| t_tianshu_request | 操作种类、目标/请求作用域、完整请求及原结果、首次时间；适用操作者、依据和结果版本 | 每类请求的去重语义独立；配置更新和人工处置可从此读取审计事实，按目标+结果版本分页 |
+| t_tianshu_handler | application + handlerKey、不可变契约ID和恢复上限 | 首次插入或相同声明重放，内容变化冲突；当前没有可变能力更新入口 |
+| t_tianshu_worker | application + workerId、序号、阶段、容量与能力快照、观察时间 | 同序号同内容重放不刷新时间，阶段不倒退；此表不授予执行权 |
+
+首版不额外存 activeRunId、分片完成计数或全局锁表。持有 Job 行锁后查询该任务的 OPEN Run、未回收授权及适用的旧任意工作风险；不能仅凭 currentAttempt 的租约时间过去而放行。统计计数和索引投影是否物化由后续负载证据决定。完整日志继续归日志系统。
+
+身份兼容是正式 DDL 前的必要细化。当前 JobKey 与若干不透明ID没有单项长度上限，H2 查询按 Java String.compareTo 分页，MySQL 字符排序不能默认等价。当前候选是逐个 UTF-16 代码单元按大端写入 VARBINARY，保持大小写、尾空格、组合字符、补充字符及孤立代理项；不能直接用会替换非法代理项的字符集编码，也不能用 UTF-8 字节序代替现有 Java 顺序。JSON快照使用探针独立的非ASCII转义配置，覆盖参数与片参数保存可空JSON字符串，读取时还原原值；SQL NULL与JSON空串分别保留。原始参数也必须按此边界保存，不能只处理快照而继续让原始TEXT经过有损UTF-8转换。此方案已有H2持久化/文本往返验证，未改共享Mapper；不是完整MySQL驱动验收。
+
+用户已确认首版JDBC接入边界：普通索引身份每段最多256个 String.length() 单元、Store接收的Worker归属最多512个；相应表示为VARBINARY(512)/VARBINARY(1024)。Worker须更长，因为HTTP现把应用名与进程UUID组合成归属字符串；256单元应用会形成297单元归属。此限制用于JDBC入口，持久化副作用前超限须明确拒绝；不收紧现有core模型的构造/历史反序列化，不截断、自动迁移或扩及业务参数。当前在H2受理探针验证，旧H2Store与旧数据未改写；真实迁移仍须盘点超长身份。
+
+候选任务身份联合键占1024字节，claim的application/worker/request三项占2048字节，正式DDL还须计算操作类别等额外列，并明确InnoDB页大小/行格式及严格模式。依据：[MySQL VARBINARY](https://dev.mysql.com/doc/refman/8.4/en/binary-varbinary.html)对比较和超长截断的说明、[InnoDB索引限制](https://dev.mysql.com/doc/refman/8.4/en/innodb-limits.html)。上限与二进制编码/查询方案已由本轮H2身份用例验证；实际MySQL的索引、严格模式和驱动仍需复验。探针数字jobId只作关系关联，其他实验字段长度不自动成为公共契约。生产schema不包含实验用DROP/清库语句。
+
+#### 7.2.2 事务、锁与数据库时间
+
+每次 Store 写命令应独立提交后返回，不能加入调用方业务事务后提前确认执行权。正式组装应让 JdbcTemplate 与事务管理使用同一调度 DataSource；优先用独立事务兑现该边界，首版以 READ_COMMITTED 加锁后重读设计。具体事务传播、超时和连接池容量须在正式适配验证，不能仅因使用 TransactionTemplate 就声称成立。
+
+单任务操作顺序为：普通查询只定位不可变归属 → 取得 Job 行锁 → 重新读取权威状态 → 单独查询数据库时间 → 核对条件并应用 core 规则 → 写齐事实/回执 → 提交。Job 锁不跨 Handler 或网络调用；不同任务不共用全局锁。代价是同任务大量分片的领取/续租/回报会竞争该行，后续用实际负载评估，当前不增加分层锁框架。
+
+涉及多个任务的 claim 必须先有界预选、按相同稳定顺序锁齐 Job，再统一取时和授权；不能先给第一片授权再等待另一任务锁。同 claim 身份在不同 Server 选到不同任务时，应用+Worker+requestId 唯一约束仍须决定胜者，败方的全部 Attempt/工作变化回滚后才能新事务读取原回执；不得按任务分开提交后再拼批次。空领取仍不持久化回执，查询/锁失败仍报告不可用，不冒充空批次。首版不把 SKIP LOCKED 用于重放和一致性判断；是否用于首次候选选择以后单独验证。
+
+取时必须在所有可能等待的必要锁取得后另发语句。MySQL 的当前时间函数按语句开始取值，因此把 CURRENT_TIMESTAMP 与 FOR UPDATE 合在同一条会等待的查询中可能取得锁等待前的时间。设计采用锁后的独立 SELECT CURRENT_TIMESTAMP(6)，同次决策复用这一样本；不反复混用 JVM Clock 或不同时点。H2 2.4.240 在 MODE=MySQL 下按语句固定时间，默认模式可能按事务固定，不能混用测试模式。依据：[MySQL 时间函数](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html)、[MySQL 锁定读](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html)、[H2 CURRENT_TIMESTAMP](https://h2database.com/html/functions.html#current_timestamp)。
+
+数据库时间与计划时区分别定性：Cron继续按JobSchedule显式时区，默认选择沿用服务器系统时区；租约和截止为绝对时间点。存储映射采用epoch second的BIGINT与nano的INT双列，nano为0..999999999；可空时间两列必须同时为空。比较和索引按(second,nano)字典序，不经epochMillis、微秒舍入或SQL日期中转；能表达既有Instant范围和纳秒Duration产生的截止。nullable CHECK必须同时检查两列非空，不能让SQL UNKNOWN放过半空记录。
+
+锁后数据库采样本身仍使用CURRENT_TIMESTAMP(6)，有微秒分辨率；精确保留字段不意味着数据库时钟具备纳秒精度。H2受理探针将next/pending/scheduled/accepted原地迁至双列，保留不参与调度判断的gmt审计列；计划SQL比较单独检验相等、晚一纳秒、跨秒和负epoch，不代表完整queryDueJobs的状态/pending/分页契约。生产MySQL取时的会话/驱动映射、DST和时钟变化仍需实库复验，不靠改变业务时区解决。
+
+| Store命令 | 原子写集与主要检查 |
+| --- | --- |
+| 创建/更新/启停 | 定义、配置版本、计划游标/pending、适用更新回执与审计；已受理Run快照不变 |
+| 手动/计划受理 | 定义资格、同任务互斥、触发唯一身份、Run与完整分片；计划还要同事务保存游标/pending |
+| claim | 当前可领取事实、能力/输入预算、Attempt序号及授权、Work当前指针、完整非空批次回执 |
+| start/release/renew | 当前归属及有效租约、固定截止、开始或释放身份、状态与时间；不可复活已失效许可 |
+| report/expire/stop | 新旧入口共同应用ExecutionTransitions；Attempt结果、Work后继/未知/等待时间与适用回执 |
+| cancel/resolve/close | 取消意图；核实工作变化与证据；全部片终结且没有未回收授权才汇总Run，允许后续扫描补齐 |
+| handler/worker | 各自唯一身份及内容/序号/阶段条件；不取得Job锁，不作为第二执行权威 |
+
+回报重放仍先于失效授权/旧版本/后继检查。手动受理只按原协议比较原始 parameters（null 与显式默认值不同），不得因当前定义版本/计划时间变化重新执行；配置更新和人工处置则比较完整原请求。三个 Deprecated 方法继续通过同一私有原子路径核对旧条件；不在事务外桥接。死锁、锁超时或提交结果未知要保留可诊断的 UNAVAILABLE，由原请求身份恢复，不能无界重试、换请求或把它视为条件不满足。
+
+#### 7.2.3 当前验证切片与实施顺序
+
+本轮先验证关系型“运行受理”方案：同任务竞争、不同任务独立、配置版本、触发重放与冲突、完整分片/游标回滚、唯一约束和锁后数据库取时。[验证探针](../tests/src/test/java/com/wind/tianshu/JdbcAcceptanceDesignTests.java)及[实验DDL](../tests/src/test/resources/jdbc-acceptance-design-schema.sql)都留在 tests，只消费本片需要的正式模型和计划规则，不实现或装配 SchedulerStore，不新增半成品生产模块。
+
+原8例受理实验之后，本轮角色Loop补充4例时间、6例身份和1例原始参数往返，总计19例定向通过。时间红阶段实际复现DATETIME(6)纳秒舍入与SQL边界漏选；身份阶段复现JSON文本过UTF-8后丢字符，补充反例还复现覆盖参数损坏导致相同请求被误判冲突。独立CR修正了双空SQL参数误选重载的问题。锁等待仍由H2会话阻塞信息确认，真实HTTP上报得到297单元Worker归属后进入实验存储；不以编码函数单测替代SQL/接入证据。最终19例定向及365个独立全量用例通过，零失败、零错误、零跳过；其中97例仍为候选实现，Surefire/Failsafe不翻倍。独立源码复核无遗留阻塞，详细范围见任务计划。
+
+该切片不覆盖完整能力登记/旧历史风险/claim批次、执行恢复、管理审计、生产身份编码或真实MySQL。现有H2SchedulerStore及原有行为继续保留；探针不成为第二套正式调度规则。原定下一步完整JdbcSchedulerStore实施暂缓，先验证第7.2.4节轻量模式。正式适配仍需完整覆盖契约并验证手动分片纵向链路、旧签名兼容、计划、观察与管理查询；不得以UnsupportedOperationException拼出可供Server使用的生产适配器。
+
+H2当前用于快速反馈；非ASCII转义会放大快照文本，正式MySQL必须按现有输入预算选择足够容量的文本列并验证最坏编码，不能照搬实验TEXT而认为可容纳128KiB输入。实际MySQL的DDL、索引执行计划、锁/死锁、连接时区、事务传播、连接池、重启/断连及提交结果未知仍需后续环境复验。数据库高可用切换不丢已确认授权的部署前提继续适用，当前不安装数据库或引入容器测试依赖。
+
+#### 7.2.4 轻量模式：单活动 Server 与内嵌文件存储
+
+当前消费者是希望部署一个 Server 服务和数据目录、不运维独立数据库的内网应用。一个活动 Server 服务多个 Worker，支持相同的调度和执行语义；Server 不可用时停止新的授权，已授权执行仍受原租约和恢复策略约束。该模式已有正式 Java 存储适配，已有独立宿主和镜像配方，实际容器/集群部署尚未验证；下文区分先前引擎候选实验与正式适配证据。
+
+优先验证 H2 文件模式，SQLite 保留为备选。H2 的纯 Java/JDBC、事务及 SQL 类型与现有设计接近；SQLite 可实现相同目标，但需要另验 JDBC 本地库装载、单写事务和方言。当前只实际验证 H2 2.4.240，不依据缓存或本轮结果否定 SQLite。不自研 JSON 日志、快照和恢复引擎。依据：[H2 文件模式](https://h2database.com/html/features.html#database_url)、[SQLite 适用场景](https://www.sqlite.org/whentouse.html)。
+
+核心继续使用 SchedulerStore、ExecutionTransitions、ScheduleTransitions 与现有 HTTP 协议。数据路径、引擎打开/关闭和单进程所有权归外围宿主；不增加 DeploymentMode、选主、目录锁 SPI 或另一套领域模型。保留 jdbc → core 的模块方向，正式实现时将引擎依赖限制在适配/组装处；当前 H2SchedulerStore 的测试锁、JSON 全表读取和可调 Clock 不能直接晋升为生产实现。
+
+| 边界 | 轻量模式要求 |
+| --- | --- |
+| 初始化与恢复 | 首次初始化明确表达创建意图，已有库不得覆盖；普通恢复要求原库存在。路径错误、损坏或打开失败应拒绝启动，不能悄悄创建空库接单 |
+| 目录所有权 | 整个服务生命周期保持引擎所有权资源，包括没有业务连接的空闲期；第二个进程明确拒绝。原进程实际退出后才能重新打开 |
+| 写入与确认 | 完整事实和回执原子提交，并完成所选持久化同步后才能确认；同步失败可能已经提交，报告不可用/结果未确认并以原请求恢复，不能声称已回滚 |
+| 时间 | 适配器在必要锁后采样并统一用于本次判断与返回。内嵌引擎仍依赖宿主时钟，SQL 时间不消除回拨；身份及 Instant 无损映射沿用既有原则 |
+| 重启 | 保留原 Run、分片、Attempt、期限与回执，到期后走既有恢复规则；不在启动时清空授权或把所有工作改成 READY |
+| 关闭 | 停止接入新命令、计划和恢复扫描，等待在途存储操作结束，再关闭引擎、释放所有权；不要求远端 Handler 全部结束后才能停 Server |
+
+实验使用 `MODE=MySQL;WRITE_DELAY=0;FILE_LOCK=FS;AUTO_SERVER=FALSE;DB_CLOSE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE`，恢复打开要求 `IFEXISTS=TRUE`。H2 默认写延迟为500毫秒；2.4.240源码的零延迟提交路径并不能单独证明设备同步，候选确认边界采用提交后显式 `CHECKPOINT SYNC`。它请求将系统缓冲同步到设备；下述正式适配已验证并发请求等待同步及同步失败后的恢复，性能成本和实际设备行为仍未验收。[H2同步命令](https://h2database.com/html/commands.html#checkpoint_sync)、[写延迟](https://h2database.com/html/commands.html#set_write_delay)。
+
+先前引擎候选验证只放 tests，使用临时目录和真实子 JVM，复用测试 Store 的公开受理/领取/开始/恢复路径建立事实。验证正常重开、提交前异常退出、提交同步后响应未交付、空闲独占、缺库拒绝及旧授权恢复；固定 Clock 只用于确定性状态边界，不证明正式时间适配。后续正式适配用例直接调用新的EmbeddedSchedulerStore，不使用该测试Store或注入Clock。文件进程实验与完整Server/Worker运行、数据库设备同步和生产验收分别报告。
+
+前一轮引擎实验（2026-11-02）：[EmbeddedStorageLifecycleTests](../tests/src/test/java/com/wind/tianshu/EmbeddedStorageLifecycleTests.java)的7例全部通过，子JVM由[EmbeddedStorageProcess](../tests/src/test/java/com/wind/tianshu/support/EmbeddedStorageProcess.java)承载。重放同时比较真实领取返回的授权身份、期限与持久事实；提交前强杀后核对回执、分片及Attempt无残留；GRANTED和ACTIVE分别按既有规则恢复。JDK25离线clean verify通过372个独立用例（core18、tests354），零失败、零错误、零跳过，Surefire/Failsafe不翻倍；本轮7例均是文件候选实验。独立复核无阻塞。该结果支持进入下述正式适配；不以这7例宣称生产实现已完成。
+
+本轮正式实现入口为 `jdbc` 模块的 `EmbeddedSchedulerStore.create(directory, mapper, calculator)`、`open(...)` 和 `close()`，继续实现完整 SchedulerStore；不新增公共部署模式、锁或时钟接口。create用于显式初始化空目录，open只恢复已有且版本支持的库，关闭不删除文件。数据目录同时持有生命周期文件锁和数据库连接，目录真实路径用于避免别名打开；同JVM也拒绝第二个适配实例。固定文件名和版本标记是当前存储格式，旧实验库不自动导入。
+
+单Server首版以一个私有连接和串行门管理全部命令及查询，数据库时间在门内事务中采样一次；不加入宿主业务事务，不在HTTP层补造storeTime。事务完成后仍持有门，直到CHECKPOINT SYNC成功才返回，查询不能先观察尚未同步的授权。提交或同步结果不明时该实例停止服务，调用方关闭并重新打开后以原请求身份核对；不自动换请求、重建文件或无限重试。这是单活动Server的明确吞吐取舍，不承接MySQL方案中不同Job并行的承诺。内嵌数据库时钟仍来自宿主，需稳定系统时钟，未实现跨重启回拨修正。
+
+存储SQL按事实类型使用关系表及明确过滤、排序和游标；JSON保存完整模型快照/回执，同事务更新搜索列，禁止将JSON全表加载后分页。每个语义入口保持原状态规则和旧签名条件。新模块复用已管理版本的Spring JDBC、Jackson与H2，不引入连接池、注册中心、迁移平台或多方言框架；后续MySQL实现按实际差异决定复用范围。
+
+正式适配验证（2026-11-02）：[EmbeddedSchedulerStoreTests](../tests/src/test/java/com/wind/tianshu/EmbeddedSchedulerStoreTests.java)新增23例，使用真实文件Store、数据库时间、Server和两个Worker完成分片业务输出及重开历史查询；覆盖请求重放/竞争、配置/审计/计划、观察、重试/取消/核实、旧写入口、精确身份/纳秒期限及进程独占。子JVM通过公共JDBC边界代理注入同步前失败、同步后确认失败、同步阻塞和回滚失败，不窥私有字段或注入生产测试开关。回滚失败错误分类有实际红—绿证据；并发测试不以Future提交顺序推定存储采样顺序。全量395个独立用例通过，零失败/错误/跳过，独立复核无遗留阻塞；原引擎候选与正式适配分别计证。测试在本机完成，不证明硬件掉电、PVC和负载容量。
+
+部署目标是 Server 加持久卷，默认不使用容器临时目录或共享网络文件系统上的多进程写入。一个副本或 RWO 访问模式本身不足以证明独占；真实卷的锁/同步语义、滚动发布和旧节点隔离须另验。[K8s卷访问模式](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)。进程强杀后读回数据不证明断电或磁盘损坏后不丢数据；备份、恢复及版本升级也不能用热复制数据库文件替代。已有第6.6节镜像配方，但镜像构建和PVC部署未验证，不自动迁移旧测试数据。
+
 ### 7.3 扩展与通知
 
 本地执行前后扩展优先组合/装饰 WindJobHandler；业务必要步骤明确参与处理结果，日志、指标和通知等观察动作失败不改写业务结果。跨节点整轮完成通知应消费持久结果并支持重复处理；若要求可靠送达，必须有对应的持久意图和投递验证，不能靠某个 Worker 的 finally。
@@ -559,6 +791,8 @@ WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新
 目前不建立通用 Listener/EventBus SPI。ElasticJob 的集群监听能力仍列为待完成的能力差异，不能用四个基础接口已经存在来声称覆盖。核心扩展以具体消费者和稳定语义为依据，保持第 3.5 节的变化边界。
 
 ## 8. 验证方案与能力对照
+
+本节前期试验记录用于说明验证来源；其中历史风险门禁与 BLOCKED 结论已由第 5.3 节现行默认更新，不能作为当前正式契约。第 8.15 节记录正式进度，候选实现的旧断言不与正式状态混算。
 
 ### 8.1 必须通过的行为用例
 
@@ -568,7 +802,7 @@ WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新
 | V02 数据流 | 单批与 streaming；空批、第二批失败、持续有数据时停止 | 单批只处理一批；循环到空才成功；失败不吞；停止与完成不混淆 |
 | V03 固定分片 | 4 片，实例 2→3→1；配置改为 8 片 | 原运行仍完整覆盖原 4 片；新运行使用 8 片；失联恢复保持片身份 |
 | V04 安全恢复 | 成功写入后丢回报；授权过期；旧节点迟到 | 有效授权唯一；安全档位允许新尝试；迟到回报不覆盖；外部重复由业务样例幂等保护 |
-| V05 恢复收尾 | 同样的未知结果分别配置 AFTER_FAILURE 和 INCLUDING_UNCONFIRMED，耗尽预算 | 前者 BLOCKED，后者 UNKNOWN 收尾；都保留旧未知事实；不安全的新运行不得绕过阻断 |
+| V05 恢复收尾 | 同样的未知结果分别配置 AFTER_FAILURE 和 INCLUDING_UNCONFIRMED，耗尽预算 | 正式路径均在不再继续本轮时 UNKNOWN 收尾；后者预算内仍可恢复同轮；OPEN/授权互斥，历史保留 |
 | V06 取消竞争 | 回报成功与取消并发；未开始片取消；执行无响应 | 已接受成功不被抹除；未开始片停止；无响应不伪造 CANCELLED |
 | V07 让出 | streaming 已处理一批后节点优雅退出，再领取 | 同 Run/ShardRun、新 Attempt、原片范围；失败预算不增加；取消时不得再次领取 |
 | V08 计划竞争 | 两个扫描器、正常轮询延迟、停机跨时点、长任务、更新与受理竞争 | 正常延迟不误判为漏触发；去重/游标正确；SKIP/FIRE_ONCE 与版本生效明确 |
@@ -583,7 +817,7 @@ WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新
 | V17 观察与排空 | 空闲、满载、心跳乱序、排空后旧心跳到达、最终停止上报丢失 | 视图带观察时间和接单阶段；乱序不回退阶段/容量，失联不等于退出；不会因在线观察延长执行权 |
 | V18 回报与退出上界 | Handler 已返回但回报持续不可用；Handler 尚未退出；关闭宽限到达 | 固定内容有界重放，不重执行业务；已完成业务的本地占用有出口；尚未退出业务不伪装为空闲；远端未确认事实保留 |
 
-V15 已由 HTTP/H2 用例验证缺省无凭据、归属一致性、可选钩子及旧协议/数据边界；不证明身份认证或生产部署。V16—V18 仍是待完成目标。V08/V09/V10 已覆盖计划、重跑与配置的目标语义，也不能因新增流程说明就标为通过。
+V15 已验证缺省无凭据、归属一致性、可选钩子及旧协议/数据边界。V17 现由状态/H2 与 HTTP 用例验证空闲、满载、排空、乱序/重复、最终上报丢失及慢观察；不宣称心跳可证明健康或退出。V18 已验证有限回报等待、容量释放、未知、迟到成功和真实调用退出；V16 本轮仅补声明在途关闭的竞态，发布/回滚仍未完成。V08/V09/V10 的完整计划、重跑与配置仍需后续实现，以上均不证明生产部署。
 
 先编译普通/数据流/分片三个使用样例，再通过实际核心规则与 H2 驱动以上流程。保留已有有价值的事务、取消和并发反例；**不再让测试传入预期 nextState 充当调度决策**。模型构造断言不能单独证明业务流程可用。
 
@@ -756,36 +990,54 @@ H2 执行用例保留停止、业务失败及控制失效分类，验证调度�
 
 开发者当前可从[接入说明](../README.md)及[DeveloperJobUsageTests](../tests/src/test/java/com/wind/tianshu/DeveloperJobUsageTests.java) 验证普通、四片/两个 Worker、单批与循环数据流；详细故障边界继续由[WindJobWorkerTests](../tests/src/test/java/com/wind/tianshu/WindJobWorkerTests.java)验证。业务主路径为：
 
-1. 实现 WindJobHandler，以 HandlerBinding 绑定稳定 handlerKey、参数解码和 HandlerCapability。contractId 表达兼容契约，maxRecovery 表达业务允许的恢复上限；不等于任务配置或认证凭据。
+1. 实现 WindJobHandler，以 HandlerBinding 绑定稳定 handlerKey、参数解码和 HandlerCapability。contractId 表达兼容契约，maxRecovery 表达业务允许的恢复上限，safeYield 独立表达可安全续做；不等于任务配置或认证凭据。
 2. 应用启动 Worker 时声明本地能力。通过 WindJobScheduler 创建任务，省略分片配置时采用单片；高恢复配置需已有可信能力声明。先离线创建的 NONE 定义可在后续受理时采用已登记能力，既有 Run 快照不变，启动不覆盖管理配置。
 3. 以统一 triggerJob 和稳定 requestId 触发；业务参数整体覆盖或使用默认值。返回 Run 表示已受理。Client 预留容量、领取分片、获得开始许可后才执行解码器与业务，框架承担续租、控制检查和固定结果回报。
-4. 查询运行、工作和尝试；Server 回报后汇总，并通过显式启动的后台恢复驱动逐页补收尾。结束时分别关闭 Worker 和恢复驱动，等待真实退出；实际宿主的自动装配仍待实现。
+4. 查询运行、工作和尝试；Server 回报后汇总，并通过显式启动的后台恢复驱动逐页补收尾。结束时分别关闭 Worker 和恢复驱动，等待真实退出；单Server宿主与Starter自动装配已实现，接入及边界见第6.9—6.10节。
 
-当前 Java 组装参数较多，最终简单接入由 starter 和稳定默认值提供；不能让应用理解或手工调用开始许可、释放、续租等内部协议。这些协议是运行时机制，不是业务接入步骤。2026-10-30 接入用例未要求新增公共抽象：四片/两个 Worker 以逐条业务结果和持久尝试验证只有失败片重试；单批留下未处理数据，循环模式持续处理到空。用例验证 H2 与同进程协作，正常完成后的退出不替代在途取消或进程故障验证。
+直接 Java 组装参数较多，Spring 应用已由 starter 和稳定默认值简化接入；不能让应用理解或手工调用开始许可、释放、续租等内部协议。这些协议是运行时机制，不是业务接入步骤。2026-10-30 接入用例未要求新增公共抽象：四片/两个 Worker 以逐条业务结果和持久尝试验证只有失败片重试；单批留下未处理数据，循环模式持续处理到空。用例验证 H2 与同进程协作，正常完成后的退出不替代在途取消或进程故障验证。
 
 关键实现约束：
 
-- RecoveryMode 已区分 NONE、AFTER_FAILURE 和 INCLUDING_UNCONFIRMED；旧 boolean 缺省按原许可映射，不能将旧 false 升级为可重试。预算仍采用 maxAttempts，明确未开始的 REJECTED 不计入，其余尝试计数；正常让出和目标 maxRetries 语义未完成。
-- 能力声明在应用范围登记并冻结到新 Run，领取与回执重放复核绑定版本和上限。HTTP 缺省信任内网声明，宿主可选提供认证接口实现；应用和进程的规范化归属键不等于认证凭据，直连 Java 入口也由宿主保证信任边界。不同运行之间的旧未知风险暂时统一保守阻断，需核实解除；不能因此声称安全档位自动开启后续轮次已完成。
+- RecoveryMode 已区分 NONE、AFTER_FAILURE 和 INCLUDING_UNCONFIRMED；旧 boolean 缺省按原许可映射，不能将旧 false 升级为可重试。预算仍采用 maxAttempts，明确未开始的 REJECTED 与安全让出的 YIELDED 不计入，其余尝试计数；目标 maxRetries 命名仍未迁移。
+- 能力声明在应用范围登记并冻结到新 Run，领取与回执重放复核绑定版本和上限。HTTP 缺省信任内网声明，宿主可选提供认证接口实现；应用和进程的规范化归属键不等于认证凭据，直连 Java 入口也由宿主保证信任边界。正式路径当前 Run 未收尾及未回收授权阻挡后续轮；已收尾正式历史未知不再阻挡，旧任意工作仍保留兼容门禁。
 - 授权与续租响应带本次 Store 时间样本，Client 扣减完整往返的单调耗时计算保守期限。去重保留期与执行有效期分离，不延长执行权；依赖有界时钟速率/跳变及通信超时，不能替代业务幂等或外部 fencing。
 - 显式新协议的 GRANTED 与 ACTIVE 区分尚未发开始许可和已发许可。开始/释放/过期在 Store 同事务互斥；未开始可记 REJECTED 并安全重新分配，旧 ACTIVE 或开始响应未知仍保留未知。ACTIVE 不证明 Handler 真正开始；该保证依赖可信 Client 严格先取得许可再产生副作用。
-- Worker 同一尝试本地占用，领取和回报丢响应复用原内容，不重跑业务；续租失败不冒充业务失败。shutdown 的回报宽限不强杀 Handler，单次通信必须有有限超时；未开始释放的重试也有本地上界，未确认仍由 Server 原子回收。
-- Server 后台恢复每轮从空游标遍历至结束，短故障不永久取消后续扫描，停止等待在途调用；Store 权威时间决定过期。单条持续损坏记录可能阻塞后续页，以及大运行扫描期间的停止响应，仍需改进与验证。
+- Worker 同一尝试本地占用，领取和回报丢响应复用原内容，不重跑业务；续租失败不冒充业务失败。回报等待现受保守的 Attempt 固定期限和关闭宽限约束，包含首次和在途回报；到期取消本地等待不强杀 Handler 或覆盖远端事实。只有业务已返回才能释放业务容量，实际回报线程未退出仍阻止 awaitTermination 成功。未开始释放的重试也有本地上界，未确认仍由 Server 原子回收。
+- Server 后台恢复每轮从空游标遍历至结束，短故障不永久取消后续扫描，停止等待在途调用；Store 权威时间决定过期。已定位运行的明确领域错误会保留原事实并让后续运行继续，停止检查覆盖页/工作项；全局不可用与未分类错误仍中止当轮。
 - WindJobFailureException 允许业务明确表达不可重试或结果未知；摘要采用受控文本，不持久化异常原文。HTTP 传递稳定调度错误码，不传原始异常对象；本地原因诊断不等于已提供生产日志系统。
 
-剩余可用性问题明确保留：持续短授权或不兼容绑定可能反复生成 REJECTED，需要有依据的退避与诊断；正常运行期间回报重试仍无总上界，永久领取拒绝也未形成明确的运行时处置；能力版本的升级/退役、旧 JSON 全量兼容和多平台时钟仍待验证。当前已移除会话认证实现，鉴权仅保留设计与可选抽象。后续落实实例状态及有界失败出口，再承接配置/计划和生产适配，不继续增加认证机制。
+四个已知运行时缺口已按第 5.5 节收尾；正式配置与周期计划也已按第 5.4 节接入同一受理规则。该结论不覆盖所有协议畸形、不可定位坏数据、实际部署升级/回滚或生产时钟问题。回报等待、关闭和实例观察保持既有规则，鉴权仍仅保留设计与可选抽象；后续承接生产适配、接入组装及管理剩余能力，不继续泛化内部恢复机制。
 
 2026-10-29 JDK 25 离线 `clean verify` 通过 241 个独立用例。2026-10-30 先加入开发者和 HTTP 用例，再按缺省无鉴权重构十个 HTTP 用例后，全量仍通过 255 个独立用例，零失败、零错误、零跳过；Surefire/Failsafe 的重复执行不翻倍。独立复核确认旧会话实现已退出，新默认路径、可选接口、归属、重放与超时边界成立。证据包括 H2 与真实回环 HTTP，仍不包括身份认证、生产存储或真实跨进程部署。
 
+有界回报切片随后补充[六个回报窗口用例](../tests/src/test/java/com/wind/tianshu/WindJobWorkerReportingTests.java)和真实 HTTP 在途取消用例，全量 clean verify 通过 262 个独立用例，零失败、零错误、零跳过。已观察到持续失败后恢复业务容量、截止时取消阻塞回报、关闭收紧等待、迟到提交保留成功、忽略中断时通信容量不增长及真实退出等待；这不提供远端强制终止或客户端结果持久重放保证。
+
+实例观察切片新增[十个状态用例](../tests/src/test/java/com/wind/tianshu/WorkerStatusTests.java)和两个 HTTP 用例，全量 clean verify 通过 274 个独立用例，零失败、零错误、零跳过。已验证 Store 时效、分页/应用范围、乱序与冲突、观察不改授权、空闲/满载/排空、最终停止失败、慢观察以及启动失败与关闭竞态；未扩张为生产数据库、管理端页面、认证或真实多进程验收。
+
+运行时收尾新增六个 Client 领取恢复用例和三个 Server 恢复用例，全量 clean verify 通过 283 个独立用例，零失败、零错误、零跳过。缺陷先以原行为复现，再验证永久拒绝后的排空/恢复、局部冷却、未确认释放的短重试窗口、坏运行隔离及关闭检查。独立复核无阻塞项；不以有界本地退避声明远端授权已释放，也不以单运行隔离吞掉整体存储故障。
+
+正式配置/计划切片新增[19个纵向用例](../tests/src/test/java/com/wind/tianshu/JobConfigurationScheduleTests.java)，全量 clean verify 通过302个独立用例，零失败、零错误、零跳过。实际使用正式 Server/Worker、core 计划规则和 H2 Store，覆盖业务逐条结果、版本/回执/审计、多个扫描器、漏触发/阻挡、旧未知保护、暂停恢复、第二分片失败回滚、重启游标、DST和旧JSON。Spring解析器依赖只在server；计划配置尚未暴露为管理HTTP，旧启停操作者审计和生产适配不在此证据内。
+
+团队审查修复已落实首次能力就绪、回报单时间、执行输入/批次预算、decoder 分类和本地诊断出口。新增 15 个正式行为用例，包含 H2 原子受理/回报、真实 Worker 解码/诊断和真实回环 HTTP 的交付预算；JDK 25 离线 clean verify 通过 317 个独立用例，零失败、零错误、零跳过，Surefire/Failsafe 不重复计数。317 中仍有 78 个测试验证候选实现，其余也含旧协议与模型规则，不能统称端到端生产证明。独立复核无剩余阻塞；Wind 守卫零错误、12 条公开边界判空警告（本轮新增诊断回调的非空检查），文档检查与 diff --check 通过。没有修改既有数据或提交 Git。验证入口：[受理与时间](../tests/src/test/java/com/wind/tianshu/SchedulerAdmissionFailureTests.java)、[输入与旧历史](../tests/src/test/java/com/wind/tianshu/ExecutionInputBoundaryTests.java)、[Worker 失败处理](../tests/src/test/java/com/wind/tianshu/WorkerFailureHandlingTests.java)。
+
+小步 TDD 已将 UNKNOWN 的本轮收尾迁入正式规则，新增[11个闭环用例](../tests/src/test/java/com/wind/tianshu/UnknownRunClosureTests.java)。先验证失联后的收尾及核实，再用回报/取消/未开始/混合片反例补齐入口；规则在 core 汇总，H2 删除重复后继判断，仍在原子边界复核授权、时间、版本和回执。定向 118 个独立用例及全量 clean verify 的 328 个独立用例通过，零失败、零错误、零跳过，独立复核无阻塞；其中 78 例仍验证候选实现，不等同于生产或跨进程验收。小步按业务不变量划分，不按类或方法机械切分，亦不将一个局部转绿升级为完整生命周期已闭合。
+
+当前轮互斥默认新增[11个后续周期用例](../tests/src/test/java/com/wind/tianshu/NextCycleSchedulingTests.java)，初始8例先有6失败1错误，最小实现后通过；随后补充成功恢复仍有旧未知、混合片与旧任意工作兼容。定向119例及 JDK 25 离线 clean verify 的339个独立用例通过，零失败、零错误、零跳过；独立复核无阻塞，78个候选测试仍单独界定。实际验证包含正式Worker/H2业务行处理和既有回环HTTP回归，不证明生产存储或故障下外部副作用恰好一次。
+
+人工处置查询新增[7个行为用例](../tests/src/test/java/com/wind/tianshu/WorkItemResolutionHistoryTests.java)，验证正式 UNKNOWN 核实后的历史、同刻多次处置的版本分页、工作范围隔离、请求重放与冲突、并发处置胜者、记录失败回滚、旧 JSON 和存储不可用。目标用例先失败，最小实现后80例定向及 JDK 25 离线 clean verify 的346个独立用例通过（core 18、tests 328，78个候选用例仍独立界定）；零失败、零错误、零跳过，Surefire/Failsafe不翻倍。独立源码/测试/文档复核无阻塞；仅证明 Java 管理契约及 H2 行为，未宣称管理网页或生产存储已经采用。
+
+旧状态写入消费已按第 6.1 节完成职责收敛：四个测试类的原场景全部保留，普通行为改用事实入口，retryable 不再由预期后继推导；旧签名仅在明确的兼容用例中验证。87例定向及 JDK 25 离线 clean verify 的346个独立用例通过，零失败、零错误、零跳过；78个候选用例边界不变，Surefire/Failsafe不翻倍。独立源码/测试/文档复核无阻塞；当前仅弃用提示与验证路径迁移，不代表旧 SPI 已移除或生产 JDBC 已完成。
+
 ## 9. 决策、迁移与交付边界
 
-已收敛的架构选择：常驻业务服务执行；单集群内网可用性目标；多调度副本 + Worker 拉取 + 一份原子调度状态权威；K8s 寻址/部署留在外围；四种持久事实及统一业务执行入口；配置、能力声明、执行回报和文本日志分清责任。
+已收敛的架构选择：常驻业务服务执行；单集群内网可用性目标；Worker 拉取 + 一份原子调度状态权威；当前优先验证单活动 Server 轻量模式，共享存储多 Server 模式保留；K8s 寻址/部署留在外围；四种持久事实及统一业务执行入口；配置、能力声明、执行回报和文本日志分清责任。
 
-业务执行、分片、恢复档位、处理器能力和开始许可已有正式契约及 Client/Server 消费；安全让出、目标 JobShardRun 模型和完整管理协议仍待迁移。公共契约由天枢维护；业务数据范围、幂等和安全续做由任务开发者负责；具体部署与存储恢复保障由部署方落实。
+业务执行、分片、恢复档位、处理器能力和开始许可已有正式契约及 Client/Server 消费；本地安全让出已接入正式链路，目标 JobShardRun 模型和完整管理协议仍待迁移。公共契约由天枢维护；业务数据范围、幂等和安全续做由任务开发者负责；具体部署与存储恢复保障由部署方落实。
 
 兼容与回滚：C06 前核对真实消费者和当前工作区，保留可恢复基线。没有已发布消费者时可同批迁移契约与已知测试，不增加无用途的过渡包装；存在消费者则明确兼容窗口。文档修改不等于代码重构、发布或生产数据迁移，也不授予 Git 提交或部署权限。
 
-当前仍待验证：实际业务样本、Cron 方言与误触发/漏触发边界、处理器能力和错误映射、正式运行时续约/期限/人工解阻、管理接入与日志、生产持久化适配及容量。数据库产品、物理表和日志后端不在本轮提前确定；JDBC 是首个生产适配的优先方向，不是 core 的技术绑定。
+当前仍待验证：实际业务采用、真实持久卷/断电/时钟回拨及容量、部署升级与备份恢复、完整管理审计/权限/日志、历史重跑及管理端远程迁移。正式Cron/DST、版本/漏触发、执行期限/回报与部分人工核实已有局部证据，不能与未完成项混称全部待定或全部完成。轻量模式已有H2内嵌适配和初始schema，共享存储模式保留MySQL选型但尚未实现；日志后端未完成。JDBC 是适配方向，不是 core 的技术绑定。
 
 本轮进展和未完成项以第 8.15 节及任务计划为准。C05/C06 尚未全量完成；生产接入不能直接以 H2 通过作为准出。
 

@@ -10,11 +10,13 @@ import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.enums.WorkerPhase;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.Sharding;
+import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.server.WindJobServer;
 import com.wind.tianshu.server.http.WindJobHttpHandler;
 import com.wind.tianshu.spi.SchedulerClient;
@@ -42,6 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -283,6 +286,64 @@ class HttpSchedulerClientTests extends AbstractJdbcTests {
         }
     }
 
+    /** 状态传输使用与执行一致的应用归属，重放和旧快照不改变后续观察。 */
+    @Test
+    void testWorkerStatusOverHttpKeepsOrderingAndApplicationScope() throws Exception {
+        try (HttpSchedulerClient remote = client(); HttpClient raw = HttpClient.newHttpClient()) {
+            WorkerStatus running = new WorkerStatus(APPLICATION, remote.workerId(), 1, WorkerPhase.RUNNING, 2, 1, Map.of("scan", CAPABILITY));
+            remote.reportWorkerStatus(running);
+            String owner = APPLICATION.length() + ":" + APPLICATION + ":" + remote.workerId();
+            var first = server.queryWorkers(APPLICATION, null, 10).getFirst();
+            assertEquals(owner, first.status().workerId());
+            assertEquals(1, first.status().occupiedCapacity());
+            clock.advance(Duration.ofSeconds(2));
+            remote.reportWorkerStatus(running);
+            assertEquals(first.observedAt(), server.queryWorkers(APPLICATION, null, 10).getFirst().observedAt());
+            WorkerStatus draining = new WorkerStatus(APPLICATION, remote.workerId(), 3, WorkerPhase.DRAINING, 2, 1, Map.of("scan", CAPABILITY));
+            remote.reportWorkerStatus(draining);
+            remote.reportWorkerStatus(new WorkerStatus(APPLICATION, remote.workerId(), 2, WorkerPhase.RUNNING, 2, 0, Map.of()));
+            assertEquals(WorkerPhase.DRAINING, server.queryWorkers(APPLICATION, null, 10).getFirst().status().phase());
+            assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class, () -> remote.reportWorkerStatus(
+                    new WorkerStatus(APPLICATION, remote.workerId(), 4, WorkerPhase.RUNNING, 2, 0, Map.of()))).getError());
+
+            ObjectNode other = message().put("sequence", 1).put("phase", "RUNNING").put("capacity", 1).put("occupiedCapacity", 0);
+            other.set("handlerCapabilities", mapper.createObjectNode());
+            assertEquals(200, raw(raw, "status", "other-app", remote.workerId(), other).statusCode());
+            assertEquals(1, server.queryWorkers("other-app", null, 10).size());
+            assertEquals(3, server.queryWorkers(APPLICATION, null, 10).getFirst().status().sequence());
+            other.put("sequence", -1);
+            assertEquals(400, raw(raw, "status", APPLICATION, remote.workerId(), other).statusCode());
+            assertEquals(3, server.queryWorkers(APPLICATION, null, 10).getFirst().status().sequence());
+        }
+    }
+
+    /** 空闲 HTTP Worker 自动上报并在真实资源退出后给出停止观察。 */
+    @Test
+    void testIdleHttpWorkerPublishesStatusAndStops() throws Exception {
+        try (HttpSchedulerClient remote = client()) {
+            HandlerBinding<String> binding = new HandlerBinding<>("scan", CAPABILITY, value -> value, (parameters, execution) -> { });
+            WindJobWorker worker = new WindJobWorker(remote, APPLICATION, remote.workerId(), List.of(binding), 1,
+                    Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(10), Duration.ofMillis(25));
+            try {
+                worker.start();
+                long until = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                while (server.queryWorkers(APPLICATION, null, 1).isEmpty() && System.nanoTime() < until) {
+                    TimeUnit.MILLISECONDS.sleep(10);
+                }
+                assertEquals(WorkerPhase.RUNNING, server.queryWorkers(APPLICATION, null, 1).getFirst().status().phase());
+                worker.shutdown();
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(5)));
+                var stopped = server.queryWorkers(APPLICATION, null, 1).getFirst();
+                assertEquals(WorkerPhase.STOPPED, stopped.status().phase());
+                assertEquals(0, stopped.status().occupiedCapacity());
+                assertEquals(Map.of("scan", CAPABILITY), stopped.status().handlerCapabilities());
+            } finally {
+                worker.shutdown();
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(5)));
+            }
+        }
+    }
+
     /** 已返回响应头但消息体不结束仍须超时，不得伪装成空领取。 */
     @Test
     void testWholeResponseTimeoutDoesNotBecomeEmptyClaim() throws Exception {
@@ -305,6 +366,55 @@ class HttpSchedulerClientTests extends AbstractJdbcTests {
             assertEquals(SchedulerError.UNAVAILABLE, assertThrows(SchedulerException.class,
                     () -> remote.claimShards(claim(remote.workerId(), "timeout"))).getError());
             assertTrue(Duration.ofNanos(System.nanoTime() - start).compareTo(Duration.ofSeconds(3)) < 0);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** 真实 HTTP 响应体卡住时，关闭宽限仍须终止本地等待并保留未确认结果。 */
+    @Test
+    void testWorkerShutdownCancelsInFlightHttpReportWithinGrace() throws Exception {
+        CountDownLatch reportEntered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger businessCalls = new AtomicInteger();
+        HttpHandler delegate = new WindJobHttpHandler(server);
+        endpoint.set(exchange -> {
+            if (!exchange.getRequestURI().getPath().endsWith("/reports")) {
+                delegate.handle(exchange);
+                return;
+            }
+            try (exchange) {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, 0);
+                exchange.getResponseBody().write('{');
+                exchange.getResponseBody().flush();
+                reportEntered.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        try (HttpSchedulerClient remote = new HttpSchedulerClient(address, APPLICATION, Duration.ofSeconds(5))) {
+            HandlerBinding<String> binding = new HandlerBinding<>("scan", CAPABILITY, value -> value,
+                    (parameters, execution) -> businessCalls.incrementAndGet());
+            WindJobWorker worker = new WindJobWorker(remote, APPLICATION, remote.workerId(), List.of(binding), 1,
+                    Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(10));
+            try {
+                worker.start();
+                server.createJob(job(), "scan", "input", policy(), JobDefinitionState.ENABLED);
+                var run = server.triggerJob(job(), "blocked-http-report", null);
+                assertTrue(reportEntered.await(5, TimeUnit.SECONDS));
+                worker.shutdown(Duration.ofMillis(150));
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(2)), "关闭不能等待五秒的完整 HTTP 超时");
+                assertEquals(1, businessCalls.get());
+                assertEquals(JobRunState.OPEN, server.findRun(run.runId()).state());
+            } finally {
+                release.countDown();
+                worker.shutdown();
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(6)));
+            }
         } finally {
             release.countDown();
         }
@@ -377,6 +487,54 @@ class HttpSchedulerClientTests extends AbstractJdbcTests {
 
     private ExecutionPolicy policy() {
         return new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofMinutes(1), null);
+    }
+
+    /** 最坏 JSON 转义下仍能交付；capacity 为上限，大输入按字节分批，不能因裁剪数量丢失原请求内容。 */
+    @Test
+    void testEscapedInputFitsMessageAndLargeCapacityReturnsOneShard() {
+        server.declareHandler(APPLICATION, "scan", CAPABILITY);
+        JobKey key = new JobKey(APPLICATION, "escaped-input");
+        String input = "\u0000".repeat(130_000);
+        server.createJob(key, "scan", input, new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO,
+                Duration.ofMinutes(1), null), JobDefinitionState.ENABLED, new Sharding(2, Map.of()));
+        var run = server.triggerJob(key, "trigger", null);
+        try (HttpSchedulerClient client = new HttpSchedulerClient(address, APPLICATION, Duration.ofSeconds(5))) {
+            for (int i = 0; i < 2; i++) {
+                var claim = new ClaimWorkRequest(APPLICATION, client.workerId(), "escaped-" + i, Map.of("scan", CAPABILITY), 128, true);
+                var assignments = client.claimShards(claim);
+                assertEquals(1, assignments.size());
+                var assignment = assignments.getFirst();
+                assertEquals(input, assignment.parameters());
+                assertEquals(assignment.context(), client.claimShards(claim).getFirst().context());
+                var changedCapacity = new ClaimWorkRequest(APPLICATION, client.workerId(), "escaped-" + i, Map.of("scan", CAPABILITY), 1, true);
+                assertEquals(SchedulerError.REQUEST_CONFLICT, assertThrows(SchedulerException.class, () -> client.claimShards(changedCapacity)).getError());
+                client.startAttempt(assignment.context().attemptId(), client.workerId(), "start-" + i);
+                client.report(new ReportExecutionRequest(assignment.context().attemptId(), client.workerId(), ExecutionOutcome.SUCCEEDED, "完成", false));
+            }
+        }
+        assertEquals(JobRunState.SUCCEEDED, server.findRun(run.runId()).state());
+    }
+
+    /** 小输入仍可批量领取；字节预算不把所有请求机械退化为单片。 */
+    @Test
+    void testSmallInputsStillClaimAsOneBatch() {
+        server.declareHandler(APPLICATION, "scan", CAPABILITY);
+        JobKey key = new JobKey(APPLICATION, "small-batch");
+        server.createJob(key, "scan", "small", new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO,
+                Duration.ofMinutes(1), null), JobDefinitionState.ENABLED, new Sharding(2, Map.of()));
+        var run = server.triggerJob(key, "trigger", null);
+        try (HttpSchedulerClient client = new HttpSchedulerClient(address, APPLICATION, Duration.ofSeconds(5))) {
+            var claim = new ClaimWorkRequest(APPLICATION, client.workerId(), "batch", Map.of("scan", CAPABILITY), 128, true);
+            var assignments = client.claimShards(claim);
+            assertEquals(2, assignments.size());
+            assertEquals(assignments.stream().map(value -> value.context().attemptId()).toList(),
+                    client.claimShards(claim).stream().map(value -> value.context().attemptId()).toList());
+            for (var assignment : assignments) {
+                client.startAttempt(assignment.context().attemptId(), client.workerId(), "start-" + assignment.context().shardIndex());
+                client.report(new ReportExecutionRequest(assignment.context().attemptId(), client.workerId(), ExecutionOutcome.SUCCEEDED, "完成", false));
+            }
+        }
+        assertEquals(JobRunState.SUCCEEDED, server.findRun(run.runId()).state());
     }
 
     private void awaitSucceeded(String runId) throws InterruptedException {

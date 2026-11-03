@@ -101,8 +101,8 @@ class WindJobServerTests extends AbstractJdbcTests {
         clock.advance(LEASE);
         server.reconcileOpenRuns(null, 10);
         var works = server.queryWorkItems(run.runId(), null, 10);
-        assertEquals(Set.of(JobWorkItemState.BLOCKED, JobWorkItemState.CANCELLED), works.stream().map(item -> item.state()).collect(java.util.stream.Collectors.toSet()));
-        assertEquals(JobRunState.OPEN, server.findRun(run.runId()).state());
+        assertEquals(Set.of(JobWorkItemState.UNKNOWN, JobWorkItemState.CANCELLED), works.stream().map(item -> item.state()).collect(java.util.stream.Collectors.toSet()));
+        assertEquals(JobRunState.UNKNOWN, server.findRun(run.runId()).state());
         assertTrue(store.findWorkItem(assignment.context().shardRunId()).unresolvedExecution());
         server.reconcileOpenRuns(null, 10);
         assertEquals(1, server.queryAttempts(assignment.context().shardRunId(), 0, 10).size());

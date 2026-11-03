@@ -226,13 +226,11 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
     void testRenewalPreventsReclaimBasedOnOldExpiry() {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
-        JobWorkItem before = work(assignment);
-        JobRun run = run(assignment);
         clock.advance(Duration.ofSeconds(5));
         LeaseRenewal renewal = store.renew(assignment.context().attemptId(), "worker-a", Duration.ofSeconds(20));
         clock.advance(Duration.ofSeconds(5));
 
-        assertFalse(peer.expireAttempt(assignment.context().attemptId(), "worker-a", run.version(), before.version(), JobWorkItemState.READY));
+        assertFalse(peer.expireAttempt(assignment.context().attemptId(), "worker-a"));
         assertEquals(NOW.plusSeconds(25), renewal.leaseExpiresAt());
         assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(assignment.context().attemptId()).state());
     }
@@ -253,7 +251,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
     void testFailedWorkWaitsThenRetriesWithStableIdentity() {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment first = oneClaim("worker-a", "claim-a");
-        assertTrue(complete(first, "worker-a", ExecutionOutcome.FAILED, JobWorkItemState.READY));
+        report(first, "worker-a", ExecutionOutcome.FAILED, true);
+        assertEquals(JobWorkItemState.READY, work(first).state());
         assertTrue(peer.claim(claim("worker-b", "too-early"), LEASE).isEmpty());
         clock.advance(Duration.ofSeconds(2));
 
@@ -271,7 +270,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(Duration.ofMillis(1));
 
-        assertTrue(complete(assignment, "worker-a", ExecutionOutcome.FAILED, JobWorkItemState.READY));
+        report(assignment, "worker-a", ExecutionOutcome.FAILED, true);
+        assertEquals(JobWorkItemState.READY, work(assignment).state());
         assertEquals(clock.instant().plusSeconds(2), work(assignment).availableAt());
         assertEquals(ExecutionAttemptState.FAILED, store.findAttempt(assignment.context().attemptId()).state());
     }
@@ -282,7 +282,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE.plusMillis(1));
 
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(assignment).state());
 
         Instant recordedAt = store.findAttempt(assignment.context().attemptId()).finishedAt();
         assertEquals(clock.instant(), recordedAt);
@@ -298,7 +299,7 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         SchedulerException renewError = assertThrows(SchedulerException.class,
                 () -> peer.renew(assignment.context().attemptId(), "worker-b", LEASE));
         SchedulerException reportError = assertThrows(SchedulerException.class,
-                () -> complete(assignment, "worker-b", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+                () -> report(assignment, "worker-b", ExecutionOutcome.SUCCEEDED, false));
 
         assertEquals(SchedulerError.EXECUTION_EXPIRED, renewError.getError());
         assertEquals(SchedulerError.EXECUTION_EXPIRED, reportError.getError());
@@ -312,9 +313,10 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
 
-        assertFalse(expire(assignment, "worker-b", JobWorkItemState.READY));
+        assertFalse(store.expireAttempt(assignment.context().attemptId(), "worker-b"));
         assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(assignment.context().attemptId()).state());
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(assignment).state());
         assertEquals(ExecutionAttemptState.EXPIRED, store.findAttempt(assignment.context().attemptId()).state());
     }
 
@@ -324,10 +326,12 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         List<ExecutionAssignment> batch = store.claim(new ClaimWorkRequest("billing", "worker-a", "batch", testHandler("daily-report"), 2), LEASE);
         ExecutionAssignment success = batch.getFirst();
         ExecutionAssignment lost = batch.getLast();
-        assertTrue(complete(success, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(success, "worker-a", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(success).state());
         assertFalse(store.closeRun(run.runId(), run.version()));
         clock.advance(LEASE);
-        assertTrue(expire(lost, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(lost.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(lost).state());
         clock.advance(Duration.ofSeconds(2));
 
         List<ExecutionAssignment> recovered = peer.claim(new ClaimWorkRequest("billing", "worker-b", "recovery", testHandler("daily-report"), 2), LEASE);
@@ -343,20 +347,23 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment old = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(old, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(old.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(old).state());
         clock.advance(Duration.ofSeconds(2));
         ExecutionAssignment replacement = peer.claim(claim("worker-b", "new-owner"), LEASE).getFirst();
 
         SchedulerException error = assertThrows(SchedulerException.class,
-                () -> complete(old, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+                () -> report(old, "worker-a", ExecutionOutcome.SUCCEEDED, false));
 
         assertEquals(SchedulerError.EXECUTION_EXPIRED, error.getError());
         assertEquals(replacement.context().attemptId(), work(old).currentAttemptId());
         assertEquals(ExecutionAttemptState.EXPIRED, store.findAttempt(old.context().attemptId()).state());
     }
 
+    /** 兼容旧回报：重放先于过期授权及已变化的运行、工作版本检查。 */
     @Test
-    void testCompletedReportReplaySucceedsAfterLeaseExpiryAndClosure() {
+    @SuppressWarnings("deprecation")
+    void testLegacyCompletionReplaySucceedsAfterLeaseExpiryAndClosure() {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         JobRun beforeRun = run(assignment);
@@ -376,10 +383,11 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
     void testConflictingCompletionCannotChangeConfirmedResult() {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
-        assertTrue(complete(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(assignment).state());
 
         SchedulerException error = assertThrows(SchedulerException.class,
-                () -> complete(assignment, "worker-a", ExecutionOutcome.FAILED, JobWorkItemState.FAILED));
+                () -> report(assignment, "worker-a", ExecutionOutcome.FAILED, false));
 
         assertEquals(SchedulerError.REQUEST_CONFLICT, error.getError());
         assertEquals(JobWorkItemState.SUCCEEDED, work(assignment).state());
@@ -393,25 +401,30 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
 
         assertTrue(peer.claim(claim("worker-a", "after-cancel"), LEASE).isEmpty());
         assertEquals(cancelled, peer.requestCancellation(run.runId()));
-        assertTrue(store.stopWorkItem(work.workItemId(), cancelled.version(), work.version(), JobWorkItemState.CANCELLED));
+        assertTrue(store.stopWorkItem(work.workItemId()));
+        assertEquals(JobWorkItemState.CANCELLED, store.findWorkItem(work.workItemId()).state());
         assertTrue(store.closeRun(run.runId(), cancelled.version()));
         assertEquals(JobRunState.CANCELLED, store.findRun(run.runId()).state());
         assertEquals(0, count("attempt"));
     }
 
+    /** 兼容旧停止入口：拒绝调用者用 CANCELLED 掩盖未知历史，新入口自行决定 BLOCKED。 */
     @Test
-    void testCancellationCannotHideUnknownHistoryInRetryWaiting() {
+    @SuppressWarnings("deprecation")
+    void testLegacyStopRejectsCancellationThatHidesUnknownHistory() {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(assignment).state());
         JobRun cancelled = store.requestCancellation(run(assignment).runId());
         JobWorkItem waiting = work(assignment);
 
         SchedulerException error = assertThrows(SchedulerException.class,
                 () -> store.stopWorkItem(waiting.workItemId(), cancelled.version(), waiting.version(), JobWorkItemState.CANCELLED));
         assertEquals(SchedulerError.STATE_CONFLICT, error.getError());
-        assertTrue(store.stopWorkItem(waiting.workItemId(), cancelled.version(), waiting.version(), JobWorkItemState.BLOCKED));
+        assertTrue(store.stopWorkItem(waiting.workItemId()));
+        assertEquals(JobWorkItemState.BLOCKED, store.findWorkItem(waiting.workItemId()).state());
         assertFalse(store.closeRun(cancelled.runId(), cancelled.version()));
         assertTrue(work(assignment).unresolvedExecution());
 
@@ -422,8 +435,10 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         assertEquals(JobRunState.ABANDONED, store.findRun(cancelled.runId()).state());
     }
 
+    /** 兼容旧版本前提：取消改变运行版本后先返回 false，使用新版本仍保留真实成功。 */
     @Test
-    void testCancellationRaceRequiresFreshDecisionAndPreservesSuccess() {
+    @SuppressWarnings("deprecation")
+    void testLegacyCompletionRequiresFreshRunVersionAndPreservesSuccess() {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         JobRun oldRun = run(assignment);
@@ -448,21 +463,28 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
 
         assertEquals(JobWorkItemState.CLAIMED, work(assignment).state());
         assertFalse(store.closeRun(cancelled.runId(), cancelled.version()));
-        assertTrue(complete(assignment, "worker-a", ExecutionOutcome.STOPPED, JobWorkItemState.CANCELLED));
+        report(assignment, "worker-a", ExecutionOutcome.STOPPED, false);
+        assertEquals(JobWorkItemState.CANCELLED, work(assignment).state());
         assertTrue(store.closeRun(cancelled.runId(), cancelled.version()));
         assertEquals(JobRunState.CANCELLED, run(assignment).state());
     }
 
+    /** 兼容旧过期入口：拒绝超预算的 READY 后继，正式恢复与人工重试仍受预算约束。 */
     @Test
-    void testAttemptBudgetCannotBeResetByRecoveryOrHumanRetry() {
+    @SuppressWarnings("deprecation")
+    void testLegacyExpiryRejectsRetryBeyondBudgetAndHumanRetry() {
         accept(seed(1, true, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
 
-        SchedulerException automatic = assertThrows(SchedulerException.class, () -> expire(assignment, "worker-a", JobWorkItemState.READY));
+        JobRun run = run(assignment);
+        JobWorkItem work = work(assignment);
+        SchedulerException automatic = assertThrows(SchedulerException.class,
+                () -> store.expireAttempt(assignment.context().attemptId(), "worker-a", run.version(), work.version(), JobWorkItemState.READY));
         assertEquals(SchedulerError.STATE_CONFLICT, automatic.getError());
         assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(assignment.context().attemptId()).state());
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
         SchedulerException manual = assertThrows(SchedulerException.class,
                 () -> store.resolveWorkItem(resolution(work(assignment), "retry-1", WorkItemResolutionAction.RETRY)));
         assertEquals(SchedulerError.STATE_CONFLICT, manual.getError());
@@ -475,7 +497,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         accept(seed(2, false, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
         ResolveWorkItemRequest request = resolution(work(assignment), "verify-1", WorkItemResolutionAction.CONFIRM_SUCCEEDED);
 
         JobWorkItem resolved = store.resolveWorkItem(request);
@@ -499,7 +522,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         JobRun original = accept(definition, "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
         store.resolveWorkItem(resolution(work(assignment), "abandon", WorkItemResolutionAction.ABANDON));
         assertTrue(store.closeRun(original.runId(), original.version()));
 
@@ -515,7 +539,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         JobRun original = accept(definition, "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
         JobWorkItem abandoned = store.resolveWorkItem(resolution(work(assignment), "abandon", WorkItemResolutionAction.ABANDON));
         assertTrue(store.closeRun(original.runId(), original.version()));
         ResolveWorkItemRequest request = resolution(abandoned, "safe", WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE);
@@ -537,7 +562,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         assertThrows(SchedulerException.class, () -> accept(definition, "manual:two", "range-b"));
         assertEquals(original.runId(), accept(definition, "manual:one", "range-a").runId());
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
-        assertTrue(complete(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(assignment).state());
         assertTrue(store.closeRun(original.runId(), original.version()));
         assertNotNull(accept(definition, "manual:two", "range-b"));
     }
@@ -550,7 +576,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         assertThrows(SchedulerException.class,
                 () -> store.resolveWorkItem(resolution(active, "active", WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE)));
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
         JobWorkItem blocked = work(assignment);
         ResolveWorkItemRequest emptyEvidence = new ResolveWorkItemRequest(blocked.workItemId(), blocked.version(), "empty",
                 WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE, "reason", "", "operator");
@@ -585,8 +612,10 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         ExecutionAssignment first = oneClaim("worker-a", "claim-a");
         ExecutionAssignment second = oneClaim("worker-b", "claim-b");
         clock.advance(LEASE);
-        assertTrue(expire(first, "worker-a", JobWorkItemState.BLOCKED));
-        assertTrue(expire(second, "worker-b", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(first.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(first).state());
+        assertTrue(store.expireAttempt(second.context().attemptId(), "worker-b"));
+        assertEquals(JobWorkItemState.BLOCKED, work(second).state());
         JobWorkItem firstAbandoned = store.resolveWorkItem(resolution(work(first), "abandon-a", WorkItemResolutionAction.ABANDON));
         JobWorkItem secondAbandoned = store.resolveWorkItem(resolution(work(second), "abandon-b", WorkItemResolutionAction.ABANDON));
         assertTrue(store.closeRun(original.runId(), original.version()));
@@ -605,7 +634,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         accept(seed(2, false, null), "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
         JobWorkItem abandoned = store.resolveWorkItem(resolution(work(assignment), "abandon", WorkItemResolutionAction.ABANDON));
 
         List<Boolean> results = race(
@@ -622,7 +652,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         accept(seed(2, true, null), "manual:one", "range-a");
         ExecutionAssignment first = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(first, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(first.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(first).state());
         clock.advance(Duration.ofSeconds(2));
         ExecutionAssignment retry = oneClaim("worker-b", "claim-b");
         JobWorkItem active = work(retry);
@@ -641,7 +672,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         accept(definition, "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.BLOCKED));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.BLOCKED, work(assignment).state());
 
         JobWorkItem result = store.resolveWorkItem(resolution(work(assignment), "confirm-failed", WorkItemResolutionAction.CONFIRM_FAILED));
         assertEquals(JobWorkItemState.FAILED, result.state());
@@ -694,10 +726,12 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         JobRun original = accept(definition, "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "claim-a");
         clock.advance(LEASE);
-        assertTrue(expire(assignment, "worker-a", JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker-a"));
+        assertEquals(JobWorkItemState.READY, work(assignment).state());
         clock.advance(Duration.ofSeconds(2));
         ExecutionAssignment retry = oneClaim("worker-b", "claim-b");
-        assertTrue(complete(retry, "worker-b", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(retry, "worker-b", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(retry).state());
         assertTrue(store.closeRun(run(retry).runId(), run(retry).version()));
 
         assertEquals(original.runId(), accept(definition, "manual:one", "range-a").runId());
@@ -752,7 +786,7 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
     void testReportedUnknownCanBeResolvedForBoundedManualRetry() {
         accept(seed(2, false, null), "manual:one", "range-a");
         ExecutionAssignment first = oneClaim("worker-a", "claim-a");
-        assertTrue(complete(first, "worker-a", ExecutionOutcome.UNCONFIRMED, JobWorkItemState.BLOCKED));
+        report(first, "worker-a", ExecutionOutcome.UNCONFIRMED, false);
         assertEquals(JobWorkItemState.BLOCKED, work(first).state());
         assertFalse(store.closeRun(run(first).runId(), run(first).version()));
 
@@ -762,7 +796,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         ExecutionAssignment retry = peer.claim(claim("worker-b", "manual-retry"), LEASE).getFirst();
         assertEquals(first.context().workItemId(), retry.context().workItemId());
         assertEquals(2, retry.context().attemptNumber());
-        assertTrue(complete(retry, "worker-b", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(retry, "worker-b", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(retry).state());
         assertTrue(store.closeRun(run(first).runId(), run(first).version()));
         assertEquals(ExecutionAttemptState.UNCONFIRMED, store.findAttempt(first.context().attemptId()).state());
         assertEquals(JobRunState.SUCCEEDED, run(first).state());
@@ -775,7 +810,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         JobWorkItem work = store.queryWorkItems(run.runId(), null, 1).getFirst();
 
         assertTrue(store.claim(claim("worker-a", "after-deadline"), LEASE).isEmpty());
-        assertTrue(store.stopWorkItem(work.workItemId(), run.version(), work.version(), JobWorkItemState.FAILED));
+        assertTrue(store.stopWorkItem(work.workItemId()));
+        assertEquals(JobWorkItemState.FAILED, store.findWorkItem(work.workItemId()).state());
         assertTrue(store.closeRun(run.runId(), run.version()));
         assertEquals(JobRunState.FAILED, store.findRun(run.runId()).state());
         assertEquals(0, count("attempt"));
@@ -803,14 +839,15 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         jdbc.execute("ALTER TABLE simulation_record ADD CONSTRAINT reject_success CHECK (record_kind <> 'work' OR record_value NOT LIKE '%SUCCEEDED%')");
 
         SchedulerException error = assertThrows(SchedulerException.class,
-                () -> complete(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+                () -> report(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, false));
 
         assertEquals(SchedulerError.UNAVAILABLE, error.getError());
         assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(assignment.context().attemptId()).state());
         assertEquals(JobWorkItemState.CLAIMED, work(assignment).state());
         assertEquals(0, count("report"));
         jdbc.execute("ALTER TABLE simulation_record DROP CONSTRAINT reject_success");
-        assertTrue(complete(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(assignment).state());
     }
 
     @Test
@@ -831,7 +868,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         JobDefinition definition = seed(2, true, null);
         JobRun original = accept(definition, "manual:one", "range-a");
         ExecutionAssignment assignment = oneClaim("worker-a", "history-claim");
-        assertTrue(complete(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, JobWorkItemState.SUCCEEDED));
+        report(assignment, "worker-a", ExecutionOutcome.SUCCEEDED, false);
+        assertEquals(JobWorkItemState.SUCCEEDED, work(assignment).state());
         assertTrue(store.closeRun(original.runId(), original.version()));
         accept(definition, "manual:two", "range-b");
         List<JobRun> first = store.queryRuns(JOB, null, 1);
@@ -912,14 +950,8 @@ class SchedulerStoreContractTests extends AbstractJdbcTests {
         return store.findRun(assignment.context().runId());
     }
 
-    private boolean complete(ExecutionAssignment assignment, String workerId, ExecutionOutcome outcome, JobWorkItemState nextState) {
-        ReportExecutionRequest report = new ReportExecutionRequest(assignment.context().attemptId(), workerId, outcome, "done",
-                outcome == ExecutionOutcome.FAILED && nextState == JobWorkItemState.READY);
-        return store.completeAttempt(report, run(assignment).version(), work(assignment).version(), nextState);
-    }
-
-    private boolean expire(ExecutionAssignment assignment, String workerId, JobWorkItemState nextState) {
-        return store.expireAttempt(assignment.context().attemptId(), workerId, run(assignment).version(), work(assignment).version(), nextState);
+    private void report(ExecutionAssignment assignment, String workerId, ExecutionOutcome outcome, boolean retryable) {
+        store.reportAttempt(new ReportExecutionRequest(assignment.context().attemptId(), workerId, outcome, "done", retryable));
     }
 
     private ResolveWorkItemRequest resolution(JobWorkItem work, String requestId, WorkItemResolutionAction action) {

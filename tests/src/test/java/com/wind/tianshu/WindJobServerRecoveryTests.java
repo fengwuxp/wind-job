@@ -9,6 +9,7 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.server.WindJobServer;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
@@ -19,6 +20,9 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Comparator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,7 +30,14 @@ import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 /** 后台恢复驱动通过真实 H2 状态验证。 */
 class WindJobServerRecoveryTests extends AbstractJdbcTests {
@@ -42,8 +53,8 @@ class WindJobServerRecoveryTests extends AbstractJdbcTests {
         clock.advance(LEASE);
         try {
             start(server);
-            await(() -> store.findWorkItem(assignment.context().shardRunId()).state() == JobWorkItemState.BLOCKED);
-            assertEquals(JobRunState.OPEN, server.findRun(run.runId()).state());
+            await(() -> server.findRun(run.runId()).state() == JobRunState.UNKNOWN);
+            assertEquals(JobRunState.UNKNOWN, server.findRun(run.runId()).state());
         } finally {
             stop(server);
         }
@@ -82,9 +93,9 @@ class WindJobServerRecoveryTests extends AbstractJdbcTests {
         clock.advance(LEASE);
         try {
             start(server);
-            await(() -> store.findWorkItem(assignment.context().shardRunId()).state() == JobWorkItemState.BLOCKED);
+            await(() -> server.findRun(run.runId()).state() == JobRunState.UNKNOWN);
             assertTrue(failed.get());
-            assertEquals(JobRunState.OPEN, server.findRun(run.runId()).state());
+            assertEquals(JobRunState.UNKNOWN, server.findRun(run.runId()).state());
         } finally {
             stop(server);
         }
@@ -115,6 +126,92 @@ class WindJobServerRecoveryTests extends AbstractJdbcTests {
             assertFalse(server.awaitReconciliationTermination(Duration.ofMillis(100)));
             release.countDown();
             assertTrue(server.awaitReconciliationTermination(Duration.ofSeconds(5)));
+        } finally {
+            release.countDown();
+            stop(server);
+        }
+    }
+
+    /** 具体运行缺失尝试时保留异常事实，仍收尾下一页已经完成的运行。 */
+    @Test
+    void testMissingAttemptDoesNotStarveLaterRun() throws Exception {
+        WindJobServer server = new WindJobServer(store, clock, LEASE);
+        JobRun first = createRun(server, "first");
+        JobRun second = createRun(server, "second");
+        List<JobRun> ordered = List.of(first, second).stream().sorted(Comparator.comparing(JobRun::runId)).toList();
+        JobRun broken = ordered.getFirst();
+        JobRun healthy = ordered.getLast();
+        var brokenGrant = server.claimShards(new ClaimWorkRequest("billing", "broken-worker", "broken", testHandler(broken.handlerKey()), 1)).getFirst();
+        var healthyGrant = server.claimShards(new ClaimWorkRequest("billing", "healthy-worker", "healthy", testHandler(healthy.handlerKey()), 1)).getFirst();
+        store.reportAttempt(new ReportExecutionRequest(healthyGrant.context().attemptId(), "healthy-worker", ExecutionOutcome.SUCCEEDED, null));
+        jdbc.update("DELETE FROM simulation_record WHERE record_kind = 'attempt' AND record_key = ?", brokenGrant.context().attemptId());
+        try {
+            start(server);
+            await(() -> store.findRun(healthy.runId()).state() == JobRunState.SUCCEEDED);
+            assertEquals(JobRunState.OPEN, store.findRun(broken.runId()).state());
+            assertEquals(JobWorkItemState.CLAIMED, store.findWorkItem(brokenGrant.context().shardRunId()).state());
+        } finally {
+            stop(server);
+        }
+    }
+
+    /** 存储不可用或未知实现错误不得伪装成已隔离的单记录故障。 */
+    @Test
+    void testGlobalAndUnexpectedErrorsAbortRecoveryRound() {
+        WindJobServer writer = new WindJobServer(store, clock, LEASE);
+        createRun(writer, "failure");
+        SchedulerStore failing = mock(SchedulerStore.class, delegatesTo(store));
+        WindJobServer server = new WindJobServer(failing, clock, LEASE);
+        for (SchedulerError error : List.of(SchedulerError.UNAVAILABLE, SchedulerError.ACCESS_DENIED)) {
+            doAnswer(invocation -> {
+                throw new SchedulerException(error, "测试存储整体故障");
+            }).when(failing).queryWorkItems(anyString(), any(), anyInt());
+            assertEquals(error, assertThrows(SchedulerException.class, () -> server.reconcileOpenRuns(null, 1)).getError());
+        }
+        doAnswer(invocation -> {
+            throw new IllegalStateException("测试未分类实现错误");
+        }).when(failing).queryWorkItems(anyString(), any(), anyInt());
+        assertThrows(IllegalStateException.class, () -> server.reconcileOpenRuns(null, 1));
+    }
+
+    /** 一页工作处理期间关闭，正在执行的存储调用返回后不再推进同页后续工作。 */
+    @Test
+    void testShutdownStopsBetweenWorkItemsAndPages() throws Exception {
+        WindJobServer writer = new WindJobServer(store, clock, LEASE);
+        declareTestHandler("large");
+        JobKey key = new JobKey("billing", "large");
+        writer.createJob(key, "large", "input", new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofMinutes(1), null),
+                JobDefinitionState.ENABLED, new Sharding(4, Map.of()));
+        var run = writer.triggerJob(key, "trigger", null);
+        writer.cancelRun(run.runId());
+        var original = store.queryWorkItems(run.runId(), null, 10);
+        CountDownLatch firstStopped = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        SchedulerStore blocked = mock(SchedulerStore.class, delegatesTo(store));
+        doAnswer(invocation -> {
+            boolean result = store.stopWorkItem(invocation.getArgument(0));
+            if (first.compareAndSet(true, false)) {
+                firstStopped.countDown();
+                release.await(5, TimeUnit.SECONDS);
+            }
+            return result;
+        }).when(blocked).stopWorkItem(anyString());
+        WindJobServer server = new WindJobServer(blocked, clock, LEASE);
+        try {
+            server.startReconciliation(INTERVAL, 2);
+            assertTrue(firstStopped.await(3, TimeUnit.SECONDS));
+            server.shutdownReconciliation();
+            assertFalse(server.awaitReconciliationTermination(Duration.ofMillis(50)));
+            release.countDown();
+            assertTrue(server.awaitReconciliationTermination(Duration.ofSeconds(3)));
+            assertEquals(JobWorkItemState.CANCELLED, store.findWorkItem(original.getFirst().workItemId()).state());
+            for (var work : original.subList(1, original.size())) {
+                assertEquals(JobWorkItemState.READY, store.findWorkItem(work.workItemId()).state(), "停止后不得继续扫描工作项或下一页");
+            }
+            assertEquals(JobRunState.OPEN, store.findRun(run.runId()).state());
+            writer.reconcileOpenRuns(null, 2);
+            assertEquals(JobRunState.CANCELLED, store.findRun(run.runId()).state(), "另一运行中的Server可以继续收尾");
         } finally {
             release.countDown();
             stop(server);

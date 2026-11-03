@@ -9,6 +9,7 @@ import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.Shard;
@@ -73,21 +74,21 @@ class ShardStoreTests extends AbstractJdbcTests {
         JobKey key = new JobKey("billing", "replay-shard");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(1, false, Duration.ZERO, Duration.ofMinutes(1), null),
                 JobDefinitionState.ENABLED, new Sharding(2, Map.of()));
-        var run = store.acceptShardRun(key, definition.version(), "trigger", NOW, null);
+        store.acceptShardRun(key, definition.version(), "trigger", NOW, null);
         var request = new ClaimWorkRequest("billing", "worker", "claim", testHandler("scan"), 2);
         var batch = store.claimShards(request, Duration.ofSeconds(10));
         assertEquals(batch, peer.claimShards(request, Duration.ofSeconds(10)));
         var first = batch.getFirst();
         var work = store.findWorkItem(first.context().shardRunId());
-        assertTrue(store.completeAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null),
-                run.version(), work.version(), JobWorkItemState.SUCCEEDED));
+        store.reportAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null));
+        assertEquals(JobWorkItemState.SUCCEEDED, store.findWorkItem(work.workItemId()).state());
         SchedulerException failure = assertThrows(SchedulerException.class, () -> peer.claimShards(request, Duration.ofSeconds(10)));
         assertEquals(SchedulerError.EXECUTION_EXPIRED, failure.getError());
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM simulation_record WHERE record_kind = 'attempt'", Integer.class));
     }
 
     @Test
-    void testShardClaimReplayWaitsForOtherRunRiskToBeVerified() {
+    void testShardClaimReplayWaitsForLegacyArbitraryRiskToBeVerified() {
         JobKey key = new JobKey("billing", "replay-risk");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(1, false, Duration.ZERO, Duration.ofMinutes(1), null),
                 JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
@@ -99,9 +100,9 @@ class ShardStoreTests extends AbstractJdbcTests {
         String oldWorkId = UUID.randomUUID().toString();
         String oldAttemptId = UUID.randomUUID().toString();
         var oldRun = new JobRun(oldRunId, key, definition.version(), definition.handlerKey(), definition.parameters(), definition.executionPolicy(),
-                "old", NOW, NOW, JobRunState.ABANDONED, null, 1L, definition.sharding(), definition.handlerCapability());
+                "old", NOW, NOW, JobRunState.ABANDONED, null, 1L, null, definition.handlerCapability());
         var oldWork = new JobWorkItem(oldWorkId, oldRunId, "0", "input", JobWorkItemState.ABANDONED, null, true, NOW, 1L,
-                new Shard(0, 1, null));
+                null);
         var oldAttempt = new ExecutionAttempt(oldAttemptId, oldWorkId, 1, "old-worker", ExecutionAttemptState.EXPIRED,
                 NOW.minusSeconds(20), NOW.minusSeconds(10), NOW, NOW, "过期");
         jdbc.update("INSERT INTO simulation_record (record_kind, record_key, record_value) VALUES (?, ?, ?)", "run", oldRunId, mapper.writeValueAsString(oldRun));
@@ -127,38 +128,40 @@ class ShardStoreTests extends AbstractJdbcTests {
     void testLegacyClaimReplayRejectsCompletedAttemptBeforeLeaseExpiry() {
         JobKey key = new JobKey("billing", "replay-legacy");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(1, false, Duration.ZERO, Duration.ofMinutes(1), null), JobDefinitionState.ENABLED);
-        var run = store.acceptRun(new AcceptJobRunRequest(definition, "trigger", NOW, List.of(new JobWorkInput("range", "input"))));
+        store.acceptRun(new AcceptJobRunRequest(definition, "trigger", NOW, List.of(new JobWorkInput("range", "input"))));
         var request = new ClaimWorkRequest("billing", "worker", "claim", testHandler("scan"), 1);
         var batch = store.claim(request, Duration.ofSeconds(10));
         assertEquals(batch, peer.claim(request, Duration.ofSeconds(10)));
         var first = batch.getFirst();
         var work = store.findWorkItem(first.context().workItemId());
-        assertTrue(store.completeAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null),
-                run.version(), work.version(), JobWorkItemState.SUCCEEDED));
+        store.reportAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null));
+        assertEquals(JobWorkItemState.SUCCEEDED, store.findWorkItem(work.workItemId()).state());
         SchedulerException failure = assertThrows(SchedulerException.class, () -> peer.claim(request, Duration.ofSeconds(10)));
         assertEquals(SchedulerError.EXECUTION_EXPIRED, failure.getError());
         assertEquals(1, store.queryAttempts(work.workItemId(), 0, 10).size());
     }
 
+    /** 正式分片未知收尾后可受理新轮，过期历史与未知风险保留。 */
     @Test
-    void testOldUnknownRiskBlocksNewShardRunAfterAbandon() {
+    void testClosedUnknownShardAllowsNextRunWithoutChangingRisk() {
         JobKey key = new JobKey("billing", "unknown");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(2, false, Duration.ZERO, Duration.ofMinutes(1), null),
                 JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
         var run = store.acceptShardRun(key, definition.version(), "first", NOW, null);
         var assignment = store.claimShards(new ClaimWorkRequest("billing", "worker", "first", testHandler("scan"), 1), Duration.ofSeconds(10)).getFirst();
-        clock.advance(Duration.ofSeconds(10));
         var work = store.findWorkItem(assignment.context().shardRunId());
-        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker", run.version(), work.version(), JobWorkItemState.BLOCKED));
-        work = store.findWorkItem(work.workItemId());
-        store.resolveWorkItem(new ResolveWorkItemRequest(work.workItemId(), work.version(), "abandon", WorkItemResolutionAction.ABANDON,
-                "reason", "evidence", "operator"));
+        clock.advance(Duration.ofSeconds(10));
+        assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker"));
+        assertEquals(JobWorkItemState.UNKNOWN, store.findWorkItem(work.workItemId()).state());
         assertTrue(store.closeRun(run.runId(), run.version()));
-        assertThrows(RuntimeException.class, () -> peer.acceptShardRun(key, definition.version(), "second", NOW, null));
+        assertNotNull(store.acceptShardRun(key, definition.version(), "second", NOW.plusSeconds(10), null));
+        assertEquals(JobRunState.UNKNOWN, store.findRun(run.runId()).state());
+        assertTrue(store.findWorkItem(work.workItemId()).unresolvedExecution());
+        assertEquals(ExecutionAttemptState.EXPIRED, store.findAttempt(assignment.context().attemptId()).state());
     }
 
     @Test
-    void testSafeRecoveryRequiresIndependentConfirmationBeforeNewShardRun() {
+    void testSuccessfulRecoveryHistoryDoesNotRequireConfirmationBeforeNewShardRun() {
         JobKey key = new JobKey("billing", "safe-unknown");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(2, true, Duration.ZERO, Duration.ofMinutes(1), null),
                 JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
@@ -171,7 +174,7 @@ class ShardStoreTests extends AbstractJdbcTests {
         assertTrue(store.closeRun(run.runId(), run.version()));
 
         assertEquals(run.runId(), peer.acceptShardRun(key, definition.version(), "first", NOW, null).runId());
-        assertThrows(SchedulerException.class, () -> peer.acceptShardRun(key, definition.version(), "second", NOW, null));
+        assertNotNull(peer.acceptShardRun(key, definition.version(), "second", NOW, null));
         var work = store.findWorkItem(first.context().shardRunId());
         store.resolveWorkItem(new ResolveWorkItemRequest(work.workItemId(), work.version(), "safe", WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE,
                 "旧执行及副作用已核实", "evidence", "operator"));
@@ -198,11 +201,11 @@ class ShardStoreTests extends AbstractJdbcTests {
         JobKey key = new JobKey("billing", "retry");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(2, true, Duration.ZERO, Duration.ofMinutes(1), null),
                 JobDefinitionState.ENABLED, new Sharding(1, Map.of(0, "part")));
-        var run = store.acceptShardRun(key, definition.version(), "trigger", NOW, null);
+        store.acceptShardRun(key, definition.version(), "trigger", NOW, null);
         var first = store.claimShards(new ClaimWorkRequest("billing", "worker", "first", testHandler("scan"), 1), Duration.ofSeconds(10)).getFirst();
         var work = store.findWorkItem(first.context().shardRunId());
-        assertTrue(store.completeAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.FAILED, "failed", true),
-                run.version(), work.version(), JobWorkItemState.READY));
+        store.reportAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.FAILED, "failed", true));
+        assertEquals(JobWorkItemState.READY, store.findWorkItem(work.workItemId()).state());
         var second = peer.claimShards(new ClaimWorkRequest("billing", "worker", "second", testHandler("scan"), 1), Duration.ofSeconds(10)).getFirst();
         assertEquals(first.context().shardRunId(), second.context().shardRunId());
         assertEquals(2, second.context().attemptNumber());
@@ -281,6 +284,11 @@ class ShardStoreTests extends AbstractJdbcTests {
                 JobDefinitionState.ENABLED, new Sharding(2, Map.of(1, "region-b")));
         var run = store.acceptShardRun(key, definition.version(), "manual-1", NOW, "override");
         SchedulerClient client = new SchedulerClient() {
+            @Override
+            public void reportWorkerStatus(WorkerStatus status) {
+                store.reportWorkerStatus(status);
+            }
+
             public void declareHandler(String application, String handlerKey, HandlerCapability capability) {
                 store.declareHandler(application, handlerKey, capability);
             }

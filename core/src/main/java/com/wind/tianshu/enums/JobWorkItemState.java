@@ -41,7 +41,10 @@ public enum JobWorkItemState {
     /**
      * 明确放弃继续处理，业务结果可能仍未确认。
      */
-    ABANDONED;
+    ABANDONED,
+
+    /** 本轮停止调度但业务结果仍未确认；后续风险核实不改变此历史终态。 */
+    UNKNOWN;
 
     /**
      * 判断工作是否已经结束调度处理。
@@ -50,7 +53,7 @@ public enum JobWorkItemState {
      */
     public boolean isTerminal() {
         return switch (this) {
-            case SUCCEEDED, FAILED, CANCELLED, ABANDONED -> true;
+            case SUCCEEDED, FAILED, CANCELLED, ABANDONED, UNKNOWN -> true;
             default -> false;
         };
     }

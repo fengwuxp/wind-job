@@ -2,19 +2,19 @@ package com.wind.tianshu.client;
 
 import com.wind.tianshu.WindJobExecution;
 import com.wind.tianshu.WindJobHandler;
+import com.wind.tianshu.exception.WindJobFailureException;
 import com.wind.tianshu.model.HandlerCapability;
 import org.jspecify.annotations.NullMarked;
 
 import java.util.Objects;
 import java.util.function.Function;
-import java.time.format.DateTimeParseException;
 
 /**
  * 本地处理器、参数解码器和安全能力的绑定。
  *
  * @param handlerKey 处理器标识
  * @param capability 处理器的稳定契约和恢复能力
- * @param decoder 参数解码器
+ * @param decoder 纯输入转换，不执行外部依赖工作；普通运行时异常表示不可重试的参数错误，显式 WindJobFailureException 保留其结果语义
  * @param handler 业务处理器
  * @param <P> 解码后的业务参数类型
  * @author wuxp
@@ -37,7 +37,9 @@ public record HandlerBinding<P>(String handlerKey, HandlerCapability capability,
         P parameters;
         try {
             parameters = decoder.apply(encoded);
-        } catch (IllegalArgumentException | DateTimeParseException invalid) {
+        } catch (WindJobFailureException failure) {
+            throw failure;
+        } catch (RuntimeException invalid) {
             throw new ParameterFailure(invalid);
         }
         execution.checkActive();

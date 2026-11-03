@@ -6,6 +6,7 @@ import com.wind.tianshu.spi.model.LeaseRenewal;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import com.wind.tianshu.spi.model.ShardExecutionAssignment;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.WorkerStatus;
 import org.jspecify.annotations.NullMarked;
 
 import java.util.List;
@@ -26,6 +27,13 @@ public interface SchedulerClient {
     void declareHandler(String application, String handlerKey, HandlerCapability capability);
 
     /**
+     * 上报完整实例观察；同一序号同内容幂等，旧序号忽略，不刷新观察时间。
+     * 新序号不能回退生命周期阶段；相同序号不同内容报告冲突。
+     * 本操作不登记认证会话，不发放/延长执行权；观察失败不能改写业务结果。
+     */
+    void reportWorkerStatus(WorkerStatus status);
+
+    /**
      * 领取能够立即执行的工作。已经授予工作的相同请求返回原批授权，包括原到期点；过期不能隐式换一批工作。
      * 非空批次的请求内容冲突应拒绝；重放时须检查全部授权仍有效且仍属于原工作，以及同任务其他运行的未知执行风险，
      * 授权失效则整个批次报告 EXECUTION_EXPIRED，其他运行存在未知执行风险时报告 STATE_CONFLICT；
@@ -39,7 +47,7 @@ public interface SchedulerClient {
 
     /**
      * 领取固定分片，使用与旧领取相同的请求身份作用域。非空批次仅在全部授权仍有效时重放原批次及原期限；
-     * 任一失效时整个批次报告 EXECUTION_EXPIRED；其他运行存在未知执行风险时报告 STATE_CONFLICT，均不返回缩减批次或新授权；
+     * 任一失效时整个批次报告 EXECUTION_EXPIRED；同任务存在其它未收尾运行/授权或旧任意工作风险时报告 STATE_CONFLICT，均不返回缩减批次或新授权；
      * 相同身份不可跨旧协议重用。每次响应携带本次存储侧授权校验时间，重放保持原授权和期限并刷新时间样本；
      * 不得根据调用端或 Server 本地时钟补造缺失样本。空领取不建立回执，通信失败必须抛错。
      */

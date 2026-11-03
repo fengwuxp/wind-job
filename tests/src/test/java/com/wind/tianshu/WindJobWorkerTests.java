@@ -11,6 +11,7 @@ import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.server.WindJobServer;
@@ -306,7 +307,7 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         assertEquals(0, releases.get());
         clock.advance(Duration.ofSeconds(10));
         server.reconcileOpenRuns(null, 10);
-        assertEquals(JobWorkItemState.BLOCKED, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
+        assertEquals(JobWorkItemState.UNKNOWN, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
     }
 
     @Test
@@ -363,7 +364,7 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         assertEquals(0, releases.get());
         clock.advance(Duration.ofMillis(300));
         server.reconcileOpenRuns(null, 10);
-        assertEquals(JobWorkItemState.BLOCKED, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
+        assertEquals(JobWorkItemState.UNKNOWN, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
     }
 
     @Test
@@ -880,7 +881,7 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         assertEquals(0, reports.get());
         clock.advance(Duration.ofSeconds(10));
         server.reconcileOpenRuns(null, 10);
-        assertEquals(JobWorkItemState.BLOCKED, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
+        assertEquals(JobWorkItemState.UNKNOWN, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
     }
 
     @Test
@@ -977,7 +978,7 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         assertEquals(JobRunState.OPEN, server.findRun(run.runId()).state());
         clock.advance(Duration.ofSeconds(10));
         server.reconcileOpenRuns(null, 10);
-        assertEquals(JobWorkItemState.BLOCKED, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
+        assertEquals(JobWorkItemState.UNKNOWN, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
     }
 
     @Test
@@ -1136,6 +1137,11 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         }
         CountDownLatch reported = new CountDownLatch(2);
         SchedulerClient client = new SchedulerClient() {
+            @Override
+            public void reportWorkerStatus(WorkerStatus status) {
+                server.reportWorkerStatus(status);
+            }
+
             public void declareHandler(String application, String handlerKey, HandlerCapability value) {
                 server.declareHandler(application, handlerKey, value);
             }
@@ -1179,6 +1185,11 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         @Override
         public void declareHandler(String application, String handlerKey, HandlerCapability capability) {
             server.declareHandler(application, handlerKey, capability);
+        }
+
+        @Override
+        public void reportWorkerStatus(WorkerStatus status) {
+            server.reportWorkerStatus(status);
         }
 
         @Override

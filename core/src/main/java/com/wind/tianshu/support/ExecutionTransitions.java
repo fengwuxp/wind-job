@@ -14,7 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 
 /**
- * 根据旧执行策略和持久事实计算回报后的工作状态；调用方须在原子提交边界内应用结果。
+ * 根据冻结执行策略和持久事实计算工作状态；调用方须在原子提交边界内应用结果。
  *
  * @author wuxp
  * @since 2026-10-29
@@ -30,21 +30,45 @@ public final class ExecutionTransitions {
         boolean unresolved = work.unresolvedExecution() || report.outcome() == ExecutionOutcome.UNCONFIRMED;
         boolean permitted = unresolved ? run.executionPolicy().allowsUnconfirmedRecovery() : run.executionPolicy().allowsFailureRetry();
         boolean mayRetry = !stopped && permitted && attempts < run.executionPolicy().maxAttempts();
+        JobWorkItemState unresolvedEnd = endUnconfirmed(run);
         return switch (report.outcome()) {
             case SUCCEEDED -> JobWorkItemState.SUCCEEDED;
             case FAILED -> {
                 if (report.retryable() && mayRetry) {
                     yield JobWorkItemState.READY;
                 }
-                yield unresolved ? JobWorkItemState.BLOCKED : JobWorkItemState.FAILED;
+                if (unresolved) {
+                    yield unresolvedEnd;
+                }
+                yield JobWorkItemState.FAILED;
             }
-            case UNCONFIRMED -> mayRetry ? JobWorkItemState.READY : JobWorkItemState.BLOCKED;
+            case UNCONFIRMED -> {
+                if (mayRetry) {
+                    yield JobWorkItemState.READY;
+                }
+                yield unresolvedEnd;
+            }
             case STOPPED -> {
+                if (report.yieldRequested()) {
+                    if (run.handlerCapability() == null || !run.handlerCapability().safeYield()) {
+                        throw new SchedulerException(SchedulerError.STATE_CONFLICT, "运行未声明安全让出能力");
+                    }
+                    if (!stopped) {
+                        // 当前已退出的尝试不消耗失败预算，但不能解除更早的未知风险。
+                        if (unresolved && !run.executionPolicy().allowsUnconfirmedRecovery()) {
+                            yield unresolvedEnd;
+                        }
+                        if (attempts <= run.executionPolicy().maxAttempts()) {
+                            yield JobWorkItemState.READY;
+                        }
+                        yield unresolved ? unresolvedEnd : JobWorkItemState.FAILED;
+                    }
+                }
                 if (!stopped) {
                     throw new SchedulerException(SchedulerError.STATE_CONFLICT, "没有停止请求或截止事实");
                 }
                 if (unresolved) {
-                    yield JobWorkItemState.BLOCKED;
+                    yield endUnconfirmed(run);
                 }
                 yield run.cancelRequestedAt() != null ? JobWorkItemState.CANCELLED : JobWorkItemState.FAILED;
             }
@@ -58,7 +82,7 @@ public final class ExecutionTransitions {
         if (!stopped(run, now) && run.executionPolicy().allowsUnconfirmedRecovery() && attempts < run.executionPolicy().maxAttempts()) {
             return JobWorkItemState.READY;
         }
-        return JobWorkItemState.BLOCKED;
+        return endUnconfirmed(run);
     }
 
     /**
@@ -69,7 +93,7 @@ public final class ExecutionTransitions {
             throw new SchedulerException(SchedulerError.STATE_CONFLICT, "运行尚未停止");
         }
         if (work.unresolvedExecution()) {
-            return JobWorkItemState.BLOCKED;
+            return endUnconfirmed(run);
         }
         return run.cancelRequestedAt() != null ? JobWorkItemState.CANCELLED : JobWorkItemState.FAILED;
     }
@@ -82,9 +106,17 @@ public final class ExecutionTransitions {
             return afterStop(run, work, now);
         }
         if (work.unresolvedExecution() && !run.executionPolicy().allowsUnconfirmedRecovery()) {
-            return JobWorkItemState.BLOCKED;
+            return endUnconfirmed(run);
         }
         return JobWorkItemState.READY;
+    }
+
+    /** 正式分片不再继续本轮时保留未知终态；旧任意工作保留原有人工阻断语义。 */
+    private static JobWorkItemState endUnconfirmed(JobRun run) {
+        if (run.sharding() != null) {
+            return JobWorkItemState.UNKNOWN;
+        }
+        return JobWorkItemState.BLOCKED;
     }
 
     private static boolean stopped(JobRun run, Instant now) {

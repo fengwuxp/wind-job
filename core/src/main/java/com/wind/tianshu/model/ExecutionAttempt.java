@@ -7,14 +7,14 @@ import org.jspecify.annotations.Nullable;
 import java.time.Instant;
 
 /**
- * 一次执行授权与结果的不可变历史视图；迟到证据不改写旧终态。
+ * 一次执行授权或执行准备拒绝的不可变历史视图；迟到证据不改写旧终态。
  *
  * @param attemptId 本次尝试标识
  * @param workItemId 所属稳定工作
  * @param attemptNumber 从 1 开始的执行代次，工作重试时递增，不重置
  * @param workerId 本次 Worker 进程身份，进程重启时重新生成
  * @param state 执行授权及结果的观测状态
- * @param claimedAt 领取提交时间，不冒充业务开始时间
+ * @param claimedAt 授权或准备拒绝提交时间，不冒充业务开始时间
  * @param leaseExpiresAt 存储侧裁决的授权到期时间
  * @param deadlineAt 本次尝试的固定截止时间，续租不能延长
  * @param finishedAt 尝试结束时间；ACTIVE 时为 null

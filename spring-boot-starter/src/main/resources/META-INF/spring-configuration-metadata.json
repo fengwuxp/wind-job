@@ -1,0 +1,79 @@
+{
+  "groups": [
+    {
+      "name": "wind.tianshu",
+      "type": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties"
+    }
+  ],
+  "properties": [
+    {
+      "name": "wind.tianshu.enabled",
+      "type": "java.lang.Boolean",
+      "description": "是否启用应用内 Worker 自动装配。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": true
+    },
+    {
+      "name": "wind.tianshu.server-uri",
+      "type": "java.net.URI",
+      "description": "Server 根地址，HTTP/HTTPS，不包含协议路径。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties"
+    },
+    {
+      "name": "wind.tianshu.application",
+      "type": "java.lang.String",
+      "description": "应用声明，缺省使用 spring.application.name；可见 ASCII，至多256字符。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties"
+    },
+    {
+      "name": "wind.tianshu.capacity",
+      "type": "java.lang.Integer",
+      "description": "Worker 容量，范围1至128。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": 4
+    },
+    {
+      "name": "wind.tianshu.request-timeout",
+      "type": "java.time.Duration",
+      "description": "单次完整 HTTP 请求超时。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "5s"
+    },
+    {
+      "name": "wind.tianshu.poll-interval",
+      "type": "java.time.Duration",
+      "description": "空闲领取间隔。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "wind.tianshu.renew-interval",
+      "type": "java.time.Duration",
+      "description": "执行续租间隔。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "5s"
+    },
+    {
+      "name": "wind.tianshu.safety-margin",
+      "type": "java.time.Duration",
+      "description": "本地授权安全余量，可为零。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "wind.tianshu.status-interval",
+      "type": "java.time.Duration",
+      "description": "实例观察上报间隔。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "10s"
+    },
+    {
+      "name": "wind.tianshu.shutdown-grace",
+      "type": "java.time.Duration",
+      "description": "回报和同步停止等待宽限，不强制停止业务。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "20s"
+    }
+  ]
+}

@@ -7,9 +7,10 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 
 /**
- * 已确定的执行与恢复参数；不承载工作生成、漏触发或运行重叠策略。
+ * 已确定的单轮执行与恢复参数；不承载工作生成、漏触发或运行重叠策略。
+ * 正式分片不再继续本轮的未知结果记为 UNKNOWN，历史未知不默认阻止正常后续周期。
  *
- * @param maxAttempts    总尝试预算，包含旧协议的领取及执行准备；新协议已确认未开始的 REJECTED 不计入
+ * @param maxAttempts    尝试预算，包含旧协议的领取及执行准备；已确认未开始的 REJECTED 与安全让出的 YIELDED 不计入，历史代次仍递增
  * @param replaySafe     业务是否保证重复及旧执行短暂并行时仍可安全处理
  * @param retryDelay     失败后再次领取的等待时长
  * @param attemptTimeout 从领取提交开始计算的执行期限，包含准备时间

@@ -6,7 +6,7 @@
 
 ## 当前可以验证什么
 
-已有 `core`、`client`、`server` 和 `tests`。下面的业务示例使用正式 Java Worker/Server、测试 H2 Store 和业务表，通信为进程内调用；另有缺省无鉴权的 HTTP v2 接入和真实回环网络用例。生产 JDBC、监听部署组装、正式 Cron、Spring Boot Starter、Console 和镜像仍待实现。
+已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；MySQL适配和Console仍待实现，容器运行尚未验证。
 
 从项目根目录使用 JDK 25 和已配置 Maven 运行：
 
@@ -30,21 +30,217 @@ mvn -o -B -ntp -pl tests -am test \
 
 这些是构造的代表场景，尚不代表现行业务应用已经迁移。示例的逐条计数证明本次测试的业务结果，不构成跨系统副作用恰好一次保证。
 
+## Spring Boot 应用接入
+
+应用引入 `com.wind.tianshu:wind-tianshu-spring-boot-starter:${revision}`，声明现有 `HandlerBinding<?>` Bean即可。当前核验基线为JDK25、父POM管理的Spring Boot4.1.0／Spring7.0.8；未验证Boot2/3兼容。Starter仅依赖Client/core与Boot装配，不启动Server或调度数据库。
+
+普通接入只需根地址和应用名，协议路径由框架补齐：
+
+```yaml
+spring:
+  application:
+    name: billing
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+wind:
+  tianshu:
+    server-uri: http://tianshu-server.tianshu.svc.cluster.local:8080
+```
+
+应用以已有HandlerBinding绑定参数解码器、处理器与安全能力，不增加任务注解或第二套任务定义。完整可编译样本见 [WindJobStarterTests](tests/src/test/java/com/wind/tianshu/WindJobStarterTests.java) 的BusinessApplication：按LocalDate取指定日期的待处理记录，按逻辑片号分配，更新业务已处理标记。样本只在tests模拟，不代表现有业务项目迁移或业务恰好一次。
+
+默认enabled=true，但只有存在HandlerBinding Bean才启动；enabled=false或无绑定时不创建Worker运行资源、不联系Server。应用自行提供WindJobWorker或WindTianshuWorkerLifecycle Bean时自动配置退让，资源管理由应用承担。有效绑定激活后，缺地址/应用、非法配置、重复handlerKey或能力声明失败会使上下文启动失败并清理自有资源，不静默把任务当成已接入。
+
+应用声明优先取wind.tianshu.application，未设置才使用spring.application.name；需为1—256个可见ASCII字符且不含空白，以匹配现有Worker HTTP头。每个新上下文创建新的HTTP Client及workerId。Starter仅声明处理器并领取任务，不创建、更新或覆盖Server管理配置。
+
+| 可选属性（前缀wind.tianshu） | 默认值 | 作用 |
+| --- | --- | --- |
+| enabled | true | 是否自动装配；仍需本地绑定 |
+| application | spring.application.name | 应用声明，不是认证身份 |
+| capacity | 4 | 本实例执行占用上限，1—128 |
+| request-timeout | 5s | 单次HTTP请求上限 |
+| poll-interval | 1s | 空闲领取间隔 |
+| renew-interval | 5s | 执行续租间隔 |
+| safety-margin | 1s | 本地授权安全余量，可为0 |
+| status-interval | 10s | 实例观察上报间隔 |
+| shutdown-grace | 20s | 回报及本地同步停止等待宽限 |
+
+默认时序面向当前Server的30秒租约，使用自定义Server租约时需配套调整；它们不替代任务自己的attemptTimeout/runTimeout。server-uri只接受HTTP/HTTPS根地址，不能携带凭据、查询、片段或/worker/v2/等路径。
+
+关闭时停止领取，在宽限内等待业务及回报；只有Worker实际退出后才关闭Client、完成Spring停止回调。超过宽限仍保留一个收尾等待任务，不能把业务标记为已退出。Spring自己的phase超时后可能继续销毁其他业务Bean，destroy还可能再等待一次shutdown-grace，因此Context.close总时长不是简单等于20秒。应用应保证正常短任务能在预算内完成，并让Spring phase预算覆盖宽限；超时后的在途业务依赖可用性仍无保证。当前生命周期不参与Spring pause/restart，停止后重新接入使用新上下文。
+
+### 发布时让出长任务
+
+可依据业务持久进度重新获取剩余记录的 Handler，可显式声明 `new HandlerCapability("dated-batch-v2", RecoveryMode.NONE, true)`；第三项 `safeYield` 缺省为 false，与失败重试/未知恢复档位独立。使用 `WindDataflowJobHandlers.streaming` 时每批之间已有停止检查，普通 Handler 可在业务安全边界调用 `execution.checkActive()`。一次批次必须完成提交或可确认回滚后再响应停止，不能遗留仍在异步写入的业务操作。
+
+Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler 真正退出后才回报，Server 原子确认后把原分片重新置为 READY，保留同一 Run、分片与参数；尝试记录为 YIELDED，下一次代次递增。YIELDED 不消耗 `maxAttempts`，不等待失败 `retryDelay`；已取消、已截止和未确认旧执行仍按原规则处理。正常返回始终表示成功，不会因为恰逢关闭被改成让出。
+
+样例见 [WorkerYieldTests](tests/src/test/java/com/wind/tianshu/WorkerYieldTests.java)：业务 H2 表按处理状态续做，两个 Spring 上下文通过真实 HTTP 接同一文件 Store。关闭请求、停止检查或宽限到期都不证明已经退出；未在宽限内退出/回报仍走既有未知恢复。Spring phase 预算应覆盖业务安全边界和回报，无法强制保证不合作的长任务安全交接。
+
+旧构造器与旧 JSON 缺字段均按 false；旧 Run 不自动升级安全声明。启用新能力应先升级 Server，再以新的 handlerKey/contractId 配置新任务或迁移定义，避免同名混合能力相互冲突。写入 YIELDED 历史后旧二进制不能保证可读取；升级前须保留一致备份，不能直接降级打开已写入新状态的文件。此能力不提供管理端远程迁移命令，也不提供业务检查点存储或跨系统恰好一次。
+
+## 启动单 Server
+
+从仓库根目录使用JDK25完成构建（父POM及依赖需已缓存）：
+
+```sh
+mvn -o -B -ntp clean verify -Dmaven.test.skip=false -Dtest.ignore.failure=false -Dtests.fork.count=1
+```
+
+该发行路径已在本机用独立JVM验证初始化、健康检查、SIGTERM退出及原目录重启；完整行为用例见 [WindJobServerHostTests](tests/src/test/java/com/wind/tianshu/WindJobServerHostTests.java)。
+
+发行文件是 `server/target/wind-tianshu-server.jar` 和 `server/target/lib/`，两者一起复制。首次初始化专属空目录，再以同一目录启动；重复执行init会明确拒绝，不覆盖原数据：
+
+```sh
+TIANSHU_DATA_DIR=/absolute/path/tianshu-data java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication init
+TIANSHU_DATA_DIR=/absolute/path/tianshu-data java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication serve
+```
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| TIANSHU_DATA_DIR | ./data | 专属持久目录，serve要求已经初始化 |
+| TIANSHU_BIND_ADDRESS | 0.0.0.0 | HTTP绑定地址 |
+| TIANSHU_PORT | 8080 | HTTP端口，0表示由系统分配并在启动输出实际端口 |
+| TIANSHU_HTTP_THREADS | 16 | 固定HTTP线程数，等待队列有界 |
+| TIANSHU_SHUTDOWN_SECONDS | 30 | 等待本地HTTP、健康和扫描退出的预算 |
+
+Worker连接 `http://<host>:<port>/worker/v2/`，缺省无需凭据。GET `/health/live`表示宿主仍能响应，GET `/health/ready`表示正在接单且近期存储检查成功；返回200或503，不返回内部诊断。就绪不是业务结果或执行权证明，满载时探针也可能不可达。直接Java宿主使用 `WindJobServerHost.start(options)`，必须在JVM启动前自行配置HTTP全局超时；main则在HTTP初始化前设定默认限制，`-D`可显式覆盖。本机JDK25请求/响应时限实际单位为秒，跨JDK升级需重新核验。
+
+SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP与本地线程，最后关闭文件Store。超时返回或记录未退出，不提前释放仍在使用的存储；远端Handler不由Server强杀。设备IO不能被此预算强制中断，部署终止宽限应留出余量。
+
+当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；人工核实、历史重跑、自动导入和Console尚未交付，既有Java管理能力继续可用。
+
+## 管理 HTTP v1
+
+以下路径相对 `/management/v1/applications/{application}/jobs`。路径标识按UTF-8逐段百分号编码，斜线必须编码成 `%2F`，`+`保持原字符；查询参数也不按表单规则将`+`转为空格。应用字段是可信内网声明范围，不构成认证。现有Worker HTTP头对应用字符有约束，业务接入使用稳定ASCII应用标识；任务名可使用中文，不能把管理路径Unicode支持理解成Worker应用头已支持中文。
+
+| 方法与路径 | 结果 | 分页参数 |
+| --- | --- | --- |
+| POST 集合根 | 创建定义或重放相同定义，200 | 无 |
+| GET 集合根 | 应用内任务列表 | afterName、limit |
+| GET /{name} | 单任务定义 | 无 |
+| POST /{name}/runs | 手动触发，202仅表示已受理 | 无 |
+| GET /{name}/runs | 运行历史 | afterRunId、limit |
+| GET /{name}/runs/{runId} | 单次运行 | 无 |
+| GET /{name}/runs/{runId}/shards | 分片工作列表 | afterWorkItemId、limit |
+| GET /{name}/runs/{runId}/shards/{workItemId} | 单个分片工作 | 无 |
+| GET /{name}/runs/{runId}/shards/{workItemId}/attempts | 执行尝试历史 | afterAttemptNumber、limit |
+| PUT /{name}/configuration | 条件更新完整配置，200 | 无 |
+| GET /{name}/configuration-changes | 配置变更历史 | afterVersion、limit |
+| POST /{name}/state-changes | 暂停、恢复或退役，200 | 无 |
+| GET /{name}/state-changes | 状态操作接受历史 | afterSequence、limit |
+| POST /{name}/runs/{runId}/cancellations | 取消请求接受，202 | 无 |
+| GET /{name}/runs/{runId}/cancellations | 取消操作接受历史 | afterSequence、limit |
+
+成功响应为 `{"version":1,"result":...}`，列表result直接为数组；当前视图沿用JobDefinition/JobRun/JobWorkItem/ExecutionAttempt，分片标识仍为 `workItemId`。游标排他，取上一页最后条目的name/runId/workItemId/attemptNumber继续查询；定义使用`key.name`。字符串按Java字符串顺序，运行列表不是时间排序。limit默认50、范围1—100；尝试首屏afterAttemptNumber为0，其余首屏省略游标。空页表示当前没有后续项，不承诺分页过程中有全局快照。
+
+POST使用`Content-Type: application/json`及UTF-8 JSON，不在请求体加version。创建示例（所有字段均需提供，可空字段显式null）：
+
+```json
+{
+  "name": "daily-report",
+  "initialState": "ENABLED",
+  "spec": {
+    "handlerKey": "scan",
+    "parameters": "2026-11-02",
+    "executionPolicy": {
+      "maxAttempts": 1,
+      "recoveryMode": "NONE",
+      "retryDelay": "PT0S",
+      "attemptTimeout": "PT1M",
+      "runTimeout": null
+    },
+    "sharding": {"count": 4, "parameters": {}},
+    "schedule": null
+  }
+}
+```
+
+schedule为null时只手动触发；周期配置为`{"cron":"0 * * * * *","zoneId":"Asia/Shanghai","misfirePolicy":"FIRE_ONCE"}`，使用现有六字段Cron规则。HTTP写入只接收recoveryMode，不能再混传旧replaySafe；initialState只允许ENABLED或PAUSED。分片参数键用从0开始的规范十进制编号，不接受`01`这样的别名。
+
+触发示例为 `{"requestId":"daily-20261102","parameters":null}`；null采用定义默认参数，空串为显式覆盖，两者不是同一个请求。Worker需先声明匹配Handler能力；NONE可先创建定义，缺少能力时触发409且不受理。超时或503可能发生在提交之后，须保留原requestId和原parameters重试，不能换请求身份。创建以应用内任务名和完整内容幂等，已存在不同定义不能覆盖。
+
+请求与响应各最多1MiB，严格拒绝重复、缺失、未知字段和坏类型。管理标识为合法Unicode且最多256个Java UTF-16单元；业务参数不归一化，仍受core单片128KiB输入预算约束。HTTP新建及修改配置最多1024片，这是配置入口的预算，不是全局片数限制；受控Java创建的更大定义仍沿原触发契约处理，不通过当前配置拦截历史请求重放。
+
+错误响应只有`{"version":1,"error":"稳定错误码"}`：非法输入400、找不到或父资源不匹配404、方法不支持405、调度状态/请求冲突409、请求过大413、媒体类型不支持415、不可用或响应超预算503。列表响应过大可减小limit；单条超预算不能靠分页解决。写入已提交但响应超预算仍可能503，不能据此认定未生效。请求解析错误与核心规则拒绝分别处理，核心输入预算拒绝沿REQUEST_CONFLICT映射409；查询失败不伪造空数组。
+
+旧Java/JDBC数据若使用孤立代理项等非合法Unicode标识，不能通过本HTTP的单查或游标管理；应继续使用Java入口或协调迁移，不自动归一化、截断或改写旧数据。
+
+配置更新请求携带expectedVersion、requestId、spec、operatorId和reason；spec使用上方完整配置结构，更新保持当前任务启停状态；已受理Run继续使用原快照。状态请求为`{"expectedVersion":1,"requestId":"pause-1","nextState":"PAUSED","operatorId":"operator","reason":"暂停排查"}`；恢复用ENABLED、退役用RETIRED，退役不删除历史或取消已有运行，不能再次恢复。
+
+取消请求为`{"expectedVersion":1,"requestId":"cancel-1","operatorId":"operator","reason":"停止本轮"}`，版本来自GET运行。202只确认请求已接受，业务仍须协作退出；已成功或未知的结果不被改为取消。这里operatorId只是操作者声明，默认内网接口不认证身份，reason应避免敏感信息。
+
+所有新治理命令先比较同作用域requestId的完整原请求，再检查首次操作版本。相同请求重放返回首次after快照，即使之后配置又改了、任务又恢复了或运行已终结；要读最新事实，应另GET任务/运行。相同requestId改变版本、原因、操作者或目标状态会冲突，不是补齐参数重试。新请求若版本过期仍409，包括目标状态已满足或运行已终态的情况。
+
+目标状态已满足、已经取消或终态取消，不增加实体版本、不重置计划或取消时间，但各自留一条接受记录。配置历史仍按after.version分页；状态和取消历史使用独立sequence（首屏afterSequence=0），与实体version无关，同一请求重放不追加。三类历史分别查询，不构成旧调用的完整审计。旧Java pause/resume/retire和cancelRun(String)保留原条件/幂等语义且不虚构操作者，直接管理集成应改用新request入口；自定义Scheduler/Store实现须补新增重载和查询，不能默认返回空历史。
+
+`WindJobScheduler`新增`findWorkItem`供单片详情及归属核对，复用已有Store查询；仓库内实现已同步，外部自定义实现需补此方法。完整HTTP用例见 [WindJobManagementHttpTests](tests/src/test/java/com/wind/tianshu/WindJobManagementHttpTests.java)。
+
+## 镜像配方
+
+完成上方构建后，可使用 [Dockerfile](server/Dockerfile) 构建镜像；当前开发环境没有Docker/Podman，以下命令与容器运行尚未执行：
+
+```sh
+docker build -t wind-tianshu-server:local server
+docker volume create tianshu-data
+docker run --rm -v tianshu-data:/var/lib/tianshu wind-tianshu-server:local init
+docker run --rm --name tianshu-server -p 8080:8080 -v tianshu-data:/var/lib/tianshu wind-tianshu-server:local serve
+```
+
+镜像用UID/GID 10001运行，绑定挂载或PVC应事先允许该身份写入。使用专属持久卷且仅一个活动Server，不依赖容器临时层保存调度历史。默认基础镜像为 `eclipse-temurin:25-jre-noble`，发布时可通过 `--build-arg JAVA_IMAGE=<已核验镜像摘要>`固定版本。配置通过环境传入，JVM参数可用 `JAVA_TOOL_OPTIONS`；镜像不包含数据或密钥。此配方不代表真实PVC、滚动替换或断电恢复已经验收。
+
 ## 开发者的使用路径
 
 **1. 实现业务处理器，绑定输入和能力。** `WindJobHandler<P>` 接收类型化参数和 `WindJobExecution`。通过 `execution.context()` 获得本轮分片，通过 `execution.checkActive()` 在业务检查点响应停止。Handler 实例可能被并发调用，不能将本次执行状态放在共享字段中；业务异步操作应在返回前确认结束。
 
 `HandlerBinding<P>` 将稳定的 `handlerKey`、参数解码函数、Handler 和 `HandlerCapability` 绑定。示例使用 `LocalDate::parse` 解码日期字符串；HTTP 信封采用 JSON，不要求所有业务输入也使用 JSON。普通任务默认为一个逻辑片，分片任务使用相同业务入口。
 
-**2. 声明业务允许的恢复范围。** `RecoveryMode.NONE` 不自动恢复，`AFTER_FAILURE` 允许已确认失败后的重试，`INCLUDING_UNCONFIRMED` 还允许结果不明时恢复，需要业务能够承受重复甚至与尚未退出的旧执行并行；租约到期不能保证旧执行退出。当前同任务跨 Run 的旧未知风险仍保守阻断，不能据此认为后续运行都可自动恢复。管理配置不能越过处理器声明的上限。示例只在写入前注入一次失败；它不证明任意外部副作用都可安全重试。`maxAttempts` 是计入业务预算的尝试总数，确定未开始的 REJECTED 不计入预算，但历史 attemptNumber 仍增加；它不是额外重试次数。
+参数解码器只负责纯输入转换：普通 RuntimeException（包括坏 JSON）按不可重试参数失败处理，Handler 不会被调用；显式 WindJobFailureException 仍保留不可重试/结果未知语义。临时外部依赖调用应放在业务 Handler 中，按业务恢复规则处理。旧集成若依赖 decoder 普通异常触发重试，需要调整接入。
 
-**3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。参数和生命周期的自动装配留给后续 Starter。
+Worker 默认只记录任务、运行、分片、尝试身份及异常类型，不记录异常原文。需要根因诊断时使用末尾带 `BiConsumer<JobContext, Throwable> failureObserver` 的构造重载；回调接收原始异常和执行身份，由宿主脱敏后接入现有日志设施。回调可并发调用，必须快速、有界；其 RuntimeException 不改变业务结果。旧构造器继续可用，远端回报始终只含受控摘要。
 
-**4. 由管理入口建立任务并触发。** 使用 `WindJobScheduler.createJob` 指定默认参数、执行策略和分片，再使用 `triggerJob` 受理运行。创建是管理动作，不应照搬成每次业务应用启动都覆盖配置；示例每次从空库建立任务。高恢复策略依赖已登记能力，示例先启动 Worker。一次逻辑触发使用稳定 requestId，超时重试复用它及原参数；新的业务运行使用新的请求身份。
+
+**2. 声明业务允许的恢复范围。** `RecoveryMode.NONE` 不自动补执行当前 Run，`AFTER_FAILURE` 允许同轮已确认失败后的重试，`INCLUDING_UNCONFIRMED` 还允许同轮结果不明时恢复，需要业务能够承受重复甚至与尚未退出的旧执行并行；租约到期不能保证旧执行退出。正式分片以当前 Run 未收尾及未回收授权作为互斥依据；已收尾正式 Run 的历史未知不再默认阻挡下一正常周期。管理配置不能越过处理器声明的上限。示例只在写入前注入一次失败；它不证明任意外部副作用都可安全重试。`maxAttempts` 是计入业务预算的尝试总数，确定未开始的 REJECTED 不计入预算，但历史 attemptNumber 仍增加；它不是额外重试次数。
+
+正式分片在本轮无法继续时将未确认结果收为 `UNKNOWN`，保留历史尝试和风险；NONE/AFTER_FAILURE 不重试当前未知，INCLUDING_UNCONFIRMED 仍在预算和期限内恢复同一 Run。当前轮包含待领取、执行及重试等待，未收尾或有未回收授权时不重入。Run 完整收尾后可开始下一周期；未知不等于业务失败或旧线程已退出，业务幂等和业务日期依赖仍由应用保护，不承诺外部副作用恰好一次。
+
+这是默认行为变化，无新能力字段或 HTTP 报文字段。升级前依赖“未知后必须人工放行”的应用须先明确暂停/排空和业务恢复安排，不能直接沿用原安全假设。存量 BLOCKED 不自动转终态，仍需人工处置并收尾；旧任意工作（Run.sharding 为 null）保持原恢复和风险阻断，即使当前定义已改为固定分片也不追认历史迁移。`CONFIRM_EXECUTION_SAFE` 仍可补核实历史，但不改写终态或 Attempt；已收尾正式 Run 不以它作为下一周期的必经条件。可运行 [NextCycleSchedulingTests](tests/src/test/java/com/wind/tianshu/NextCycleSchedulingTests.java) 查看实际下一轮业务处理与兼容反例。
+
+**3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。Spring应用可使用上方Starter装配参数和生命周期，非Spring应用继续显式管理。
+
+**4. 由管理入口建立任务并触发。** 使用 `WindJobScheduler.createJob` 指定默认参数、执行策略和分片，再使用 `triggerJob` 受理运行。创建是管理动作，不应照搬成每次业务应用启动都覆盖配置；示例每次从空库建立任务。NONE 策略允许在应用启动前保存定义；正式运行受理仍必须已有兼容处理能力，人工触发缺少声明时返回 STATE_CONFLICT。高恢复策略连配置也依赖已登记能力，示例先启动 Worker。一次逻辑触发使用稳定 requestId，超时重试复用它及原参数；新的业务运行使用新的请求身份。
 
 **5. 查询结果并正确退出。** `triggerJob` 返回表示已受理；通过 `findRun`、`queryWorkItems`、`queryAttempts` 查看运行、分片和尝试。当前分片持久视图仍为过渡类型 `JobWorkItem`，不要根据 workKey 猜测片号。Server 的恢复扫描需要显式启动。关闭时停止 Worker 领取、等待业务和回报收敛，关闭 Server 扫描并等待退出；发送 shutdown 不等于业务已停止。
 
+人工核实后，可信管理宿主可调用 `queryWorkItemResolutions(workItemId, afterVersion, limit)` 查看动作、原因、依据引用、操作人、首次处置时间及当时工作快照。首屏传 `0`，后续页用上一页末条 `result().version()`；按版本升序，版本不要求连续。同一请求重放不追加记录，后续核实不覆盖旧快照；核实执行风险不把原 UNKNOWN 或 Attempt 改为成功。查询不可用时抛错，不能按无历史处理。可编译用例见 [WorkItemResolutionHistoryTests](tests/src/test/java/com/wind/tianshu/WorkItemResolutionHistoryTests.java)。此能力目前是 Java 管理入口，尚无管理 HTTP/网页；访问范围由宿主确认，操作人字段本身不构成认证。
+
+业务返回后，回报等待受本次 Attempt 固定期限约束；调用 `shutdown(reportGrace)` 时再取关闭宽限的更早期限，首次回报和已经发出的调用也受限。窗口结束保留结果未确认，不重新调用 Handler；Server 仍根据持久事实进行失效恢复或核实。只有 Handler 已返回才释放业务容量。自定义 SchedulerClient 应配置有限超时并响应中断；忽略中断的回报仍占通信资源，`awaitTermination` 会继续返回未退出，迟到的远端成功也不会被本地取消覆盖。无客户端磁盘 Outbox 保证。
+
+Worker 完成全部能力声明后自动发送实例观察，旧构造器默认每十秒一次；需要调整时使用末尾带 `statusInterval` 的重载，该间隔独立于任务轮询和执行续租。通过 `WindJobScheduler.queryWorkers(application, afterWorkerId, limit)` 查询最后快照：`WorkerStatus` 包含阶段、总容量、已占用容量和本地能力，`WorkerObservation` 包含接收时间及查询时的 Store 时间。`isRecent(maxAge)` 只判断观察是否新鲜；即使新鲜，也不证明业务健康或允许执行。容量包含领取预留和结果回报等待，不表示 Handler 已开始。
+
+空闲、满载及排空时均可上报；旧序号或重复快照不会刷新观察时间。关闭先停止接单，业务/控制/结果回报任务实际结束后才尽力发送一次 STOPPED，再关闭观察线程。最终上报丢失时，Server 保留旧快照并随时间判旧；它不能推断进程已退出。慢观察调用不会占用业务或续租线程，但仍计入 `awaitTermination`，自定义通信实现必须有有限超时。可运行 [WorkerStatusTests](tests/src/test/java/com/wind/tianshu/WorkerStatusTests.java) 查看完整场景。
+
+领取明确返回 ACCESS_DENIED、REQUEST_CONFLICT 或 NOT_FOUND 时，Worker 停止新接单并报告 DRAINING，已有授权继续执行和回报，尚未启动关闭宽限。宿主按诊断修正配置后，显式关闭旧 Worker、等待退出，再以新的运行时/进程 ID 恢复；同一实例不自动回到接单。STATE_CONFLICT、EXECUTION_EXPIRED 和结果未知仍按动态状态处理，未知领取重放原请求。
+
+已取得但本地无法开始的短授权按处理器冷却，间隔为 1、2、4、8、16、30 秒，之后保持 30 秒，实际重查还受轮询间隔影响；其它处理器可继续领取。有效开始许可确认后清零冷却，已知未开始才释放。释放重试窗口最多一秒，单次在途通信仍受适配器超时约束；未确认则由 Server 回收，不能当成释放成功或消耗业务失败预算。完整例子见 [WorkerClaimRecoveryTests](tests/src/test/java/com/wind/tianshu/WorkerClaimRecoveryTests.java)。
+
 数据流使用 `WindDataflowJobHandlers.singleBatch` 或 `streaming` 组合业务 `fetch/process`。业务提交标记、事务和幂等由业务系统承担，框架不保存逐条业务进度，也不保证从任意业务位置断点继续。
+
+## 配置修改与周期计划
+
+使用 `createJob(key, spec, initialState)` 建立完整配置。`JobSpec` 包含处理器标识、默认参数、执行策略、逻辑分片和可选 `JobSchedule`；计划为 null 时只接受显式触发。例如 `new JobSchedule("0 */5 * * * *", "Asia/Shanghai", MisfirePolicy.FIRE_ONCE)` 表达每五分钟、上海时区、错过后合并一次。计划解析采用六字段含秒格式，不接受宏或年份；业务日期仍由输入明确提供。
+
+修改调用 `updateJob(new UpdateJobRequest(key, expectedVersion, requestId, spec, operatorId, reason))`。同一更新请求重放返回第一次接受的结果，内容冲突或过期版本明确拒绝；定义、计划状态及前后审计同事务提交。`queryJobs` 按应用内任务名分页，`queryJobChanges` 按修改后版本查询更新记录。operatorId为管理边界提供的声明，字段本身不是认证。新增带请求身份的changeJobState/cancelRun保存各自接受审计；旧create/pause/resume/retire及cancelRun(String)仍保持原语义，不补造审计。
+
+单片输入（应用/任务身份、Handler/契约标识、任务参数和本片参数）的 UTF-8 总量至多 **128 KiB**。创建、更新或首次手动覆盖超限返回 REQUEST_CONFLICT，不截断输入。完整领取批次的文本总预算为 129 KiB，包含内部运行/分片/尝试身份；capacity 仍是数量上限，大输入可能少领取，小输入继续批量。这个资源约束同样适用于直接 Java 接入，core 不依赖 HTTP 或 JSON。
+
+旧记录仍可读取。旧超限分片在领取前记录一次未发权的 REJECTED；没有旧未知时工作结束为 FAILED，存在旧未知则以 UNKNOWN 结束本轮，正常工作仍可领取。旧已发批次超出预算时不缩减重放、不改历史，等待原授权按既有规则回收。旧超限任务配置不生成运行，Server 记录可定位的配置拒绝并继续其它计划；管理员应修正配置，不能只重试同一坏输入。
+
+未声明 Handler 的周期任务按阻挡处理 SKIP/FIRE_ONCE，不创建空能力运行；声明后按原漏触发规则继续。更新后已有 Run 保留原参数、分片、能力和计划快照；新计划从存储生效时刻之后计算。暂停会清除待补偿意图，恢复从恢复时刻之后开始，不补暂停期间的周期。SKIP 跳过已错过时点，FIRE_ONCE 将多个时点合并为最后一个计划时点；当前只错过一个时点且尚未到下一个时点时，视为正常扫描延迟。若被未收尾运行、授权或旧任意工作风险阻挡，则按漏触发策略处理。Run.trigger 可区分 MANUAL、SCHEDULED、MISFIRE_DELAY、MISFIRE_BLOCKED；延迟不等于已经确认进程停机。
+
+Server 宿主显式调用 `startScheduling(interval, pageSize)` 启动计划扫描；恢复驱动仍通过 `startReconciliation` 启动。关闭时分别调用 `shutdownScheduling`、`shutdownReconciliation` 并等待各自退出。多个 Server 使用相同 Store，去重及时间资格在存储原子边界完成，不依赖某一实例的本地时钟或选主。扫描间隔需满足实际计划精度；间隔过长时 SKIP 可能持续跳过，不能把轮询配置当作准确触发的保证。
+
+可将上方 Maven 命令中的测试名替换为 [JobConfigurationScheduleTests](tests/src/test/java/com/wind/tianshu/JobConfigurationScheduleTests.java)，验证正式定时任务驱动 Worker 处理业务数据、并发更新、旧快照、漏触发、暂停恢复、第二分片写入失败回滚和 DST。Cron 工具只在 server 外围使用，core 的 `ScheduleCalculator` 由组装层注入存储适配；未来 JDBC 不依赖 server 的实现类型。本机验证的解析器为 Spring 7.0.8；未引入 Spring Batch 或启动 Spring 容器。
 
 ## 通信与部署方向
 
@@ -54,10 +250,24 @@ mvn -o -B -ntp -pl tests -am test \
 
 远程接入使用 [HttpSchedulerClient](client/src/main/java/com/wind/tianshu/client/http/HttpSchedulerClient.java)：构造参数为 `/worker/v2/` 服务地址、应用标识和请求超时。构造时生成进程 ID，直接用 `workerId()` 组装 `WindJobWorker`，无需 `connect()`；同一运行时内复用 Client 保持进程身份，新的运行时使用新实例。原来的 Handler 和能力绑定无需改动。先关闭并等待 Worker，再关闭 HTTP Client。HTTP 适配不代理管理接口，创建/查询任务仍由 Server 的管理用例承担。
 
-Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省不安装认证能力。只保留 [WorkerRequestAuthenticator](server/src/main/java/com/wind/tianshu/server/http/WorkerRequestAuthenticator.java) 接口，宿主将来可通过另一个构造器提供检查；当前没有内置 Token、JWT、会话或自动启用逻辑。宿主仍负责监听、网络访问范围、超时、并发上限和关闭，当前不提供一键生产启动。
+Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省不安装认证能力。只保留 [WorkerRequestAuthenticator](server/src/main/java/com/wind/tianshu/server/http/WorkerRequestAuthenticator.java) 接口，宿主将来可通过另一个构造器提供检查；当前没有内置 Token、JWT、会话或自动启用逻辑。现在可使用上文独立main或WindJobServerHost完成监听、并发上限和关闭；网络访问范围及实际部署仍由宿主负责，未将本机验证视为生产准出。
 
-[HttpSchedulerClientTests](tests/src/test/java/com/wind/tianshu/HttpSchedulerClientTests.java) 可用上方命令将 `-Dtest` 改为 `HttpSchedulerClientTests` 执行。它需要绑定本机回环端口，验证无凭据接入、归属与请求重放、回报提交后响应失败、可选认证钩子、超时及消息校验。测试仍使用同一 JVM 和 H2；替换 Server 处理器模拟共享存储下的副本切换，不等同于真实负载均衡、跨进程重启或生产部署验证。缺省模式不提供防止主动身份冒用的认证保证；实例心跳尚未实现。
+[HttpSchedulerClientTests](tests/src/test/java/com/wind/tianshu/HttpSchedulerClientTests.java) 可用上方命令将 `-Dtest` 改为 `HttpSchedulerClientTests` 执行。它需要绑定本机回环端口，验证无凭据接入、归属与请求重放、回报提交后响应失败、可选认证钩子、超时、消息校验及实例状态。状态沿用 `/worker/v2/status`，没有新增注册中心或认证。测试仍使用同一 JVM 和 H2；替换 Server 处理器模拟共享存储下的副本切换，不等同于真实负载均衡、跨进程重启或生产部署验证。缺省模式不提供防止主动身份冒用的认证保证。
+
+自定义 SchedulerClient、SchedulerStore 实现需补齐 `reportWorkerStatus`；Store 及调度查询实现还需提供 `queryWorkers`。这是新增抽象方法的兼容变化，仓库内实现已同步；保留旧 Worker 构造器不等于外部实现无需升级。旧 HTTP Server 不支持 status 时会明确返回失败，Worker 记录观察失败并继续业务，不伪造在线结果。
+
+存储适配和调度驱动的状态操作以 `reportAttempt(request)`、`expireAttempt(attemptId, workerId)`、`stopWorkItem(workItemId)` 为主入口。调用方报告执行事实或提交恢复对象，Store 在事务内读取当前事实并应用核心规则。带版本和 nextState 的三个旧写入口已标为 Deprecated，仍保留其原子版本条件、后继断言及回报重放语义；外部消费者未核实，当前不删除。新调用无需先算状态；存储实现不能以忽略旧参数或事务外查版本的转调冒充兼容。详情见[核心设计第 6.1 节](docs/core顶层设计.md#61-规则只有一个实现责任)。本次未改变旧数据、HTTP 报文或业务 Handler 接入。
 
 旧 `/worker/v1/` 路径不再提供，v2 拒绝旧版本消息；旧认证实现及认证 Store 方法已移除，但没有自动删除旧身份、运行或回执数据。仓库内调用方已迁移，外部旧 Client 需在排空或核实在途运行后协调升级，不自动混用两种接入语义。
 
-K8s 环境通过 Service DNS 接入 Server，其他环境使用配置地址或已有发现适配；core 不引入注册中心 SDK。Server 与 Console 计划分别以镜像部署，业务应用依赖 Client/Starter。这些是设计方向，当前示例不是生产部署教程。
+当前轻量模式使用一个活动 Server、H2 内嵌文件存储和多个 Worker，无需独立数据库服务。正式适配为 `wind-tianshu-jdbc` 的 `EmbeddedSchedulerStore`，共享 MySQL 的多 Server 模式继续保留。核心接口和业务 Handler 不因部署模式改变。Java适配、独立启动与镜像配方已落地，镜像构建/运行和实际持久卷验收尚未完成，原测试 H2SchedulerStore 不进入生产路径。
+
+宿主首次初始化使用 `EmbeddedSchedulerStore.create(dataDirectory, mapper, calculator)`，后续重启使用 `open(...)`；恢复缺库会拒绝启动。`calculator` 可由现有 `SpringCronScheduleCalculator` 提供，mapper 为 Jackson 3 `JsonMapper`。将结果作为 `SchedulerStore` 传入 `WindJobServer`；Client 无需调整。完整可编译的双 Worker 使用路径见 [EmbeddedSchedulerStoreTests](tests/src/test/java/com/wind/tianshu/EmbeddedSchedulerStoreTests.java)。停机时先停止接入与计划/恢复扫描，等待本地在途请求结束，再关闭 Store；关闭不删除数据。
+
+该实现独占目录，所有调用串行完成事务与同步后返回；结果不明时当前实例返回 UNAVAILABLE，宿主关闭后重新打开，以原请求身份核对。首版每次查询也经过同步边界，吞吐尚未测量。数据目录必须专用且持久化，不允许分号或反斜杠路径；本轮仅本机文件系统验证，未完成 Windows、共享文件系统、真实 PVC、设备断电、备份恢复或版本升级验收。不自动导入旧实验库或迁移已有数据。
+
+[EmbeddedStorageLifecycleTests](tests/src/test/java/com/wind/tianshu/EmbeddedStorageLifecycleTests.java)已验证7个真实子JVM场景：正常重开、提交前/后异常退出、空闲独占、缺库拒绝和原授权恢复。可用上方Maven命令替换测试名运行。该实验复用测试Store与固定Clock，确认文件进程行为，不代表生产时钟、设备断电或实际持久卷验收。
+
+此前 MySQL 受理探针与DDL仅位于 tests，验证完整分片/计划变化的原子性，并已验证精确身份、秒/纳秒时间映射及参数文本往返。已确认首版JDBC的普通索引标识最多256个Java UTF-16单元，Worker归属最多512；超限拒绝、不截断，业务参数预算及旧数据不自动改变。关系表、锁后取时、文件独占和恢复边界见[存储设计](docs/core顶层设计.md#72-存储归属与访问边界)。完整 MySQL JdbcSchedulerStore 尚未提供，实验探针不能作为可部署适配器。
+
+K8s 环境通过 Service DNS 接入 Server，其他环境使用配置地址或已有发现适配；core 不引入注册中心 SDK。Server已有独立入口和镜像配方，Console尚未实现；业务应用可依赖Client或Starter。当前只验证本机Java运行，K8s部署仍需实际卷与发布验证。

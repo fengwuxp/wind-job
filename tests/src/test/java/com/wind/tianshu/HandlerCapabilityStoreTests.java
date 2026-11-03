@@ -1,6 +1,8 @@
 package com.wind.tianshu;
 
 import com.wind.tianshu.enums.JobDefinitionState;
+import com.wind.tianshu.enums.JobRunState;
+import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.enums.WorkItemResolutionAction;
@@ -8,6 +10,8 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobKey;
+import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
@@ -69,24 +73,33 @@ class HandlerCapabilityStoreTests extends AbstractJdbcTests {
         assertThrows(SchedulerException.class, () -> peer.declareHandler("billing", "scan", changed));
     }
 
+    /** 缺能力版本不改变固定分片身份；保守旧领取可执行一次，未知后终结且不允许人工重开。 */
     @Test
-    void testUnversionedClientCanRunOnlyConservativeLegacyWork() {
+    void testUnversionedFixedShardClosesUnknownAndRejectsManualRetry() {
         var definition = create(RecoveryMode.NONE);
-        store.acceptShardRun(JOB, definition.version(), "trigger", NOW, null);
+        var run = historicalUnversionedRun(definition, "trigger");
+        assertTrue(store.claimShards(request("versioned-worker", "versioned-claim", CAPABILITY), Duration.ofSeconds(10)).isEmpty());
         var old = new ClaimWorkRequest("billing", "old", "first", Set.of("scan"), 1);
         var assignment = store.claimShards(old, Duration.ofSeconds(10)).getFirst();
         clock.advance(Duration.ofSeconds(10));
         assertTrue(store.expireAttempt(assignment.context().attemptId(), "old"));
         var work = store.findWorkItem(assignment.context().shardRunId());
-        store.resolveWorkItem(new ResolveWorkItemRequest(work.workItemId(), work.version(), "manual", WorkItemResolutionAction.RETRY,
-                "人工检查", "evidence", "operator"));
+        assertEquals(JobWorkItemState.UNKNOWN, work.state());
+        assertTrue(work.unresolvedExecution());
+        assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class,
+                () -> store.resolveWorkItem(new ResolveWorkItemRequest(work.workItemId(), work.version(), "manual", WorkItemResolutionAction.RETRY,
+                        "人工检查", "evidence", "operator"))).getError());
         assertTrue(store.claimShards(new ClaimWorkRequest("billing", "old", "retry", Set.of("scan"), 1), Duration.ofSeconds(10)).isEmpty());
+        assertEquals(1, store.queryAttempts(work.workItemId(), 0, 10).size());
+        assertTrue(store.closeRun(run.runId(), run.version()));
+        assertEquals(JobRunState.UNKNOWN, store.findRun(run.runId()).state());
+        assertNull(store.findRun(run.runId()).handlerCapability());
     }
 
     @Test
     void testNewRunBindsDeclaredCapabilityWithoutChangingExistingDefinitionOrRun() {
         var definition = create(RecoveryMode.NONE);
-        var oldRun = store.acceptShardRun(JOB, definition.version(), "old-trigger", NOW, null);
+        var oldRun = historicalUnversionedRun(definition, "old-trigger");
         store.declareHandler("billing", "scan", CAPABILITY);
         var old = store.claimShards(new ClaimWorkRequest("billing", "old", "old-claim", Set.of("scan"), 1), Duration.ofSeconds(10)).getFirst();
         store.reportAttempt(new ReportExecutionRequest(old.context().attemptId(), "old", ExecutionOutcome.SUCCEEDED, null));
@@ -137,6 +150,16 @@ class HandlerCapabilityStoreTests extends AbstractJdbcTests {
         assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class,
                 () -> peer.claimShards(oldRequest, Duration.ofSeconds(10))).getError());
         assertEquals(1, store.queryAttempts(store.queryWorkItems(run.runId(), null, 1).getFirst().workItemId(), 0, 10).size());
+    }
+
+    /** 模拟升级前缺少能力字段的已存快照；不能再通过正式受理入口创建这类新运行。 */
+    private JobRun historicalUnversionedRun(JobDefinition definition, String trigger) {
+        store.declareHandler("billing", "scan", CAPABILITY);
+        var run = store.acceptShardRun(JOB, definition.version(), trigger, NOW, null);
+        ObjectNode node = (ObjectNode) mapper.valueToTree(run);
+        node.remove("handlerCapability");
+        jdbc.update("UPDATE simulation_record SET record_value = ? WHERE record_kind = 'run' AND record_key = ?", node.toString(), run.runId());
+        return store.findRun(run.runId());
     }
 
     private com.wind.tianshu.model.JobDefinition create(RecoveryMode mode) {

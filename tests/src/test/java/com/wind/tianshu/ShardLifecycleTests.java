@@ -45,12 +45,12 @@ class ShardLifecycleTests extends AbstractJdbcTests {
     }
 
     @Test
-    void testExpiredShardWithoutBudgetRemainsBlocked() {
+    void testExpiredShardWithoutBudgetClosesUnknown() {
         var assignment = start(true, 1);
         clock.advance(Duration.ofSeconds(10));
         assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker"));
         var work = store.findWorkItem(assignment.context().shardRunId());
-        assertEquals(JobWorkItemState.BLOCKED, work.state());
+        assertEquals(JobWorkItemState.UNKNOWN, work.state());
         assertTrue(work.unresolvedExecution());
     }
 
@@ -85,7 +85,7 @@ class ShardLifecycleTests extends AbstractJdbcTests {
         store.requestCancellation(assignment.context().runId());
         assertTrue(store.stopWorkItem(assignment.context().shardRunId()));
         var work = store.findWorkItem(assignment.context().shardRunId());
-        assertEquals(JobWorkItemState.BLOCKED, work.state());
+        assertEquals(JobWorkItemState.UNKNOWN, work.state());
         assertTrue(work.unresolvedExecution());
     }
 
@@ -98,19 +98,26 @@ class ShardLifecycleTests extends AbstractJdbcTests {
         var assignment = store.claimShards(new ClaimWorkRequest("billing", "worker", "first", testHandler("scan"), 1), Duration.ofSeconds(10)).getFirst();
         clock.advance(Duration.ofSeconds(10));
         assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker"));
-        assertEquals(JobWorkItemState.BLOCKED, store.findWorkItem(assignment.context().shardRunId()).state());
+        assertEquals(JobWorkItemState.UNKNOWN, store.findWorkItem(assignment.context().shardRunId()).state());
     }
 
+    /** 兼容回收仍原子核对版本及后继，拒绝后正式入口可按当前事实回收。 */
     @Test
-    void testOldExpiryCannotOverrideSafeRecoveryDecision() {
+    @SuppressWarnings("deprecation")
+    void testLegacyExpiryChecksVersionsAndCannotOverrideSafeRecoveryDecision() {
         var assignment = start(true, 2);
         clock.advance(Duration.ofSeconds(10));
         var work = store.findWorkItem(assignment.context().shardRunId());
         var run = store.findRun(assignment.context().runId());
+        assertFalse(store.expireAttempt(assignment.context().attemptId(), "worker", run.version() + 1, work.version(), JobWorkItemState.READY));
+        assertFalse(store.expireAttempt(assignment.context().attemptId(), "worker", run.version(), work.version() + 1, JobWorkItemState.READY));
+        assertEquals(work, store.findWorkItem(work.workItemId()));
+        assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(assignment.context().attemptId()).state());
         var failure = assertThrows(SchedulerException.class,
                 () -> store.expireAttempt(assignment.context().attemptId(), "worker", run.version(), work.version(), JobWorkItemState.BLOCKED));
         assertEquals(SchedulerError.STATE_CONFLICT, failure.getError());
         assertTrue(peer.expireAttempt(assignment.context().attemptId(), "worker"));
+        assertEquals(JobWorkItemState.READY, store.findWorkItem(work.workItemId()).state());
     }
 
     @Test
@@ -161,14 +168,19 @@ class ShardLifecycleTests extends AbstractJdbcTests {
         assertEquals(ExecutionAttemptState.EXPIRED, store.findAttempt(assignment.context().attemptId()).state());
     }
 
+    /** 旧入口保留版本条件及未停止时抛错；正式扫描仅在当前已有停止事实时推进。 */
     @Test
-    void testStopRequiresRunDeadlineOrCancellationAndDoesNotCreateAttempt() {
+    @SuppressWarnings("deprecation")
+    void testLegacyStopConditionsAndCurrentDeadlineDecision() {
         JobKey key = new JobKey("billing", "waiting-deadline");
         var definition = store.createJob(key, "scan", "input", new ExecutionPolicy(2, true, Duration.ZERO, Duration.ofMinutes(1), Duration.ofSeconds(10)),
                 JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
         var run = store.acceptShardRun(key, definition.version(), "trigger", NOW, null);
         var work = store.queryWorkItems(run.runId(), null, 1).getFirst();
         assertFalse(store.stopWorkItem(work.workItemId()));
+        assertFalse(store.stopWorkItem(work.workItemId(), run.version() + 1, work.version(), JobWorkItemState.FAILED));
+        assertFalse(store.stopWorkItem(work.workItemId(), run.version(), work.version() + 1, JobWorkItemState.FAILED));
+        assertEquals(work, store.findWorkItem(work.workItemId()));
         assertEquals(SchedulerError.STATE_CONFLICT,
                 assertThrows(SchedulerException.class, () -> store.stopWorkItem(work.workItemId(), run.version(), work.version(), JobWorkItemState.FAILED)).getError());
         clock.advance(Duration.ofSeconds(10));

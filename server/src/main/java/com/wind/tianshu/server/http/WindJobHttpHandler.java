@@ -4,8 +4,10 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.enums.RecoveryMode;
+import com.wind.tianshu.enums.WorkerPhase;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.spi.SchedulerClient;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
@@ -29,7 +31,7 @@ import java.util.UUID;
 /**
  * Worker HTTP v2 接入适配，缺省不鉴权；宿主提供可信网络边界、监听、超时、并发上限及关闭。
  * 只暴露固定分片的开始许可协议，不提供管理 API 或旧任意工作领取。
- * 消息上限为 1 MiB，单次领取最多 128 个；失败响应仅含稳定错误码。
+ * 消息上限为 1 MiB，单次领取至多 128 片，并受执行批次字节预算限制；失败响应仅含稳定错误码。
  *
  * @author wuxp
  * @since 2026-10-30
@@ -93,6 +95,17 @@ public final class WindJobHttpHandler implements HttpHandler {
 
     private @Nullable Object dispatch(String operation, String application, String workerId, JsonNode body) {
         return switch (operation) {
+            case "status" -> {
+                fields(body, "sequence", "phase", "capacity", "occupiedCapacity", "handlerCapabilities");
+                JsonNode sequence = body.required("sequence");
+                if (!sequence.isIntegralNumber() || !sequence.canConvertToLong()) {
+                    throw new IllegalArgumentException("状态序号不合法");
+                }
+                scheduler.reportWorkerStatus(new WorkerStatus(application, workerId, sequence.longValue(),
+                        WorkerPhase.valueOf(text(body, "phase")), integer(body, "capacity"), integer(body, "occupiedCapacity"),
+                        handlerCapabilities(body.required("handlerCapabilities"))));
+                yield null;
+            }
             case "declarations" -> {
                 fields(body, "handlerKey", "capability");
                 scheduler.declareHandler(application, text(body, "handlerKey"), capability(body.required("capability")));
@@ -104,17 +117,8 @@ public final class WindJobHttpHandler implements HttpHandler {
                 if (capacity < 1 || capacity > 128) {
                     throw new IllegalArgumentException("领取容量不合法");
                 }
-                JsonNode values = body.required("handlerCapabilities");
-                if (!values.isObject() || values.isEmpty()) {
-                    throw new IllegalArgumentException("处理能力不能为空");
-                }
-                Map<String, HandlerCapability> capabilities = new HashMap<>();
-                for (var entry : values.properties()) {
-                    if (entry.getKey().isBlank()) {
-                        throw new IllegalArgumentException("处理器身份不能为空");
-                    }
-                    capabilities.put(entry.getKey(), capability(entry.getValue()));
-                }
+                Map<String, HandlerCapability> capabilities = handlerCapabilities(body.required("handlerCapabilities"));
+                // Store 的批次文本预算最坏六倍转义，加上至多 128 份固定字段仍小于 1 MiB。
                 yield scheduler.claimShards(new ClaimWorkRequest(application, workerId, text(body, "requestId"), capabilities, capacity, true));
             }
             case "starts" -> {
@@ -131,7 +135,11 @@ public final class WindJobHttpHandler implements HttpHandler {
                 yield scheduler.renew(text(body, "attemptId"), workerId);
             }
             case "reports" -> {
-                fields(body, "attemptId", "outcome", "detail", "retryable");
+                if (body.has("yieldRequested")) {
+                    fields(body, "attemptId", "outcome", "detail", "retryable", "yieldRequested");
+                } else {
+                    fields(body, "attemptId", "outcome", "detail", "retryable");
+                }
                 JsonNode retryable = body.required("retryable");
                 JsonNode detail = body.required("detail");
                 if (!retryable.isBoolean() || (!detail.isNull() && !detail.isString())) {
@@ -142,7 +150,7 @@ public final class WindJobHttpHandler implements HttpHandler {
                     summary = detail.stringValue();
                 }
                 scheduler.report(new ReportExecutionRequest(text(body, "attemptId"), workerId,
-                        ExecutionOutcome.valueOf(text(body, "outcome")), summary, retryable.booleanValue()));
+                        ExecutionOutcome.valueOf(text(body, "outcome")), summary, retryable.booleanValue(), optionalBoolean(body, "yieldRequested")));
                 yield null;
             }
             default -> throw new HttpFailure(404, SchedulerError.NOT_FOUND);
@@ -181,10 +189,25 @@ public final class WindJobHttpHandler implements HttpHandler {
     }
 
     private HandlerCapability capability(JsonNode node) {
-        if (!node.isObject() || !Set.copyOf(node.propertyNames()).equals(Set.of("contractId", "maxRecovery"))) {
+        Set<String> expected = Set.of("contractId", "maxRecovery");
+        if (node.has("safeYield")) {
+            expected = Set.of("contractId", "maxRecovery", "safeYield");
+        }
+        if (!node.isObject() || !Set.copyOf(node.propertyNames()).equals(expected)) {
             throw new IllegalArgumentException("能力字段不合法");
         }
-        return new HandlerCapability(text(node, "contractId"), RecoveryMode.valueOf(text(node, "maxRecovery")));
+        return new HandlerCapability(text(node, "contractId"), RecoveryMode.valueOf(text(node, "maxRecovery")), optionalBoolean(node, "safeYield"));
+    }
+
+    private static boolean optionalBoolean(JsonNode node, String name) {
+        if (!node.has(name)) {
+            return false;
+        }
+        JsonNode value = node.required(name);
+        if (!value.isBoolean()) {
+            throw new IllegalArgumentException("协议布尔值不合法");
+        }
+        return value.booleanValue();
     }
 
     private static String operation(HttpExchange exchange) {
@@ -193,6 +216,20 @@ public final class WindJobHttpHandler implements HttpHandler {
             throw new HttpFailure(404, SchedulerError.NOT_FOUND);
         }
         return path.substring(PREFIX.length());
+    }
+
+    private Map<String, HandlerCapability> handlerCapabilities(JsonNode node) {
+        if (!node.isObject()) {
+            throw new IllegalArgumentException("处理能力必须为对象");
+        }
+        Map<String, HandlerCapability> values = new HashMap<>();
+        for (var entry : node.properties()) {
+            if (entry.getKey().isBlank()) {
+                throw new IllegalArgumentException("处理器身份不能为空");
+            }
+            values.put(entry.getKey(), capability(entry.getValue()));
+        }
+        return values;
     }
 
     private static void fields(JsonNode body, String... names) {

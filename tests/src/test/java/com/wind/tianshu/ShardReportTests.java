@@ -57,12 +57,14 @@ class ShardReportTests extends AbstractJdbcTests {
         store.requestCancellation(first.context().runId());
         store.reportAttempt(new ReportExecutionRequest(first.context().attemptId(), "worker", ExecutionOutcome.UNCONFIRMED, "unknown"));
         var work = store.findWorkItem(first.context().shardRunId());
-        assertEquals(JobWorkItemState.BLOCKED, work.state());
+        assertEquals(JobWorkItemState.UNKNOWN, work.state());
         assertTrue(work.unresolvedExecution());
     }
 
+    /** 兼容入口必须先重放已接受事实，即使旧版本和后继断言已经失效。 */
     @Test
-    void testSuccessfulReportWinsConcurrentCancellationAndReplaysAcrossEntrypoints() {
+    @SuppressWarnings("deprecation")
+    void testLegacyReportReplayPreservesSuccessAfterCancellation() {
         var first = start(false, 1);
         var oldWork = store.findWorkItem(first.context().shardRunId());
         var run = store.findRun(first.context().runId());
@@ -91,8 +93,10 @@ class ShardReportTests extends AbstractJdbcTests {
         assertEquals(JobWorkItemState.FAILED, store.findWorkItem(first.context().shardRunId()).state());
     }
 
+    /** 旧入口的后继参数只作断言，不能把不可重试失败强制改成等待重试。 */
     @Test
-    void testOldEntrypointCannotOverrideNonRetryableFailure() {
+    @SuppressWarnings("deprecation")
+    void testLegacyEntrypointCannotOverrideNonRetryableFailure() {
         var first = start(true, 2);
         var work = store.findWorkItem(first.context().shardRunId());
         var run = store.findRun(first.context().runId());
@@ -108,12 +112,12 @@ class ShardReportTests extends AbstractJdbcTests {
         var first = start(true, 2);
         clock.advance(Duration.ofSeconds(10));
         var work = store.findWorkItem(first.context().shardRunId());
-        var run = store.findRun(first.context().runId());
-        assertTrue(store.expireAttempt(first.context().attemptId(), "worker", run.version(), work.version(), JobWorkItemState.READY));
+        assertTrue(store.expireAttempt(first.context().attemptId(), "worker"));
+        assertEquals(JobWorkItemState.READY, store.findWorkItem(work.workItemId()).state());
         var second = peer.claimShards(new ClaimWorkRequest("billing", "worker", "retry", testHandler("scan"), 1), Duration.ofSeconds(10)).getFirst();
         store.reportAttempt(new ReportExecutionRequest(second.context().attemptId(), "worker", ExecutionOutcome.FAILED, "failure"));
         var after = store.findWorkItem(work.workItemId());
-        assertEquals(JobWorkItemState.BLOCKED, after.state());
+        assertEquals(JobWorkItemState.UNKNOWN, after.state());
         assertTrue(after.unresolvedExecution());
         assertEquals(2, store.queryAttempts(work.workItemId(), 0, 10).size());
     }

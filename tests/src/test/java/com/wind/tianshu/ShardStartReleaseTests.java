@@ -145,7 +145,7 @@ class ShardStartReleaseTests extends AbstractJdbcTests {
         assertTrue(store.expireAttempt(assignment.context().attemptId(), "worker"));
         assertEquals(ExecutionAttemptState.EXPIRED, store.findAttempt(assignment.context().attemptId()).state());
         var work = store.findWorkItem(assignment.context().shardRunId());
-        assertEquals(JobWorkItemState.BLOCKED, work.state());
+        assertEquals(JobWorkItemState.UNKNOWN, work.state());
         assertTrue(work.unresolvedExecution());
     }
 

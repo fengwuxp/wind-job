@@ -17,7 +17,10 @@ public enum JobRunState {
     SUCCEEDED,
     FAILED,
     CANCELLED,
-    ABANDONED;
+    ABANDONED,
+
+    /** 本轮已停止调度，至少一个分片结果仍未确认；不表示旧执行风险已经解除。 */
+    UNKNOWN;
 
     /**
      * 从同一事实快照汇总运行结果，不执行持久化或状态推进。
@@ -26,12 +29,13 @@ public enum JobRunState {
      *
      * @param states 工作集合的状态快照
      * @param workSetComplete 是否确认工作集合已经完整建立
-     * @return 保留放弃、失败、取消及成功含义的汇总状态
+     * @return 保留未知、放弃、失败、取消及成功含义的汇总状态
      */
     public static JobRunState aggregate(Collection<JobWorkItemState> states, boolean workSetComplete) {
         if (!workSetComplete) {
             return OPEN;
         }
+        boolean unknown = false;
         boolean abandoned = false;
         boolean failed = false;
         boolean cancelled = false;
@@ -39,9 +43,13 @@ public enum JobRunState {
             if (!state.isTerminal()) {
                 return OPEN;
             }
+            unknown |= state == JobWorkItemState.UNKNOWN;
             abandoned |= state == JobWorkItemState.ABANDONED;
             failed |= state == JobWorkItemState.FAILED;
             cancelled |= state == JobWorkItemState.CANCELLED;
+        }
+        if (unknown) {
+            return UNKNOWN;
         }
         if (abandoned) {
             return ABANDONED;

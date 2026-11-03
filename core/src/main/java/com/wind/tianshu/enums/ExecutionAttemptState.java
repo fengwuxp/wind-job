@@ -19,7 +19,7 @@ public enum ExecutionAttemptState {
     ACTIVE,
 
     /**
-     * 在许可开始前确认未执行并释放。
+     * 准备阶段拒绝且未发放执行授权，或在开始许可前确认未执行并释放。
      */
     REJECTED,
 
@@ -37,6 +37,9 @@ public enum ExecutionAttemptState {
      * 已确认协作退出，仍需保留停止原因。
      */
     CANCELLED,
+
+    /** 已确认安全协作退出并重新等待分配；保留代次但不消耗失败重试预算。 */
+    YIELDED,
 
     /**
      * 执行授权已失效，业务结果未确认。
