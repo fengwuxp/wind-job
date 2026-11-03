@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!nginx.conf.template
+!index.html
+!styles.css
+!app.js

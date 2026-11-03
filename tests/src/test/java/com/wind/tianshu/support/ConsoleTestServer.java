@@ -1,0 +1,77 @@
+package com.wind.tianshu.support;
+
+import com.wind.tianshu.client.HandlerBinding;
+import com.wind.tianshu.client.WindJobWorker;
+import com.wind.tianshu.client.http.HttpSchedulerClient;
+import com.wind.tianshu.enums.RecoveryMode;
+import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
+import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.server.bootstrap.WindJobServerHost;
+import com.wind.tianshu.server.bootstrap.WindJobServerOptions;
+import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+
+/**
+ * 浏览器验收用的真实 Server/HTTP Worker 宿主；只使用测试临时目录，不生成任务或控制台假数据。
+ * sample 处理器向业务表提交分片结果，slow 处理器等待控制台取消，用于验证受理与实际退出的区别。
+ *
+ * @author wuxp
+ * @since 2026-11-03
+ */
+public final class ConsoleTestServer {
+
+    private ConsoleTestServer() {
+    }
+
+    /**
+     * @param args 唯一参数为测试专用空目录
+     * @throws Exception 初始化、执行、通信或关闭失败
+     */
+    public static void main(String[] args) throws Exception {
+        Path directory = Path.of(args[0]);
+        Path data = directory.resolve("scheduler");
+        try (var store = EmbeddedSchedulerStore.create(data, JsonMapper.builder().build(), new SpringCronScheduleCalculator())) {
+            store.queryOpenRuns(null, 1);
+        }
+        JdbcTemplate business = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:file:" + directory.resolve("business"), "sa", ""));
+        business.execute("CREATE TABLE processed(run_id VARCHAR(256), shard_index INT, input VARCHAR(2048), PRIMARY KEY(run_id,shard_index))");
+        WindJobServerOptions options = new WindJobServerOptions(data, "127.0.0.1", 0, 8, Duration.ofSeconds(10));
+        try (WindJobServerHost host = WindJobServerHost.start(options);
+             HttpSchedulerClient client = new HttpSchedulerClient(URI.create("http://127.0.0.1:" + host.address().getPort() + "/worker/v2/"),
+                     "billing", Duration.ofSeconds(2))) {
+            HandlerCapability capability = new HandlerCapability("console-sample-v1", RecoveryMode.AFTER_FAILURE);
+            HandlerBinding<String> sample = new HandlerBinding<>("sample", capability, value -> value, (input, execution) -> {
+                execution.checkActive();
+                business.update("INSERT INTO processed VALUES(?,?,?)", execution.context().runId(), execution.context().shardIndex(), input);
+            });
+            HandlerBinding<String> slow = new HandlerBinding<>("slow", capability, value -> value, (input, execution) -> {
+                while (true) {
+                    execution.checkActive();
+                    Thread.sleep(50);
+                }
+            });
+            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow), 4,
+                    Duration.ofMillis(50), Duration.ofMillis(200), Duration.ofMillis(50));
+            try {
+                worker.start();
+                System.out.println("TIANSHU_BROWSER_SERVER " + host.address().getPort());
+                System.out.flush();
+                System.in.read();
+            } finally {
+                worker.shutdown(Duration.ofSeconds(3));
+                if (!worker.awaitTermination(Duration.ofSeconds(40))) {
+                    throw new IllegalStateException("测试Worker未在授权期限内退出");
+                }
+                System.out.println("TIANSHU_BROWSER_BUSINESS_ROWS " + business.queryForObject("SELECT COUNT(*) FROM processed", Integer.class));
+                System.out.flush();
+            }
+        }
+    }
+}

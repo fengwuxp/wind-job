@@ -6,7 +6,7 @@
 
 ## 当前可以验证什么
 
-已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；MySQL适配和Console仍待实现，容器运行尚未验证。
+已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，MySQL适配及日志/历史重跑仍待实现，容器运行尚未验证。
 
 从项目根目录使用 JDK 25 和已配置 Maven 运行：
 
@@ -108,7 +108,15 @@ Worker连接 `http://<host>:<port>/worker/v2/`，缺省无需凭据。GET `/heal
 
 SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP与本地线程，最后关闭文件Store。超时返回或记录未退出，不提前释放仍在使用的存储；远端Handler不由Server强杀。设备IO不能被此预算强制中断，部署终止宽限应留出余量。
 
-当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；人工核实、历史重跑、自动导入和Console尚未交付，既有Java管理能力继续可用。
+当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；人工核实、历史重跑与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
+
+## 控制台
+
+`console/` 已提供最小任务工作台，通过同源代理消费正式管理 API。可在网页创建和修改任务、触发、启停/退役、请求取消，以及逐层查看运行、分片、尝试和操作记录。普通内网 HTTP 支持安全随机请求身份；网络结果未知时保留原命令重试，版本冲突不会自动覆盖配置。
+
+从仓库根目录运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 PORT=8090 node console/dev-server.mjs`，访问 `http://127.0.0.1:8090`。这是本地回环代理；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。静态模块不加入Maven reactor，不新增前端框架依赖。
+
+当前尚无网页日志、历史重跑和人工核实入口，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
 
 ## 管理 HTTP v1
 
@@ -298,4 +306,4 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 此前 MySQL 受理探针与DDL仅位于 tests，验证完整分片/计划变化的原子性，并已验证精确身份、秒/纳秒时间映射及参数文本往返。已确认首版JDBC的普通索引标识最多256个Java UTF-16单元，Worker归属最多512；超限拒绝、不截断，业务参数预算及旧数据不自动改变。关系表、锁后取时、文件独占和恢复边界见[存储设计](docs/core顶层设计.md#72-存储归属与访问边界)。完整 MySQL JdbcSchedulerStore 尚未提供，实验探针不能作为可部署适配器。
 
-K8s 环境通过 Service DNS 接入 Server，其他环境使用配置地址或已有发现适配；core 不引入注册中心 SDK。Server已有独立入口和镜像配方，Console尚未实现；业务应用可依赖Client或Starter。当前只验证本机Java运行，K8s部署仍需实际卷与发布验证。
+K8s 环境通过 Service DNS 接入 Server，其他环境使用配置地址或已有发现适配；core 不引入注册中心 SDK。Server已有独立入口和镜像配方，Console已有独立静态模块及镜像配方；业务应用可依赖Client或Starter。当前只验证本机Java运行，K8s部署仍需实际卷与发布验证。
