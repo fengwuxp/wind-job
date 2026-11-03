@@ -264,7 +264,35 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 宿主首次初始化使用 `EmbeddedSchedulerStore.create(dataDirectory, mapper, calculator)`，后续重启使用 `open(...)`；恢复缺库会拒绝启动。`calculator` 可由现有 `SpringCronScheduleCalculator` 提供，mapper 为 Jackson 3 `JsonMapper`。将结果作为 `SchedulerStore` 传入 `WindJobServer`；Client 无需调整。完整可编译的双 Worker 使用路径见 [EmbeddedSchedulerStoreTests](tests/src/test/java/com/wind/tianshu/EmbeddedSchedulerStoreTests.java)。停机时先停止接入与计划/恢复扫描，等待本地在途请求结束，再关闭 Store；关闭不删除数据。
 
-该实现独占目录，所有调用串行完成事务与同步后返回；结果不明时当前实例返回 UNAVAILABLE，宿主关闭后重新打开，以原请求身份核对。首版每次查询也经过同步边界，吞吐尚未测量。数据目录必须专用且持久化，不允许分号或反斜杠路径；本轮仅本机文件系统验证，未完成 Windows、共享文件系统、真实 PVC、设备断电、备份恢复或版本升级验收。不自动导入旧实验库或迁移已有数据。
+该实现独占目录，所有调用串行完成事务与同步后返回；结果不明时当前实例返回 UNAVAILABLE，宿主关闭后重新打开，以原请求身份核对。首版每次查询也经过同步边界，已有下述有界混合样本，尚无生产吞吐结论。数据目录必须专用且持久化，不允许分号或反斜杠路径；本轮仅本机文件系统验证，未完成 Windows、共享文件系统、真实 PVC、设备断电或版本升级验收；本机停机冷复制与隔离恢复证据见下文。不自动导入旧实验库或迁移已有数据。
+
+### 有界混合负载与历史占用
+
+[EmbeddedLoadTests](tests/src/test/java/com/wind/tianshu/EmbeddedLoadTests.java)通过正式文件Store和真实HTTP双Worker验证：积累128轮已结束历史后，各Worker容量2，8片处理64条业务记录，其中一片首次失败后重试；一个长片仍在执行时8个普通任务完成，并发查询历史无漏无重。关闭重开后，运行与尝试历史保持完整。这是给定负载的行为验证，不证明普遍调度公平性、生产吞吐或长期容量。
+
+2026-11-03本机JDK25/H2 2.4.240三次执行（定向一次、Surefire/Failsafe各一次）的观察如下，重复测试不翻倍计数：
+
+| 在线历史轮数 | 文件占用观察 |
+| --- | --- |
+| 0 | 184,320 bytes，约0.18 MiB |
+| 32 | 8,142,848—8,228,864 bytes，约7.77—7.85 MiB |
+| 128 | 42,164,224—42,291,200 bytes，约40.21—40.33 MiB |
+
+整个样本含历史构造及混合执行约8.47—9.73秒，混合结束正常关闭后文件为770,048 bytes，约0.73 MiB。在线占用与关闭后占用不可混用，不能据此线性外推每轮历史成本或预计最大容量。持续运行的磁盘峰值、空间回收及请求延迟仍需专门验证；本轮不增加自动清理、保留期配置或存储优化。
+
+### 停机冷备与隔离恢复
+
+当前最小路径是停机冷备，不提供在线备份API：
+
+1. 暂停新的管理触发和计划，停止Worker领取；等待业务实际退出及回报收敛。停止请求、Pod状态或租约过期均不能代替这一确认。
+2. 正常关闭Server，等待HTTP、计划/恢复扫描及Store实际结束。关闭超时或存储结果未知时，先处理原目录中的未决事实，不能把复制操作当作修复。
+3. 原目录保持离线，复制完整专用数据目录到新的备份位置；记录程序版本、备份时刻和校验和，保留原目录。目录锁不是备份的有效性证明，也不能在复制期间重新启动源Server。
+4. 验证恢复时再从备份复制到新的空工作目录，先使用同版EmbeddedSchedulerStore.open及查询入口核对任务、配置审计、运行、分片、尝试和原请求回执，不启动Host扫描，不能用init重建。核对通过后关闭该查询实例，再用serve启动。serve会立即启动计划与恢复扫描，即使没有Worker也可能改变到期授权和计划事实，不能视为只读核对。
+5. 切换前确认旧Server和旧Worker已经隔离；同一目录的独占锁不能防止原目录与副本分别启动。源库、备份和恢复副本不得同时服务同一批业务。
+
+调度备份不包含业务库或外部系统。恢复早于实际业务进度的快照会丢失备份后的调度回执、计划游标及结果，可能重新触发已产生副作用的工作；须由业务幂等、持久进度或对账处理，不能把文件恢复等同业务回滚。恢复不修改原Attempt期限或把ACTIVE统一改READY，过期后的未知仍按冻结恢复策略处理。
+
+[EmbeddedBackupTests](tests/src/test/java/com/wind/tianshu/EmbeddedBackupTests.java)在本机临时目录验证了关闭Store后的冷复制、同版隔离重开、事实/回执保留及业务续做；真实停机过程中的旧进程隔离、主机切换、热复制、设备掉电、PVC快照、跨版本恢复、备份介质损坏和灾难恢复时限仍未验证。文件增长测量是给定样本的观察，当前不自动清理历史和回执。
 
 [EmbeddedStorageLifecycleTests](tests/src/test/java/com/wind/tianshu/EmbeddedStorageLifecycleTests.java)已验证7个真实子JVM场景：正常重开、提交前/后异常退出、空闲独占、缺库拒绝和原授权恢复。可用上方Maven命令替换测试名运行。该实验复用测试Store与固定Clock，确认文件进程行为，不代表生产时钟、设备断电或实际持久卷验收。
 
