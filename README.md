@@ -288,6 +288,32 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 整个样本含历史构造及混合执行约8.47—9.73秒，混合结束正常关闭后文件为770,048 bytes，约0.73 MiB。在线占用与关闭后占用不可混用，不能据此线性外推每轮历史成本或预计最大容量。持续运行的磁盘峰值、空间回收及请求延迟仍需专门验证；本轮不增加自动清理、保留期配置或存储优化。
 
+### Worker 扩缩验证
+
+[WorkerScalingTests](tests/src/test/java/com/wind/tianshu/WorkerScalingTests.java)以同一JVM中的三个真实HTTP Worker验证2→3→1组合：固定6个逻辑片，扩容只领取剩余工作；前两实例进入DRAINING时旧授权仍归原执行者，第三实例能执行独立探针任务但不能接管旧片。只有旧Handler安全退出并提交YIELDED后，最后实例才在原Run、原分片续做，12条业务记录各处理一次，历史及代次保留。
+
+这是固定片、同进程实例组合的行为证据，不证明跨主机发布、均匀分配、任意负载公平性或同场景动态改变分片配置；分片配置快照仍由既有配置用例单独验证。
+
+### 默认文件回收机制与有界实验
+
+当前H2 2.4.240缓存源码确认：默认旧块保留时间为45秒；本项目WRITE_DELAY=0关闭自动写入后台线程。CHECKPOINT SYNC执行提交与同步，不等同于压缩；合格旧块可在后续提交时释放供文件内重用，文件长度是否缩小还取决于尾部空间和压缩。正常close采用默认200毫秒限时压缩，不能保证每次得到同样大小。官方语义见 [RETENTION_TIME](https://h2database.com/html/commands.html#set_retention_time) 和 [SHUTDOWN](https://h2database.com/html/commands.html#shutdown)，精确版本证据以本地2.4.240源码为准。
+
+[EmbeddedReclaimProbe](tests/src/test/java/com/wind/tianshu/support/EmbeddedReclaimProbe.java)是显式main实验，不增加普通JUnit每次运行时长。3段各128轮、两次50秒空闲，全程保持正式Store默认设置。单次本机实验约119秒：128/256/384轮查询后文件分别为42,811,392／63,815,680／86,560,768 bytes；两个50秒空闲期间长度不变；各写段增量约40.43／19.73／20.96 MiB。后段增量变小与旧块复用机制一致，不是直接测量内部空闲块或证明容量已趋稳。关闭后约3.69 MiB，再开关后约1.88 MiB，384轮历史及3份抽样回执均保持。
+
+复测前用JDK25执行完整测试或单独WorkerScalingTests，确保tests已编译且报告新鲜。然后在IDE中运行上述main，传入一个新的实验目录；它拒绝初始化已有非空目录，不清理旧数据。实验约2分钟，若使用命令行可复用本次Maven报告的真实类路径（先设置JAVA_HOME）：
+
+```sh
+python3 - /absolute/new-probe-directory <<'PY'
+import os, subprocess, sys, xml.etree.ElementTree as ET
+report = ET.parse('tests/target/surefire-reports/TEST-com.wind.tianshu.WorkerScalingTests.xml')
+classpath = report.find("./properties/property[@name='java.class.path']").get('value')
+subprocess.run([os.path.join(os.environ['JAVA_HOME'], 'bin', 'java'), '-cp', classpath,
+                'com.wind.tianshu.support.EmbeddedReclaimProbe', sys.argv[1]], check=True, timeout=180)
+PY
+```
+
+本轮不调小retention、不修改同步确认、不执行生产SHUTDOWN COMPACT或清历史。已定位保留窗口、后台维护和压缩的区别，但未取得长期容量SLO；后续仅在明确规模和延迟目标后评估查询同步成本等优化，不能用缩小文件替代持久性保证。
+
 ### 停机冷备与隔离恢复
 
 当前最小路径是停机冷备，不提供在线备份API：
