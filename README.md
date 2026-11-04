@@ -112,7 +112,7 @@ SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP
 
 ## 控制台
 
-`console/` 已提供最小任务工作台，通过同源代理消费正式管理 API。可在网页创建和修改任务、触发、启停/退役、请求取消，以及逐层查看运行、分片、尝试和操作记录。普通内网 HTTP 支持安全随机请求身份；网络结果未知时保留原命令重试，版本冲突不会自动覆盖配置。
+`console/` 已提供最小任务工作台，通过同源代理消费正式管理 API。可在网页创建和修改任务、触发、启停/退役、请求取消，以及逐层查看运行、分片、尝试和操作记录。展开“Worker 最近上报”可查询本应用实例的阶段、容量、观察时间与处理器能力快照。普通内网 HTTP 支持安全随机请求身份；网络结果未知时保留原命令重试，版本冲突不会自动覆盖配置。
 
 Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能力，不引入MobX、路由或查询框架。从仓库根目录先运行 `npm --prefix console ci`，再运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev`，访问 `http://127.0.0.1:8090`。`npm --prefix console run build` 执行类型检查并产出dist静态资源；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。该前端工程不加入Maven reactor。
 
@@ -142,6 +142,8 @@ Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能
 
 成功响应为 `{"version":1,"result":...}`，列表result直接为数组；当前视图沿用JobDefinition/JobRun/JobWorkItem/ExecutionAttempt，分片标识仍为 `workItemId`。游标排他，取上一页最后条目的name/runId/workItemId/attemptNumber继续查询；定义使用`key.name`。字符串按Java字符串顺序，运行列表不是时间排序。limit默认50、范围1—100；尝试首屏afterAttemptNumber为0，其余首屏省略游标。空页表示当前没有后续项，不承诺分页过程中有全局快照。
 
+Worker观察使用同级集合 `GET /management/v1/applications/{application}/workers`，查询参数为 `afterWorkerId`、`limit`。响应仍为v1信封，result每项是 `WorkerObservation(status, observedAt, storeTime)`；后续页取上一页末项的 `status.workerId`，该游标最多512个Java UTF-16单元，空格编码为`%20`、加号为`%2B`。实例快照包含阶段、已占用/总容量和Handler能力。查询不刷新observedAt、不续租、不改变执行状态；空数组表示没有已接收快照，503表示查询不可用。网页手动读取，不设置在线阈值：间隔仅由storeTime减observedAt表达查询时的上报年龄，各页采样时间可能不同。快照较新也不能证明当前在线、Handler健康或可领取工作。
+
 POST使用`Content-Type: application/json`及UTF-8 JSON，不在请求体加version。创建示例（所有字段均需提供，可空字段显式null）：
 
 ```json
@@ -168,7 +170,7 @@ schedule为null时只手动触发；周期配置为`{"cron":"0 * * * * *","zoneI
 
 触发示例为 `{"requestId":"daily-20261102","parameters":null}`；null采用定义默认参数，空串为显式覆盖，两者不是同一个请求。Worker需先声明匹配Handler能力；NONE可先创建定义，缺少能力时触发409且不受理。超时或503可能发生在提交之后，须保留原requestId和原parameters重试，不能换请求身份。创建以应用内任务名和完整内容幂等，已存在不同定义不能覆盖。
 
-请求与响应各最多1MiB，严格拒绝重复、缺失、未知字段和坏类型。管理标识为合法Unicode且最多256个Java UTF-16单元；业务参数不归一化，仍受core单片128KiB输入预算约束。HTTP新建及修改配置最多1024片，这是配置入口的预算，不是全局片数限制；受控Java创建的更大定义仍沿原触发契约处理，不通过当前配置拦截历史请求重放。
+请求与响应各最多1MiB，严格拒绝重复、缺失、未知字段和坏类型。管理标识为合法Unicode且最多256个Java UTF-16单元，Worker归属游标上限为512；业务参数不归一化，仍受core单片128KiB输入预算约束。HTTP新建及修改配置最多1024片，这是配置入口的预算，不是全局片数限制；受控Java创建的更大定义仍沿原触发契约处理，不通过当前配置拦截历史请求重放。
 
 错误响应只有`{"version":1,"error":"稳定错误码"}`：非法输入400、找不到或父资源不匹配404、方法不支持405、调度状态/请求冲突409、请求过大413、媒体类型不支持415、不可用或响应超预算503。列表响应过大可减小limit；单条超预算不能靠分页解决。写入已提交但响应超预算仍可能503，不能据此认定未生效。请求解析错误与核心规则拒绝分别处理，核心输入预算拒绝沿REQUEST_CONFLICT映射409；查询失败不伪造空数组。
 

@@ -58,6 +58,19 @@ tbody tr:hover td { background:#f8faff; }
 .status.amber { color:#8d5b10; background:#fff5df; }
 .pagination { padding:12px 24px; text-align:center; }
 .pagination:has(button[hidden]) { display:none; }
+.worker-panel > summary { padding:18px 24px; font-size:16px; font-weight:600; cursor:pointer; }
+.worker-intro { padding:0 24px; }
+.worker-intro .subheading { margin-top:4px; }
+.worker-table { min-width:940px; table-layout:fixed; }
+.worker-table th:nth-child(1) { width:22%; }
+.worker-table th:nth-child(2) { width:13%; }
+.worker-table th:nth-child(3) { width:12%; }
+.worker-table th:nth-child(4) { width:28%; }
+.worker-table th:nth-child(5) { width:25%; }
+.worker-capabilities summary { cursor:pointer; }
+.worker-capabilities dl { border-top:1px solid var(--line); margin:12px 0 0; padding-top:10px; }
+.worker-capabilities dt { color:var(--muted); font-size:12px; margin-top:8px; }
+.worker-capabilities dd { margin:0; }
 #notice { margin-bottom:18px; padding:12px 16px; border-radius:6px; background:#eaf5f0; border:1px solid #bedfce; color:#1a6246; }
 #notice.error,.form-error { color:#a42d3c; background:#fff2f3; border:1px solid #ebc4ca; }
 #notice.warn { color:#785418; background:#fff7e5; border-color:#e6d4a8; }

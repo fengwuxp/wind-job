@@ -13,7 +13,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -63,7 +66,17 @@ public final class ConsoleTestServer {
                 worker.start();
                 System.out.println("TIANSHU_BROWSER_SERVER " + host.address().getPort());
                 System.out.flush();
-                System.in.read();
+                BufferedReader commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+                String command;
+                while ((command = commands.readLine()) != null && !command.isBlank()) {
+                    if (!command.equals("drain")) {
+                        throw new IllegalArgumentException("测试宿主只接受 drain 或空行退出");
+                    }
+                    // 仅停止 Worker 接单，保留 Server 以便浏览器观察排空、取消及实际停止。
+                    worker.shutdown(Duration.ofSeconds(10));
+                    System.out.println("TIANSHU_BROWSER_DRAIN_REQUESTED");
+                    System.out.flush();
+                }
             } finally {
                 worker.shutdown(Duration.ofSeconds(3));
                 if (!worker.awaitTermination(Duration.ofSeconds(40))) {

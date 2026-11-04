@@ -25,6 +25,20 @@ export interface Job extends Omit<JobSpec, 'sharding'> {
   sharding: Sharding | null;
   handlerCapability: { contractId: string; maxRecovery: RecoveryMode; safeYield?: boolean } | null;
 }
+/** Worker 最近一次被接受的上报及本次查询的存储采样时间，不代表在线状态或执行授权。 */
+export interface WorkerObservation {
+  status: {
+    application: string;
+    workerId: string;
+    sequence: number;
+    phase: 'STARTING' | 'RUNNING' | 'DRAINING' | 'STOPPED';
+    capacity: number;
+    occupiedCapacity: number;
+    handlerCapabilities: Record<string, { contractId: string; maxRecovery: RecoveryMode; safeYield: boolean }>;
+  };
+  observedAt: string;
+  storeTime: string;
+}
 export interface Run extends Omit<JobSpec, 'sharding'> {
   runId: string;
   jobKey: JobKey;

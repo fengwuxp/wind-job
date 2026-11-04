@@ -42,10 +42,10 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 可信内网的管理 HTTP v1，提供任务配置、启停、触发、取消与持久明细查询，默认不鉴权。
+ * 可信内网的管理 HTTP v1，提供任务治理、持久明细和 Worker 最近上报查询，默认不鉴权。
  * 应用路径是声明范围；复核 Run/工作归属不构成身份认证。所有调度语义交给 WindJobScheduler。
  * 列表使用排他游标，默认 50、最多 100 条；HTTP 创建最多 1024 片，请求与响应各不超过 1 MiB。
- * 标识限 256 个 UTF-16 单元且必须是合法 Unicode；业务参数原文保留，不收紧核心历史模型。
+ * 标识限 256 个 UTF-16 单元，Worker 归属游标限 512，均须为合法 Unicode；业务参数原文保留。
  *
  * @author wuxp
  * @since 2026-11-02
@@ -97,6 +97,12 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         String[] path = path(exchange);
         Map<String, String> query = query(exchange);
         String application = identity(path[0]);
+        if (path[1].equals("workers")) {
+            method(exchange, "GET");
+            queryFields(query, "afterWorkerId", "limit");
+            String after = query.get("afterWorkerId");
+            return new Result(200, scheduler.queryWorkers(application, after == null ? null : identity(after, 512), limit(query)));
+        }
         if (path.length == 2) {
             method(exchange, "GET", "POST");
             if (exchange.getRequestMethod().equals("POST")) {
@@ -328,6 +334,9 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
             }
             parts[index] = decode(parts[index]);
         }
+        if (parts.length == 2 && parts[1].equals("workers")) {
+            return parts;
+        }
         if (!parts[1].equals("jobs")) {
             throw new HttpFailure(404, SchedulerError.NOT_FOUND);
         }
@@ -403,7 +412,11 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
     }
 
     private static String identity(String value) {
-        if (value.isBlank() || value.length() > 256) {
+        return identity(value, 256);
+    }
+
+    private static String identity(String value, int maxLength) {
+        if (value.isBlank() || value.length() > maxLength) {
             throw new IllegalArgumentException("管理标识为空或超过长度限制");
         }
         for (int index = 0; index < value.length(); index++) {

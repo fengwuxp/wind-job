@@ -399,7 +399,7 @@ WorkerStatus 包含本次进程身份、报告序号、本地阶段、总容量/
 
 关闭时触发 DRAINING；业务、控制和结果回报三个执行池的实际任务均结束后才生成 STOPPED。即使旧结果回报 Future 已取消，只要底层调用未退出，仍保留排空阶段。观察线程最多承接一个已合并的待发快照，不按任务增发队列；阶段改变在当前调用结束后补发最新阶段。最终停止快照尽力发送一次，成功或失败后都关闭观察线程；丢失则由观察时效解释，不伪造 Server 已知停止。慢观察只占自身线程，不阻塞业务，实际调用未结束仍计入 awaitTermination；通信实现须有有限超时。停止声明不解除旧未知执行风险，不新增注销/心跳续身份/远程强杀接口。
 
-管理用例通过 queryWorkers(application, afterWorkerId, limit) 按应用和 workerId 稳定分页。WorkerObservation 返回 status、observedAt 和同一页的 storeTime；isRecent(maxAge) 用存储时间差判新鲜，边界相等过期、时钟倒退保守判旧，不依赖页面时钟。新鲜的 STOPPED 仍不是在线接单；任何阶段/新鲜度均不改变领取、租约或结果。当前实例观察只提供Java管理查询，尚无实例观察HTTP或Console；观察历史清理仍待后续保留规则。
+管理用例通过 queryWorkers(application, afterWorkerId, limit) 按应用和 workerId 稳定分页。WorkerObservation 返回 status、observedAt 和同一页的 storeTime；isRecent(maxAge) 用存储时间差判新鲜，边界相等过期、时钟倒退保守判旧，不依赖页面时钟。新鲜的 STOPPED 仍不是在线接单；任何阶段/新鲜度均不改变领取、租约或结果。实例观察已由管理HTTP同级workers集合及Console只读视图消费，复用同一queryWorkers，不引入注册中心或新的事实模型；观察历史清理仍待后续保留规则。
 
 兼容边界：SchedulerClient/Store 的 reportWorkerStatus、Store/WindJobScheduler 的 queryWorkers 为新增抽象方法，外部实现需要升级；旧 Worker 构造器保留不代表整体二进制兼容。HTTP v2 新增 status 路由，不改变既有执行报文；旧 Server 明确拒绝观察时只影响观察，不能伪装为上报成功。模型及枚举仅承载当前三个消费者需要的快照、存储时效和阶段，不增加注册中心 SPI。
 
@@ -658,7 +658,7 @@ WorkerScalingTests使用一个正式文件Store和同JVM三个真实HTTP Worker�
 
 ### 6.11 Console 的首条真实管理链路
 
-消费者是可信内网的开发与运维人员。Console采用独立React/TypeScript/Vite/Ant Design工程，构建为静态资源，通过同源代理调用既有management/v1，不进入Maven reactor、不依赖调度数据库、不新增Server接口。当前覆盖应用范围、任务分页/创建/配置、手动触发、启停退役、取消请求、运行/分片/尝试与变更记录。任务/处理器标识由操作者填写，尚无目录查询时不生成假选项。日志、历史重跑、人工核实和Worker管理视图继续列为后续需求。
+消费者是可信内网的开发与运维人员。Console采用独立React/TypeScript/Vite/Ant Design工程，构建为静态资源，通过同源代理调用既有management/v1，不进入Maven reactor、不依赖调度数据库。当前覆盖应用范围、任务分页/创建/配置、手动触发、启停退役、取消请求、运行/分片/尝试与变更记录。任务/处理器标识由操作者填写，尚无目录查询时不生成假选项。日志、历史重跑、人工核实和远程实例治理继续列为后续需求；Worker只读观察见第6.13节。
 
 浏览器只表达操作意图，202不得展示为业务已完成，暂停不代表已有运行终止。命令发送前保存当前标签页sessionStorage，未知结果保留原目标/请求身份/完整内容，刷新后只允许显式重试原请求；成功或明确拒绝才清除。该暂存含业务输入，关闭标签页后不可恢复，不是调度持久事实。409后保留输入，显式读取当前版本/配置供核对，经用户再次确认才建立新请求；不能更新旧未知请求版本。内网HTTP缺少randomUUID时使用getRandomValues安全随机回退，不依赖登录会话。
 
@@ -677,6 +677,14 @@ WorkerScalingTests使用一个正式文件Store和同JVM三个真实HTTP Worker�
 真实浏览器沿原主路径回归，并通过旧pending注入和可控延迟/丢响应验证迁移兼容。独立审查发现运行详情失败后重试目标丢失、标签指向空面板，实际浏览器先失败后修复：查询目标独立保存，内容进入Ant Design Tabs面板。任务选择后的定位仍保留，版本冲突输入、取消确认、空覆盖参数、空格游标和安全文本显示均有回归。TypeScript严格检查与Vite生产构建通过；Java源码/POM未变，本轮不将既有463例后端结果表述为重新执行。
 
 本机Chrome/Playwright验证与构建证据不代表跨浏览器、完整可访问性认证或容器/PVC验收。单个JS构建产物约633kB/gzip205kB，保留Vite默认分块提示，当前不为消除提示引入复杂拆包。
+
+### 6.13 Worker 最近上报与能力观察
+
+消费者是排查任务接入和执行实例状态的开发者、运维人员。管理HTTP新增 `GET /management/v1/applications/{application}/workers`，直接调用既有 `WindJobScheduler.queryWorkers`；core、Store、Worker上报协议及schema不变。返回v1信封和WorkerObservation数组，应用路径限定范围；afterWorkerId为最多512个UTF-16单元的排他游标，limit默认50且为1—100，未知/重复参数与不支持的方法明确拒绝。查询失败返回错误，不伪造空页。
+
+Console在任务列表后提供默认折叠的WorkerPanel，手动读取、刷新和续页，保持React本地状态，不增加轮询、目录、状态库或资源控制。展示最近上报阶段、占用/总容量、接收时刻、查询采样时刻，以及各实例的handlerKey、contractId、maxRecovery和safeYield；这是声明快照，不是权威处理器目录或创建配置的安全许可。上报年龄只由storeTime减observedAt计算；无法解析或时间倒退明确说明，既不借浏览器时钟计时，也不设定在线阈值。
+
+观察读取不刷新observedAt、不延长Attempt租约，不将DRAINING当退出、STOPPED当业务成功。各页是独立观察，分页不承诺全局快照。响应按当前应用及请求代次复核，切换应用丢弃旧响应；刷新或续页失败保留已有结果及错误，再次操作仍查询原应用。真实生命周期、分页和浏览器证据见当前任务计划，生产容器/多主机与历史清理不在本切片内。
 
 ## 7. 管理、数据与扩展
 

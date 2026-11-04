@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert, Button, Input, Tabs } from 'antd';
 import JobEditor from './JobEditor';
+import WorkerPanel from './WorkerPanel';
 import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, Run, Shard } from './types';
 import { api, ApiError, clearPending, commandEndpoint, errorMessage, jobPath, ownedJob, ownedRun, PAGE_SIZE, pageQuery, readPending, requireOwner, rootPath, safeVersion, savePending, segment } from './api';
 
@@ -307,6 +308,7 @@ export default function App() {
         </Grid> : <div className="empty">{view.loading.jobs ? '正在读取任务列表' : view.application ? '当前没有已加载的任务。可创建任务或刷新重试。' : '输入应用标识，加载已登记的任务。'}</div>}</div>
         {more('jobs', () => loadJobs(true), '加载更多任务')}
       </section>
+      {view.application && <WorkerPanel key={view.application} application={view.application} />}
       {job && <section id="detail" className="section detail" aria-label="任务详情" ref={detail}>
         <div className="detail-header"><div><h2>{job.key.name} <Status value={job.state} /></h2><p>应用 {view.application} · 配置版本 {number(job.version)}</p></div><div className="actions">
           <Button data-action="refresh-job" onClick={() => invoke(() => selectJob(job.key.name, true))}>刷新详情</Button>
