@@ -1,0 +1,23 @@
+import { defineConfig, loadEnv } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), 'TIANSHU_');
+  const target = new URL(process.env.TIANSHU_SERVER_URL || env.TIANSHU_SERVER_URL || 'http://127.0.0.1:8080');
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password
+      || target.pathname !== '/' || target.search || target.hash) {
+    throw new Error('TIANSHU_SERVER_URL 必须是 HTTP/HTTPS 根地址');
+  }
+  const proxy = { '/management/v1/': { target: target.origin, changeOrigin: true, proxyTimeout: 15000 } };
+  return {
+    plugins: [react()],
+    server: { host: '127.0.0.1', port: 8090, strictPort: true, proxy },
+    preview: {
+      host: '127.0.0.1', port: 8090, strictPort: true, proxy,
+      headers: {
+        'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        'X-Content-Type-Options': 'nosniff',
+      },
+    },
+  };
+});

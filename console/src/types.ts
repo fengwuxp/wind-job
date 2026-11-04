@@ -1,0 +1,88 @@
+/** 管理 HTTP v1 的当前浏览器消费者类型，不维护服务端状态迁移。 */
+export type RecoveryMode = 'NONE' | 'AFTER_FAILURE' | 'INCLUDING_UNCONFIRMED';
+export type JobState = 'ENABLED' | 'PAUSED' | 'RETIRED';
+export interface JobKey { application: string; name: string }
+export interface ExecutionPolicy {
+  maxAttempts: number;
+  recoveryMode: RecoveryMode;
+  retryDelay: string;
+  attemptTimeout: string;
+  runTimeout: string | null;
+}
+export interface Sharding { count: number; parameters: Record<string, string> }
+export interface Schedule { cron: string; zoneId: string; misfirePolicy: 'SKIP' | 'FIRE_ONCE' }
+export interface JobSpec {
+  handlerKey: string;
+  parameters: string;
+  executionPolicy: ExecutionPolicy;
+  sharding: Sharding;
+  schedule: Schedule | null;
+}
+export interface Job extends Omit<JobSpec, 'sharding'> {
+  key: JobKey;
+  state: JobState;
+  version: number;
+  sharding: Sharding | null;
+  handlerCapability: { contractId: string; maxRecovery: RecoveryMode; safeYield?: boolean } | null;
+}
+export interface Run extends Omit<JobSpec, 'sharding'> {
+  runId: string;
+  jobKey: JobKey;
+  definitionVersion: number;
+  version: number;
+  state: string;
+  trigger: string;
+  acceptedAt: string;
+  scheduledAt: string;
+  cancelRequestedAt: string | null;
+  sharding: Sharding | null;
+}
+export interface Shard {
+  workItemId: string;
+  runId: string;
+  state: string;
+  unresolvedExecution: boolean;
+  shard: { index: number; count: number; parameter: string | null } | null;
+}
+export interface Attempt {
+  attemptId: string;
+  workItemId: string;
+  attemptNumber: number;
+  workerId: string;
+  state: string;
+  claimedAt: string;
+  finishedAt: string | null;
+  detail: string | null;
+}
+export interface AuditRecord {
+  sequence?: number;
+  request: { operatorId: string; reason: string };
+  before: Job;
+  after: Job;
+  recordedAt?: string;
+}
+export interface CancellationRecord {
+  sequence: number;
+  request: { operatorId: string; reason: string };
+  before: Run;
+  after: Run;
+  recordedAt: string;
+}
+export type CommandKind = 'create' | 'edit' | 'trigger' | 'state' | 'cancel';
+/** 沿用旧页面schema1载荷，未知操作迁移后仍能重放原请求。 */
+export interface Command {
+  schema: 1;
+  kind: CommandKind;
+  application: string;
+  name: string;
+  runId: string | null;
+  label: string;
+  body: Record<string, unknown>;
+}
+export interface EditorTarget {
+  kind: CommandKind;
+  application: string;
+  job: Job | null;
+  run: Run | null;
+  nextState?: JobState;
+}

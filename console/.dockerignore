@@ -2,5 +2,11 @@
 !Dockerfile
 !nginx.conf.template
 !index.html
-!styles.css
-!app.js
+!package.json
+!package-lock.json
+!tsconfig.json
+!vite.config.mjs
+!src/
+!src/**
+!public/
+!public/**

@@ -5,51 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>天枢 · 任务控制台</title>
-  <link rel="stylesheet" href="styles.css">
-  <script type="module" src="app.js"></script>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 </head>
 <body>
-  <a class="skip-link" href="#workspace">跳到任务工作台</a>
-  <aside class="sidebar" aria-label="主导航">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">枢</span><span>天枢<small>WIND TIANSHU</small></span></div>
-    <div class="nav-item" aria-current="page">任务管理</div>
-    <p class="sidebar-note">定义任务，观察执行，<br>让每一次运行有迹可循。</p>
-    <span class="sidebar-foot">分布式任务调度</span>
-  </aside>
-  <main id="workspace" tabindex="-1">
-    <header class="page-header">
-      <div><h1>任务工作台</h1><p>查看运行结果，管理任务配置与执行。</p></div>
-      <span class="environment">内网管理</span>
-    </header>
-    <form id="scope-form" class="scope-bar">
-      <label for="application">应用标识</label>
-      <input id="application" name="application" autocomplete="off" placeholder="输入应用声明的标识" maxlength="256" required>
-      <button type="submit" class="primary" id="load-application">加载任务</button>
-      <span class="scope-hint">与业务应用声明保持一致</span>
-    </form>
-    <div id="notice" role="status" aria-live="polite" hidden></div>
-    <section id="pending-panel" class="pending-panel" aria-labelledby="pending-title" hidden></section>
-    <section class="section" aria-labelledby="jobs-title">
-      <div class="section-heading"><div><h2 id="jobs-title">任务列表</h2><p id="scope-label">请选择应用范围</p></div><div class="actions"><button type="button" data-action="refresh-jobs" id="refresh-jobs" disabled>刷新</button><button type="button" data-action="create" id="create-job" class="primary" disabled>创建任务</button></div></div>
-      <div id="jobs-content" class="empty">输入应用标识，加载已登记的任务。</div>
-      <div class="pagination"><button type="button" id="more-jobs" data-action="more-jobs" hidden>加载更多任务</button></div>
-    </section>
-    <section id="detail" class="section detail" aria-label="任务详情" hidden></section>
-    <footer class="page-footer">任务与运行状态来自调度服务。结果摘要不等于完整业务日志。</footer>
-  </main>
-  <dialog id="editor" aria-labelledby="editor-title">
-    <form id="editor-form">
-      <div class="dialog-heading"><h2 id="editor-title"></h2><button type="button" class="icon-button" id="close-editor" aria-label="关闭对话框">×</button></div>
-      <p id="editor-description" class="muted"></p>
-      <div id="editor-fields"></div>
-      <p id="editor-error" class="form-error" role="alert" hidden></p>
-      <section id="version-conflict" class="subsection" hidden aria-label="版本冲突核对">
-        <button type="button" id="reload-version">读取当前版本并核对</button>
-        <div id="version-comparison"></div>
-        <label class="checkbox-label"><input id="version-confirm" type="checkbox" disabled>已核对当前事实，确认使用保留的输入提交</label>
-      </section>
-      <div class="dialog-actions"><button type="button" id="cancel-editor">返回</button><button type="submit" id="submit-editor" class="primary">提交</button></div>
-    </form>
-  </dialog>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>

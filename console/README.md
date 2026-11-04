@@ -2,28 +2,46 @@
 
 面向可信内网的任务工作台，直接消费 Server 的 `/management/v1/`。浏览器不连接调度数据库，不承担执行授权、恢复或配置生效规则。
 
-本模块是 HTML、CSS 和浏览器 ES modules，独立交付，不加入 Maven reactor，也不需要前端依赖安装。当前提供应用范围下的任务列表、创建、配置修改、启停退役、手动触发、取消请求及运行／分片／尝试查询；同时可查配置、状态和取消操作记录。日志、历史重跑、人工核实与 Worker 管理视图尚未提供，结果摘要不能替代完整业务日志。
+本模块采用 React + TypeScript + Vite + Ant Design，独立开发、构建并输出静态资源，不加入 Maven reactor。状态使用 React 自带的 useState/useRef；不引入 MobX、路由库、查询框架或通用状态层。当前提供应用范围下的任务列表、创建、配置修改、启停退役、手动触发、取消请求及运行／分片／尝试查询；同时可查配置、状态和取消操作记录。日志、历史重跑、人工核实与 Worker 管理视图尚未提供，结果摘要不能替代完整业务日志。
 
 ## 本地启动
 
-先按根 README 初始化并启动 Server，再在仓库根目录运行已安装的 Node.js：
+先按根 README 初始化并启动 Server。使用 Node.js 20.19+ 或 22.12+（本机验证为20.20.2）及 npm，在仓库根目录执行：
 
 ```sh
-TIANSHU_SERVER_URL=http://127.0.0.1:8080 PORT=8090 node console/dev-server.mjs
+npm --prefix console ci
+TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev
 ```
 
-打开 `http://127.0.0.1:8090`，填写与 Worker 声明一致的应用标识。开发代理只监听回环地址，后端配置必须是 HTTP/HTTPS 根地址；它转发管理请求，不自动重试写入。应用列表与处理器目录尚无管理查询入口，所以目前由操作者填写真实标识，不提供虚构选项。创建后如需触发，业务 Worker 必须先声明相应处理器。
+打开 `http://127.0.0.1:8090`，填写与 Worker 声明一致的应用标识。Vite只监听回环地址；可用 `-- --port 8091` 指定端口。后端地址由服务端开发配置读取，必须是 HTTP/HTTPS 根地址，不编译为浏览器可配置的任意请求地址。请求通过同源代理转发，写入不自动重试。
+
+```sh
+npm --prefix console run typecheck
+npm --prefix console run build
+TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run preview
+```
+
+构建结果在 `console/dist/`，生产预览也默认使用8090端口。提交 `package-lock.json`，依赖安装以 `npm ci` 复现；不提交 node_modules 或 dist。应用列表与处理器目录尚无管理查询入口，所以目前由操作者填写真实标识。创建后如需触发，业务 Worker 必须先声明相应处理器。
+
+## 代码组织
+
+- `src/App.tsx`：单页任务工作台、查询选择、待确认命令及异步响应归属。
+- `src/JobEditor.tsx`：操作表单、草稿、二次确认和版本冲突核对。
+- `src/api.ts` 与 `src/types.ts`：既有管理协议的请求、错误、编码、类型及待确认请求存取。
+- `src/main.tsx` 与 `src/styles.css`：应用入口、Ant Design配置和工作台布局。
+
+没有独立前端领域层、Service/Repository包装或全局Store。组件只处理网页状态，调度规则仍由Server裁决。旧的原生DOM脚本和自写Node开发代理已经移除，仅保留Vite工程；原pending schema 1仍可读取并原样重试。
 
 ## 独立镜像
 
-构建上下文是本目录。镜像用 Nginx 提供静态资源和同源代理，Node 本地宿主不进入镜像：
+构建上下文是本目录。多阶段镜像先通过 npm ci、类型检查与Vite构建，再仅将 dist 复制到Nginx阶段；最终运行镜像不含Node或前端源码：
 
 ```sh
 docker build -t wind-tianshu-console:local console
 docker run --rm -p 8090:8080 -e TIANSHU_SERVER_URL=http://tianshu-server:8080 wind-tianshu-console:local
 ```
 
-`tianshu-server` 须能从容器网络解析。`TIANSHU_SERVER_URL` 必须为可信配置的根地址，不包含 URI 路径、查询、凭据、空白或 Nginx 指令字符。可通过构建参数 `NGINX_IMAGE` 使用已核验的基础镜像摘要。代理保留原请求的百分号编码，禁止自动切换上游重试命令。当前环境未提供 Docker/Nginx，镜像构建及该代理配置的实际容器运行尚未验证；本机浏览器验证使用 Node 同源代理。
+`tianshu-server` 须能从容器网络解析。`TIANSHU_SERVER_URL` 必须为可信配置的根地址，不包含 URI 路径、查询、凭据、空白或 Nginx 指令字符。可通过构建参数 `NODE_IMAGE`、`NGINX_IMAGE` 使用已核验的基础镜像摘要。代理保留原请求的百分号编码，禁止自动切换上游重试命令。当前环境未提供 Docker/Nginx，镜像构建及该代理配置的实际容器运行尚未验证；本机浏览器验证使用Vite生产预览及同源代理。Ant Design运行时注入样式，因此style-src允许内联样式；script-src仍仅允许同源脚本，不允许内联脚本或任意脚本执行。
 
 ## 操作语义
 
@@ -37,4 +55,6 @@ docker run --rm -p 8090:8080 -e TIANSHU_SERVER_URL=http://tianshu-server:8080 wi
 
 ## 验证范围
 
-浏览器验证使用 `tests` 中的 `ConsoleTestServer`：正式 Server 宿主、HTTP Worker、文件 Store 和业务 H2 表。页面无预置演示任务。覆盖创建、配置、触发与实际成功、取消、各层详情、审计、含空格游标、已提交但丢响应后的原请求重放，以及版本冲突核对。桌面 1440×1000 和窄屏 390×844 使用系统 Chrome/Playwright 验证；未宣称跨浏览器、读屏、生产部署或完整可访问性认证。
+浏览器验证使用 `tests` 中的 `ConsoleTestServer`：正式 Server 宿主、HTTP Worker、文件 Store 和业务 H2 表。页面无预置演示任务。覆盖创建、配置、触发与实际成功、取消、各层详情、审计、含空格游标、已提交但丢响应后的原请求重放，以及版本冲突核对。React迁移另验证旧pending v1恢复、应用/运行切换的迟到响应隔离、运行详情503后重试及标签面板关联。桌面 1440×1000 和窄屏 390×844 使用系统 Chrome/Playwright 验证；未宣称跨浏览器、读屏、生产部署或完整可访问性认证。
+
+当前依赖由锁文件固定：React19.3.1、Ant Design6.6.8、Vite8.3.5、TypeScript7.0.2。生产构建的单个JavaScript产物约633kB（gzip约205kB），Vite给出默认500kB分块提示；当前单页不为消除此提示增加拆包配置或动态加载层，后续根据真实页面增长再评估。构建成功不代表已完成容器部署。

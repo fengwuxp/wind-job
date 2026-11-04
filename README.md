@@ -114,7 +114,7 @@ SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP
 
 `console/` 已提供最小任务工作台，通过同源代理消费正式管理 API。可在网页创建和修改任务、触发、启停/退役、请求取消，以及逐层查看运行、分片、尝试和操作记录。普通内网 HTTP 支持安全随机请求身份；网络结果未知时保留原命令重试，版本冲突不会自动覆盖配置。
 
-从仓库根目录运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 PORT=8090 node console/dev-server.mjs`，访问 `http://127.0.0.1:8090`。这是本地回环代理；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。静态模块不加入Maven reactor，不新增前端框架依赖。
+Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能力，不引入MobX、路由或查询框架。从仓库根目录先运行 `npm --prefix console ci`，再运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev`，访问 `http://127.0.0.1:8090`。`npm --prefix console run build` 执行类型检查并产出dist静态资源；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。该前端工程不加入Maven reactor。
 
 当前尚无网页日志、历史重跑和人工核实入口，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
 
