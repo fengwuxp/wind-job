@@ -7,6 +7,7 @@ import com.wind.tianshu.client.http.HttpSchedulerClient;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.server.bootstrap.WindJobServerHost;
 import com.wind.tianshu.server.bootstrap.WindJobServerOptions;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
@@ -19,8 +20,12 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.beans.factory.NoUniqueBeanDefinitionException;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -51,11 +56,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -163,6 +172,86 @@ class WindJobStarterTests {
                 await(() -> server.get(JOBS + "/ordinary/runs/" + run).required("state").asString().equals("SUCCEEDED"));
                 assertEquals(1, server.get(JOBS).size());
             }
+        }
+    }
+
+    /** 自动装配回调接收 Handler 与 decoder 的原始原因和执行身份，远端仍只保存受控摘要。 */
+    @Test
+    void testDiagnosticBeanReceivesOriginalFailuresWithoutExposingRemoteDetails() throws Exception {
+        try (Server server = new Server(directory.resolve("scheduler"));
+             ConfigurableApplicationContext context = application(DiagnosticApplication.class, properties(server))) {
+            DiagnosticProbe probe = context.getBean(DiagnosticProbe.class);
+            JsonNode handlerAttempt = diagnosticJob(server, "handler-failure", "handler", "FAILED");
+            DiagnosticEvent handlerEvent = probe.events.poll(1, TimeUnit.SECONDS);
+            assertNotNull(handlerEvent, "Starter 应将执行失败交给应用诊断出口");
+            assertSame(probe.handlerFailure, handlerEvent.failure());
+            assertEquals("handler-failure", handlerEvent.context().jobKey().name());
+            assertEquals(APPLICATION, handlerEvent.context().jobKey().application());
+            assertEquals(handlerAttempt.required("attemptId").asString(), handlerEvent.context().attemptId());
+            assertEquals(handlerAttempt.required("workItemId").asString(), handlerEvent.context().shardRunId());
+            assertFalse(handlerAttempt.toString().contains("sensitive-handler"));
+            assertEquals(1, probe.handlerCalls.get());
+
+            JsonNode decoderAttempt = diagnosticJob(server, "decoder-failure", "decode", "FAILED");
+            DiagnosticEvent decoderEvent = probe.events.poll(1, TimeUnit.SECONDS);
+            assertNotNull(decoderEvent, "解码失败也应进入应用诊断出口");
+            assertSame(probe.decoderFailure, decoderEvent.failure());
+            assertEquals("decoder-failure", decoderEvent.context().jobKey().name());
+            assertEquals(decoderAttempt.required("attemptId").asString(), decoderEvent.context().attemptId());
+            assertFalse(decoderAttempt.toString().contains("sensitive-decoder"));
+            assertEquals(1, probe.handlerCalls.get(), "解码失败不得进入业务 Handler");
+        }
+    }
+
+    /** 诊断出口抛异常不能覆盖业务失败、泄漏原文或阻止同一实例处理后续任务。 */
+    @Test
+    void testDiagnosticFailureDoesNotChangeBusinessResultOrBlockLaterWork() throws Exception {
+        try (Server server = new Server(directory.resolve("scheduler"))) {
+            Map<String, Object> settings = properties(server);
+            settings.put("sample.observer-fails", "true");
+            try (ConfigurableApplicationContext context = application(DiagnosticApplication.class, settings)) {
+                DiagnosticProbe probe = context.getBean(DiagnosticProbe.class);
+                JsonNode failed = diagnosticJob(server, "failed", "handler", "FAILED");
+                DiagnosticEvent event = probe.events.poll(1, TimeUnit.SECONDS);
+                assertNotNull(event, "必须实际调用失败的诊断出口，不能以未调用制造通过");
+                assertSame(probe.handlerFailure, event.failure());
+                assertEquals("FAILED", failed.required("state").asString());
+                assertFalse(failed.toString().contains("sensitive-"));
+                assertEquals("SUCCEEDED", diagnosticJob(server, "later", "success", "SUCCEEDED").required("state").asString());
+                assertEquals(1, probe.successes.get());
+                assertEquals(2, probe.handlerCalls.get());
+                assertTrue(probe.events.isEmpty(), "成功任务不产生失败诊断");
+            }
+        }
+    }
+
+    /** 多个未指定优先级的诊断 Bean 明确拒绝启动，不静默丢弃或随机选择。 */
+    @Test
+    void testAmbiguousDiagnosticBeansFailBeforeNetworkDeclaration() throws Exception {
+        try (CountingServer server = new CountingServer()) {
+            RuntimeException failure = assertThrows(RuntimeException.class, () -> application(AmbiguousDiagnosticApplication.class,
+                    Map.of("wind.tianshu.server-uri", server.uri(), "spring.application.name", APPLICATION)));
+            Throwable cause = failure;
+            while (cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            assertInstanceOf(NoUniqueBeanDefinitionException.class, cause);
+            assertFalse(server.requested.await(250, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    /** 多候选遵从 Spring 的显式 Primary 选择，只有被选中的诊断出口消费真实异常。 */
+    @Test
+    void testPrimaryDiagnosticBeanReceivesFailure() throws Exception {
+        try (Server server = new Server(directory.resolve("scheduler"));
+             ConfigurableApplicationContext context = application(PrimaryDiagnosticApplication.class, properties(server))) {
+            DiagnosticProbe probe = context.getBean(DiagnosticProbe.class);
+            diagnosticJob(server, "primary", "handler", "FAILED");
+            DiagnosticEvent event = probe.events.poll(1, TimeUnit.SECONDS);
+            assertNotNull(event);
+            assertEquals("primary", event.observer());
+            assertSame(probe.handlerFailure, event.failure());
+            assertTrue(probe.events.isEmpty(), "其它候选不应收到广播");
         }
     }
 
@@ -325,6 +414,18 @@ class WindJobStarterTests {
         return MAPPER.createObjectNode().put("requestId", id).putNull("parameters");
     }
 
+    private static JsonNode diagnosticJob(Server server, String name, String input, String expectedState) throws Exception {
+        server.post(JOBS, definition(name, input, 1), 200);
+        String runId = server.post(JOBS + "/" + name + "/runs", trigger(name), 202).required("runId").asString();
+        String path = JOBS + "/" + name + "/runs/" + runId;
+        await(() -> expectedState.equals(server.get(path).required("state").asString()));
+        JsonNode shards = server.get(path + "/shards");
+        assertEquals(1, shards.size());
+        JsonNode attempts = server.get(path + "/shards/" + shards.get(0).required("workItemId").asString() + "/attempts");
+        assertEquals(1, attempts.size());
+        return attempts.get(0);
+    }
+
     private static void await(Condition condition) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
         while (!condition.test()) {
@@ -350,6 +451,87 @@ class WindJobStarterTests {
         HandlerBinding<String> simpleHandler() {
             return new HandlerBinding<>("scan", CAPABILITY, value -> value, (value, execution) -> execution.checkActive());
         }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class DiagnosticBindings {
+        @Bean
+        DiagnosticProbe diagnosticProbe() {
+            return new DiagnosticProbe();
+        }
+
+        @Bean
+        HandlerBinding<String> diagnosticHandler(DiagnosticProbe probe) {
+            return new HandlerBinding<>("scan", CAPABILITY, value -> {
+                if (value.equals("decode")) {
+                    throw probe.decoderFailure;
+                }
+                return value;
+            }, (value, execution) -> {
+                probe.handlerCalls.incrementAndGet();
+                if (!value.equals("success")) {
+                    throw probe.handlerFailure;
+                }
+                probe.successes.incrementAndGet();
+            });
+        }
+
+        @Bean
+        BiConsumer<String, String> unrelatedConsumer() {
+            return (left, right) -> { throw new IllegalStateException("不相关的泛型 Bean 不应被选中"); };
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    @Import(DiagnosticBindings.class)
+    static class DiagnosticApplication {
+        @Bean
+        BiConsumer<JobContext, Throwable> diagnosticObserver(DiagnosticProbe probe, Environment environment) {
+            boolean fails = environment.getProperty("sample.observer-fails", Boolean.class, false);
+            return (context, failure) -> {
+                probe.events.add(new DiagnosticEvent(context, failure, "default"));
+                if (fails) {
+                    throw new IllegalStateException("sensitive-observer");
+                }
+            };
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    @Import(DiagnosticBindings.class)
+    static class AmbiguousDiagnosticApplication {
+        @Bean
+        BiConsumer<JobContext, Throwable> firstDiagnosticObserver(DiagnosticProbe probe) {
+            return (context, failure) -> probe.events.add(new DiagnosticEvent(context, failure, "first"));
+        }
+
+        @Bean
+        BiConsumer<JobContext, Throwable> secondDiagnosticObserver(DiagnosticProbe probe) {
+            return (context, failure) -> probe.events.add(new DiagnosticEvent(context, failure, "second"));
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    static class PrimaryDiagnosticApplication extends AmbiguousDiagnosticApplication {
+        @Bean
+        @Primary
+        BiConsumer<JobContext, Throwable> primaryDiagnosticObserver(DiagnosticProbe probe) {
+            return (context, failure) -> probe.events.add(new DiagnosticEvent(context, failure, "primary"));
+        }
+    }
+
+    private record DiagnosticEvent(JobContext context, Throwable failure, String observer) {
+    }
+
+    static final class DiagnosticProbe {
+        final IllegalStateException handlerFailure = new IllegalStateException("sensitive-handler");
+        final IllegalArgumentException decoderFailure = new IllegalArgumentException("sensitive-decoder");
+        final BlockingQueue<DiagnosticEvent> events = new LinkedBlockingQueue<>();
+        final AtomicInteger handlerCalls = new AtomicInteger();
+        final AtomicInteger successes = new AtomicInteger();
     }
 
     @SpringBootConfiguration

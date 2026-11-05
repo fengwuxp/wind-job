@@ -864,23 +864,22 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
                 facts.insertReceipt("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
                 return result;
             }
-            requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
             JobWorkItemState next;
             boolean unresolved = work.unresolvedExecution();
             Instant availableAt = work.availableAt();
             switch (request.action()) {
-                case CONFIRM_SUCCEEDED -> {
-                    next = JobWorkItemState.SUCCEEDED;
-                }
-                case CONFIRM_FAILED -> {
-                    next = JobWorkItemState.FAILED;
-                }
+                case CONFIRM_SUCCEEDED, CONFIRM_FAILED -> next = ExecutionTransitions.afterBusinessConfirmation(
+                        run, work, request, recentResolutions(work));
                 case RETRY -> {
+                    requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
                     requireRetryBudget(run, work);
                     next = JobWorkItemState.READY;
                     availableAt = database.now().plus(run.executionPolicy().retryDelay());
                 }
-                case ABANDON -> next = JobWorkItemState.ABANDONED;
+                case ABANDON -> {
+                    requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
+                    next = JobWorkItemState.ABANDONED;
+                }
                 case CONFIRM_EXECUTION_SAFE -> throw new IllegalStateException("执行风险核实已单独处理");
                 default -> throw new IllegalArgumentException("不支持的处置动作");
             }
@@ -888,6 +887,14 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
             facts.insertReceipt("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
             return result;
         });
+    }
+
+    private List<WorkItemResolution> recentResolutions(JobWorkItem work) {
+        if (work.state() != JobWorkItemState.UNKNOWN) {
+            return List.of();
+        }
+        return List.copyOf(facts.jdbc.query("SELECT receipt FROM t_tianshu_request WHERE operation='resolution' AND target_key=? ORDER BY result_version DESC LIMIT 2",
+                (rs, row) -> facts.read(rs.getString(1), WorkItemResolution.class), identity(work.workItemId(), 1024)));
     }
 
     @Override

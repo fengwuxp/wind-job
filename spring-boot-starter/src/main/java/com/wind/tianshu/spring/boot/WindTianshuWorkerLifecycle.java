@@ -5,6 +5,7 @@ import com.wind.tianshu.client.WindJobWorker;
 import com.wind.tianshu.client.http.HttpSchedulerClient;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
+import com.wind.tianshu.model.JobContext;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -23,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 
 /**
  * 单个 Spring 上下文中的 Worker 资源所有者，启动时声明处理器，不创建服务端任务。
@@ -44,6 +46,8 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
     private final URI endpoint;
 
     private final List<HandlerBinding<?>> bindings;
+
+    private final @Nullable BiConsumer<JobContext, Throwable> failureObserver;
 
     private final Object monitor = new Object();
 
@@ -70,9 +74,24 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
      */
     public WindTianshuWorkerLifecycle(WindTianshuProperties properties, @Nullable String application,
                                       List<HandlerBinding<?>> bindings) {
+        this(properties, application, bindings, null);
+    }
+
+    /**
+     * 使用应用提供的本地诊断出口；缺省保留 Worker 只记录执行身份与异常类型的行为。
+     *
+     * @param properties 已绑定的属性，不支持运行中修改
+     * @param application 配置或 spring.application.name 提供的应用声明
+     * @param bindings 本地绑定，标识不能重复
+     * @param failureObserver 可选诊断回调，接收执行身份及原始异常；宿主负责脱敏、访问和保留策略。
+     *                        回调同步且可能并发，必须快速有界；RuntimeException 不改变业务结果
+     */
+    public WindTianshuWorkerLifecycle(WindTianshuProperties properties, @Nullable String application,
+                                      List<HandlerBinding<?>> bindings, @Nullable BiConsumer<JobContext, Throwable> failureObserver) {
         this.properties = properties;
         this.application = application(application);
         this.endpoint = endpoint(properties.serverUri());
+        this.failureObserver = failureObserver;
         if (properties.capacity() < 1 || properties.capacity() > 128) {
             throw new IllegalArgumentException("Worker 容量必须在 1 至 128 之间");
         }
@@ -111,8 +130,13 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
             startAttempted = true;
             HttpSchedulerClient transport = new HttpSchedulerClient(endpoint, application, properties.requestTimeout());
             try {
-                created = new WindJobWorker(transport, application, transport.workerId(), bindings, properties.capacity(),
-                        properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval());
+                if (failureObserver == null) {
+                    created = new WindJobWorker(transport, application, transport.workerId(), bindings, properties.capacity(),
+                            properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval());
+                } else {
+                    created = new WindJobWorker(transport, application, transport.workerId(), bindings, properties.capacity(),
+                            properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval(), failureObserver);
+                }
             } catch (RuntimeException | Error failure) {
                 transport.close();
                 startupFinished.countDown();

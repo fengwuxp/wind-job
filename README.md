@@ -51,6 +51,10 @@ wind:
 
 默认enabled=true，但只有存在HandlerBinding Bean才启动；enabled=false或无绑定时不创建Worker运行资源、不联系Server。应用自行提供WindJobWorker或WindTianshuWorkerLifecycle Bean时自动配置退让，资源管理由应用承担。有效绑定激活后，缺地址/应用、非法配置、重复handlerKey或能力声明失败会使上下文启动失败并清理自有资源，不静默把任务当成已接入。
 
+需要本地诊断时，可声明一个 `BiConsumer<JobContext, Throwable>` Bean；Starter将其接入Worker已有失败回调，覆盖Handler及输入解码失败。Bean方法应保留完整泛型类型，多个候选遵从Spring的`@Primary`选择；无法唯一选择时在联系Server前启动失败。没有Bean仍只记录执行身份和异常类型。回调同步且可能并发，必须快速有界，由应用负责原始原因的脱敏、访问和保存；回调的RuntimeException不改变业务结果，远端仍只保存受控摘要。可编译示例与异常反例见上述测试的DiagnosticApplication；无需接管Worker生命周期或引入日志平台。
+
+原有WindTianshuWorkerLifecycle三参构造器保留，新增可选回调重载。自动配置Bean工厂方法增加ObjectProvider参数，直接调用该方法的外部源码需调整并重编译；通常的Spring自动发现接入不受影响。
+
 应用声明优先取wind.tianshu.application，未设置才使用spring.application.name；需为1—256个可见ASCII字符且不含空白，以匹配现有Worker HTTP头。每个新上下文创建新的HTTP Client及workerId。Starter仅声明处理器并领取任务，不创建、更新或覆盖Server管理配置。
 
 | 可选属性（前缀wind.tianshu） | 默认值 | 作用 |
@@ -215,6 +219,10 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 正式分片在本轮无法继续时将未确认结果收为 `UNKNOWN`，保留历史尝试和风险；NONE/AFTER_FAILURE 不重试当前未知，INCLUDING_UNCONFIRMED 仍在预算和期限内恢复同一 Run。当前轮包含待领取、执行及重试等待，未收尾或有未回收授权时不重入。Run 完整收尾后可开始下一周期；未知不等于业务失败或旧线程已退出，业务幂等和业务日期依赖仍由应用保护，不承诺外部副作用恰好一次。
 
 这是默认行为变化，无新能力字段或 HTTP 报文字段。升级前依赖“未知后必须人工放行”的应用须先明确暂停/排空和业务恢复安排，不能直接沿用原安全假设。存量 BLOCKED 不自动转终态，仍需人工处置并收尾；旧任意工作（Run.sharding 为 null）保持原恢复和风险阻断，即使当前定义已改为固定分片也不追认历史迁移。`CONFIRM_EXECUTION_SAFE` 仍可补核实历史，但不改写终态或 Attempt；已收尾正式 Run 不以它作为下一周期的必经条件。可运行 [NextCycleSchedulingTests](tests/src/test/java/com/wind/tianshu/NextCycleSchedulingTests.java) 查看实际下一轮业务处理与兼容反例。
+
+正式UNKNOWN分片可通过Java管理入口 `resolveWorkItem` 后验确认成功或失败。提交当前工作版本、稳定请求身份、原因、依据引用和操作者；结果保存在 `queryWorkItemResolutions` 返回的 `request.action`，原工作仍为UNKNOWN，原Run/Attempt及风险标记不变。需要更改已确认结论时用新请求、当前版本和新的可追溯依据引用追加更正，历史全部保留；同一原请求重放返回原快照，不会覆盖最新结论。读取当前核实结果应按结果版本取最后一条成功/失败确认，不能把最后一条风险解除记录或 `result.state` 当作业务结论。
+
+`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前该能力只提供Java入口，管理HTTP/网页及历史重跑尚待后续实现。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
 
 **3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。Spring应用可使用上方Starter装配参数和生命周期，非Spring应用继续显式管理。
 

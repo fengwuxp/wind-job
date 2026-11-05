@@ -339,7 +339,11 @@ Run 在所有片都终结、且没有有效执行授权时收尾。目标汇总�
 
 人工恢复只对 BLOCKED 开放，并遵守本轮期限、取消和剩余预算；不能借人工操作重置预算。核实须分别说明业务结果与旧执行风险是否解除：确认业务目标成功不自动证明旧进程/下游操作已经退出。只有确认旧执行不会继续产生冲突副作用，或业务本身允许安全重叠，才解除相关安全阻断。旧人工 ABANDON 仍转 ABANDONED；核实记录描述历史，不作为所有正式后续周期的通用前提。
 
-目标上，已终结的 UNKNOWN 可通过 resolveShardRun 补充核实证据和处置记录，解除相应安全阻断；不重开原 Run，不把已关闭的历史终态改写为成功，也不改写旧 Attempt。查询同时展示当时的 UNKNOWN 与后续核实结论。需要再次执行时走新运行的 rerun，重新检查安全条件。这给“先结束处理，后核实旧执行”保留出口。
+正式分片UNKNOWN的后验核实沿现有resolveWorkItem/WorkItemResolution推进：CONFIRM_SUCCEEDED与CONFIRM_FAILED记录后来核实的业务结果，工作state仍为UNKNOWN，Run与Attempt不变，unresolvedExecution不因业务确认而清除。UNKNOWN表示本轮收尾时未确认的历史调度事实；查询后验业务结果须读取处置动作，不能从result.state判断核实失败，也不能让最后一条风险解除记录覆盖业务结论。只要求当前分片已UNKNOWN，无需等待兄弟分片结束；先解除风险再核实业务也成立。
+
+用户于2026-11-05确认允许带版本条件和新依据追加更正。新请求须匹配当前工作版本；更改最近业务核实结论时须使用不同的依据引用，引用应定位到可审计记录的版本或条目。框架只比较引用，不验证外部证据真实性。相同结论的新请求沿接受审计语义留记录；同一请求身份先完整重放，返回原工作快照与首次时间，不追加历史，也不让旧请求重放覆盖最新结论。每次新接受仅递增工作版本并同事务追加原格式处置回执，现有result.version分页保持。业务核实不授予重跑许可，不重开原Run，不修改旧Attempt；CONFIRM_EXECUTION_SAFE仍独立核实旧执行风险。
+
+两种Store共用core的窄业务确认规则，取时、版本条件、回执识别及保存留在原子边界。正式UNKNOWN后仅有业务确认和至多一次风险解除，因此读取最近两条处置即可找到最近业务结论；将来新增该终态的动作时须复核这个边界。旧BLOCKED业务确认仍按旧规则推进状态，人工RETRY与ABANDON的前置不扩到UNKNOWN。无新增模型字段、表或状态；HTTP/Console核实入口继续留待后续切片。
 
 2026-11-01 已确认并落实的默认语义是“当前轮互斥、历史结果保留”。正式固定分片不再继续本轮时，未确认结果均收为 UNKNOWN；NONE/AFTER_FAILURE 不补执行未知的当前轮，INCLUDING_UNCONFIRMED 在预算/期限允许时继续同轮恢复。回报、过期、取消、未开始重试释放及超限输入拒绝保持相同结果含义，未开始且无旧未知不会制造 UNKNOWN。所有片终态且没有 ACTIVE/GRANTED 授权记录时才关闭 Run，UNKNOWN 汇总优先，旧 ABANDONED 保留兼容。
 
@@ -349,11 +353,11 @@ Run 在所有片都终结、且没有有效执行授权时收尾。目标汇总�
 
 兼容边界：本轮不批量迁移存量 BLOCKED；它仍保持 OPEN，可通过已有有据处置后收尾。旧任意工作以其 Run.sharding 为 null 识别，保留旧状态与跨运行风险门禁，不能从当前定义或 workKey 追认转换。正式路径面对这种旧历史仍保守阻挡。已受理且尚未终结的正式执行，在后续回报/过期/停止时采用新规则，因此依赖旧人工阻断承诺的外部消费者需先明确暂停、排空与升级安排。没有新增模型字段，Worker HTTP v2 结构不变。
 
-CONFIRM_EXECUTION_SAFE 继续记录历史风险核实，不改变原终态、Attempt 或重开原 Run；它不再是已收尾正式轮次的必经放行条件。现有人工处置的 Java 历史查询已经补齐，业务结果补核实和历史重跑仍为后续能力。同轮重试预算与下一周期各自独立，业务级重试上限不能靠调度器的每轮 maxAttempts 推导。
+CONFIRM_EXECUTION_SAFE 继续记录历史风险核实，不改变原终态、Attempt 或重开原 Run；它不再是已收尾正式轮次的必经放行条件。现有人工处置的Java历史查询已经补齐，UNKNOWN业务后验核实本轮沿该契约实现；历史重跑仍为后续能力。同轮重试预算与下一周期各自独立，业务级重试上限不能靠调度器的每轮 maxAttempts 推导。
 
 处置查询复用 `WorkItemResolution(request, result, resolvedAt)`，由原私有回执提升为 core 事实类型；没有新增处置命令、状态或 before 快照。Store 将工作变化与处置记录同事务保存，Server 暴露 `queryWorkItemResolutions`。`result` 是首次提交时的工作快照，`resolvedAt` 是存储记录时间，不是业务完成时间；后续工作变化与请求重放均不覆盖它。按 `result.version` 升序排他分页，首屏 0，limit 为正；没有匹配记录返回空，非法分页为 STATE_CONFLICT，存储不可用抛错。查询不修改 Run、工作或 Attempt，当前 Java 管理宿主负责访问范围与操作人来源。
 
-兼容范围：旧 H2 回执的 request/result/resolvedAt JSON 字段及请求身份不变，可直接读取和重放，无批量数据迁移。新增抽象查询方法要求外部 SchedulerStore/WindJobScheduler 实现补齐并重新编译，不提供默认空结果来掩盖未实现。`WorkItemResolution` 随当前 JobWorkItem/resolveWorkItem 命名保留，正式 JobShardRun 整体迁移时一并核对消费者、历史格式和退役安排；不提前造第二套处置模型。人工处置的管理HTTP、控制台和业务结果补核实仍未实现；已有文件适配与最小任务HTTP不代表这些治理入口已交付。
+兼容范围：旧 H2 回执的 request/result/resolvedAt JSON 字段及请求身份不变，可直接读取和重放，无批量数据迁移。新增抽象查询方法要求外部 SchedulerStore/WindJobScheduler 实现补齐并重新编译，不提供默认空结果来掩盖未实现。`WorkItemResolution` 随当前 JobWorkItem/resolveWorkItem 命名保留，正式 JobShardRun 整体迁移时一并核对消费者、历史格式和退役安排；不提前造第二套处置模型。人工处置的管理HTTP和控制台仍未实现；已有文件适配与最小任务HTTP不代表这些治理入口已交付。
 
 本地让出请求本身不释放分片。Worker 回报的是“已经协作退出”这个事实，并在同一回报中携带本地让出原因；提供者在原子边界复核冻结能力、当前取消及截止事实：取消优先，允许重新READY时才记YIELDED；正常返回仍记成功；没有有效退出回报就按失联规则处理。业务必须能在安全边界退出并重新获取剩余工作。本轮只验证按已提交状态排除已处理行的数据流，不能据此把自动让出应用到所有普通任务。
 
@@ -637,6 +641,8 @@ WindTianshuWorkerLifecycle是Client和Worker唯一资源所有者，二者不分
 停止先调用Worker.shutdown，异步收尾只等待真实Worker退出；之后关闭Client、isRunning置false并完成Spring callback。超过shutdown-grace仅诊断未退出，保留唯一非daemon收尾等待任务，不假称业务已停止。同步stop/destroy在本地预算内等待后可报告UNAVAILABLE；Spring自身phase超时仍可能继续destroy其他Bean，destroy还可能额外等待一次本地grace。因此正常业务应在预算内完成、phase应覆盖grace，当前不保证超时后业务依赖仍可用；显式安全续做绑定的本地让出见第6.10节，不承诺强制退出。
 
 角色Loop验证：先不注册imports，真实SpringApplication虽启动但任务触发因未声明Handler返回409，形成发现红；注册后10例装配/业务/生命周期通过。一次子JVM握手失败源于继承的LOG_FORMAT=json无换行日志，测试仅隔离该进程日志格式，业务及自然退出断言未放宽。按日期分片处理H2业务记录、应用重启新身份与管理配置不覆盖、短任务关闭回报、启动失败与超时后迟到收尾均有实际行为证据。完整clean verify通过446个独立用例（core18、tests428），零失败/错误/跳过，重复报告不翻倍。独立审查、依赖树和打包资源核对通过；不把tests样本当成真实业务采用。
+
+Starter支持可选的 `BiConsumer<JobContext, Throwable>` Bean，将本地诊断接到已有Worker回调。使用ObjectProvider.getIfAvailable在创建生命周期前解析，遵从Spring泛型和Primary选择，歧义明确失败；无Bean沿用默认诊断。同步/并发、快速有界、原始原因脱敏与保存责任由宿主承担，回调RuntimeException不改变业务结果。旧Lifecycle三参构造兼容；自动配置工厂方法增加参数，手动直接调用的外部消费者需调整源码并重编译。该能力不等于日志持久设施或网页日志已完成。
 
 ### 6.10 本地关闭时的安全让出
 

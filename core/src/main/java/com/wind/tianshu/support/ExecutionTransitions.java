@@ -3,15 +3,19 @@ package com.wind.tianshu.support;
 import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.enums.WorkItemResolutionAction;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobWorkItem;
+import com.wind.tianshu.model.WorkItemResolution;
+import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import org.jspecify.annotations.NullMarked;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 
 /**
  * 根据冻结执行策略和持久事实计算工作状态；调用方须在原子提交边界内应用结果。
@@ -109,6 +113,48 @@ public final class ExecutionTransitions {
             return endUnconfirmed(run);
         }
         return JobWorkItemState.READY;
+    }
+
+    /**
+     * 计算人工业务确认后的调度状态；后验核实不等同旧执行风险解除，也不重开已结束的工作。
+     * 旧 BLOCKED 继续转换业务状态；正式 UNKNOWN 仅记录确认，保持历史调度终态。
+     *
+     * @param run 工作所属的运行快照
+     * @param work 原子边界内读取的工作事实
+     * @param request 成功或失败确认；身份、版本及非空依据由存储边界复核
+     * @param recentResolutions 同一工作按结果版本倒序的最近两条处置；旧 BLOCKED 可传空列表
+     * @return 工作后继状态，不包含版本增加或处置记录写入
+     * @throws SchedulerException 状态不允许确认，或更改结论却沿用最近确认的依据引用
+     */
+    public static JobWorkItemState afterBusinessConfirmation(JobRun run, JobWorkItem work, ResolveWorkItemRequest request,
+                                                             List<WorkItemResolution> recentResolutions) {
+        WorkItemResolutionAction action = request.action();
+        boolean confirmingSuccess = action == WorkItemResolutionAction.CONFIRM_SUCCEEDED;
+        if (!confirmingSuccess && action != WorkItemResolutionAction.CONFIRM_FAILED) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "仅支持成功或失败业务确认");
+        }
+        if (work.state() == JobWorkItemState.BLOCKED) {
+            return confirmingSuccess ? JobWorkItemState.SUCCEEDED : JobWorkItemState.FAILED;
+        }
+        boolean formalUnknown = run.sharding() != null && work.shard() != null && work.state() == JobWorkItemState.UNKNOWN;
+        if (!formalUnknown) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "仅允许待核实工作或正式未知分片确认业务结果");
+        }
+        // UNKNOWN 不再转为其它调度状态；风险解除至多接受一次，其余仅有业务确认。
+        // 因此若已有后验业务确认，它必定位于最近两条处置中；重放不追加记录。
+        for (WorkItemResolution previous : recentResolutions) {
+            WorkItemResolutionAction previousAction = previous.request().action();
+            boolean businessConfirmation = previousAction == WorkItemResolutionAction.CONFIRM_SUCCEEDED
+                    || previousAction == WorkItemResolutionAction.CONFIRM_FAILED;
+            if (!businessConfirmation || previous.result().state() != JobWorkItemState.UNKNOWN) {
+                continue;
+            }
+            if (previousAction != action && previous.request().evidence().equals(request.evidence())) {
+                throw new SchedulerException(SchedulerError.STATE_CONFLICT, "更改业务核实结论须提供新的依据引用");
+            }
+            break;
+        }
+        return JobWorkItemState.UNKNOWN;
     }
 
     /** 正式分片不再继续本轮时保留未知终态；旧任意工作保留原有人工阻断语义。 */

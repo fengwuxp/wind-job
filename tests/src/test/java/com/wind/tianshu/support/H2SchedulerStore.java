@@ -802,23 +802,22 @@ public final class H2SchedulerStore implements SchedulerStore {
                 insert("resolution", requestKey, new WorkItemResolution(request, result, clock.instant()));
                 return result;
             }
-            requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
             JobWorkItemState next;
             boolean unresolved = work.unresolvedExecution();
             Instant availableAt = work.availableAt();
             switch (request.action()) {
-                case CONFIRM_SUCCEEDED -> {
-                    next = JobWorkItemState.SUCCEEDED;
-                }
-                case CONFIRM_FAILED -> {
-                    next = JobWorkItemState.FAILED;
-                }
+                case CONFIRM_SUCCEEDED, CONFIRM_FAILED -> next = ExecutionTransitions.afterBusinessConfirmation(
+                        run, work, request, recentResolutions(work));
                 case RETRY -> {
+                    requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
                     requireRetryBudget(run, work);
                     next = JobWorkItemState.READY;
                     availableAt = clock.instant().plus(run.executionPolicy().retryDelay());
                 }
-                case ABANDON -> next = JobWorkItemState.ABANDONED;
+                case ABANDON -> {
+                    requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
+                    next = JobWorkItemState.ABANDONED;
+                }
                 case CONFIRM_EXECUTION_SAFE -> throw new IllegalStateException("执行风险核实已单独处理");
                 default -> throw new IllegalArgumentException("不支持的处置动作");
             }
@@ -826,6 +825,16 @@ public final class H2SchedulerStore implements SchedulerStore {
             insert("resolution", requestKey, new WorkItemResolution(request, result, clock.instant()));
             return result;
         });
+    }
+
+    private List<WorkItemResolution> recentResolutions(JobWorkItem work) {
+        if (work.state() != JobWorkItemState.UNKNOWN) {
+            return List.of();
+        }
+        return all("resolution", WorkItemResolution.class).stream()
+                .filter(resolution -> resolution.result().workItemId().equals(work.workItemId()))
+                .sorted(Comparator.comparingLong((WorkItemResolution resolution) -> resolution.result().version()).reversed())
+                .limit(2).toList();
     }
 
     @Override

@@ -2,8 +2,10 @@ package com.wind.tianshu.spring.boot;
 
 import com.wind.tianshu.client.HandlerBinding;
 import com.wind.tianshu.client.WindJobWorker;
+import com.wind.tianshu.model.JobContext;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -13,6 +15,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 
 import java.util.List;
+import java.util.function.BiConsumer;
 
 /**
  * 只装配本地声明的处理器及 Worker 生命周期，不启动 Server、不访问调度库、不创建或覆盖任务配置。
@@ -34,15 +37,17 @@ public class WindTianshuAutoConfiguration {
      * @param properties 本上下文绑定的配置
      * @param bindings 业务提供的本地处理器，不包含服务端任务定义
      * @param environment 仅用于读取应用声明的默认来源
+     * @param failureObservers 可选的本地诊断出口；多候选遵从 Spring 选择规则，无法唯一选择时明确失败
      * @return 单次启动并拥有通信与 Worker 资源的生命周期
      */
     @Bean
     public WindTianshuWorkerLifecycle windTianshuWorkerLifecycle(WindTianshuProperties properties,
-                                                                 List<HandlerBinding<?>> bindings, Environment environment) {
+                                                                 List<HandlerBinding<?>> bindings, Environment environment,
+                                                                 ObjectProvider<BiConsumer<JobContext, Throwable>> failureObservers) {
         String application = properties.application();
         if (application == null) {
             application = environment.getProperty("spring.application.name");
         }
-        return new WindTianshuWorkerLifecycle(properties, application, bindings);
+        return new WindTianshuWorkerLifecycle(properties, application, bindings, failureObservers.getIfAvailable());
     }
 }

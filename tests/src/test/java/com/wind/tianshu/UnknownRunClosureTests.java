@@ -250,6 +250,67 @@ class UnknownRunClosureTests extends AbstractJdbcTests {
         assertEquals(JobWorkItemState.BLOCKED, store.findWorkItem(assignment.context().workItemId()).state());
     }
 
+    /** 模拟适配同样保留原 UNKNOWN；风险核实交错时，改判须新依据且旧请求不能覆盖新结论。 */
+    @Test
+    void testBusinessConfirmationAndCorrectionPreserveUnknownHistory() {
+        var server = new WindJobServer(store, clock, LEASE);
+        var run = createRun(server, 1, null, 1, RecoveryMode.NONE);
+        var grant = claimStarted(server, "first");
+        server.report(new ReportExecutionRequest(grant.context().attemptId(), "worker", ExecutionOutcome.UNCONFIRMED, "结果未知"));
+        var closed = server.findRun(run.runId());
+        var original = store.findWorkItem(grant.context().shardRunId());
+        var attempt = store.findAttempt(grant.context().attemptId());
+        var first = new ResolveWorkItemRequest(original.workItemId(), original.version(), "success", WorkItemResolutionAction.CONFIRM_SUCCEEDED,
+                "核对业务记录", "case-1#v1", "operator");
+        var confirmed = server.resolveWorkItem(first);
+        var safe = server.resolveWorkItem(new ResolveWorkItemRequest(confirmed.workItemId(), confirmed.version(), "safe", WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE,
+                "隔离旧执行", "isolation-1", "operator"));
+        var rejected = new ResolveWorkItemRequest(safe.workItemId(), safe.version(), "bad-correction", WorkItemResolutionAction.CONFIRM_FAILED,
+                "重新核对", "case-1#v1", "operator");
+        assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class, () -> server.resolveWorkItem(rejected)).getError());
+        var correction = new ResolveWorkItemRequest(safe.workItemId(), safe.version(), "correction", WorkItemResolutionAction.CONFIRM_FAILED,
+                "发现新的业务依据", "case-1#v2", "operator");
+        var corrected = server.resolveWorkItem(correction);
+        assertEquals(JobWorkItemState.UNKNOWN, corrected.state());
+        assertFalse(corrected.unresolvedExecution());
+        assertEquals(original.version() + 3, corrected.version());
+        assertEquals(confirmed, server.resolveWorkItem(first));
+        assertEquals(corrected, peer.findWorkItem(original.workItemId()));
+        var lastPage = server.queryWorkItemResolutions(original.workItemId(), safe.version(), 1);
+        assertEquals(1, lastPage.size());
+        assertEquals(correction, lastPage.getFirst().request());
+        assertEquals(corrected, lastPage.getFirst().result());
+        assertEquals(3, server.queryWorkItemResolutions(original.workItemId(), 0, 10).size());
+        assertEquals(closed, server.findRun(run.runId()));
+        assertEquals(attempt, store.findAttempt(grant.context().attemptId()));
+    }
+
+    /** 回执插入失败时，后验核实及版本一并回滚；原请求在存储恢复后可以重新接受。 */
+    @Test
+    void testBusinessConfirmationRollbackPreservesOriginalUnknownFacts() {
+        var server = new WindJobServer(store, clock, LEASE);
+        var run = createRun(server, 1, null, 1, RecoveryMode.NONE);
+        var grant = claimStarted(server, "first");
+        server.report(new ReportExecutionRequest(grant.context().attemptId(), "worker", ExecutionOutcome.UNCONFIRMED, "结果未知"));
+        var closed = server.findRun(run.runId());
+        var original = store.findWorkItem(grant.context().shardRunId());
+        var request = new ResolveWorkItemRequest(original.workItemId(), original.version(), "confirm", WorkItemResolutionAction.CONFIRM_SUCCEEDED,
+                "核对业务记录", "case-1", "operator");
+        jdbc.execute("ALTER TABLE simulation_record ADD CONSTRAINT reject_business_resolution CHECK (record_kind <> 'resolution')");
+        try {
+            assertEquals(SchedulerError.UNAVAILABLE, assertThrows(SchedulerException.class, () -> server.resolveWorkItem(request)).getError());
+            assertEquals(original, peer.findWorkItem(original.workItemId()));
+            assertTrue(server.queryWorkItemResolutions(original.workItemId(), 0, 10).isEmpty());
+            assertEquals(closed, server.findRun(run.runId()));
+        } finally {
+            jdbc.execute("ALTER TABLE simulation_record DROP CONSTRAINT reject_business_resolution");
+        }
+        var confirmed = server.resolveWorkItem(request);
+        assertEquals(JobWorkItemState.UNKNOWN, confirmed.state());
+        assertEquals(original.version() + 1, confirmed.version());
+        assertEquals(1, server.queryWorkItemResolutions(original.workItemId(), 0, 10).size());
+    }
+
     private JobRun createRun(WindJobServer server, int attempts, Duration timeout, int shards, RecoveryMode mode) {
         declareTestHandler("scan");
         server.createJob(KEY, "scan", "input", new ExecutionPolicy(attempts, mode, Duration.ZERO, Duration.ofMinutes(1), timeout),

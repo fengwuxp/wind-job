@@ -9,12 +9,12 @@ package com.wind.tianshu.enums;
 public enum WorkItemResolutionAction {
 
     /**
-     * 依据可靠证据确认工作完成。
+     * 依据可靠证据确认工作完成；正式 UNKNOWN 追加后验确认而不改写历史调度终态。
      */
     CONFIRM_SUCCEEDED,
 
     /**
-     * 确认工作未完成且决定不再重试。
+     * 确认工作未完成且决定不再重试；正式 UNKNOWN 追加后验确认而不改写历史调度终态。
      */
     CONFIRM_FAILED,
 
