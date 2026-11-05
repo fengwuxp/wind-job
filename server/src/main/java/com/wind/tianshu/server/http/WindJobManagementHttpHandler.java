@@ -7,6 +7,7 @@ import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.MisfirePolicy;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.enums.WorkItemResolutionAction;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.JobKey;
@@ -17,6 +18,7 @@ import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.ChangeJobStateRequest;
+import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -149,8 +151,11 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         if (path.length == 6 && path[5].equals("cancellations")) {
             return cancellations(exchange, key, identity(path[4]), query);
         }
-        method(exchange, "GET");
         String runId = identity(path[4]);
+        if (path.length == 8 && path[7].equals("resolutions")) {
+            return resolutions(exchange, key, runId, identity(path[6]), query);
+        }
+        method(exchange, "GET");
         if (path.length == 5) {
             queryFields(query);
             return new Result(200, run(key, runId));
@@ -232,6 +237,29 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         int count = limit(query);
         run(key, runId);
         return new Result(200, scheduler.queryRunCancellations(runId, after, count));
+    }
+
+    private Result resolutions(HttpExchange exchange, JobKey key, String runId, String workItemId,
+                               Map<String, String> query) throws IOException {
+        method(exchange, "GET", "POST");
+        if (exchange.getRequestMethod().equals("POST")) {
+            queryFields(query);
+            JsonNode body = body(exchange);
+            fields(body, "expectedVersion", "requestId", "action", "reason", "evidence", "operatorId");
+            ResolveWorkItemRequest request = new ResolveWorkItemRequest(workItemId, longNumber(body, "expectedVersion"),
+                    identity(string(body, "requestId")), WorkItemResolutionAction.valueOf(string(body, "action")),
+                    string(body, "reason"), string(body, "evidence"), identity(string(body, "operatorId")));
+            // 父子归属不可变；状态、版本、依据和原请求重放仍由 Store 在原子边界裁决。
+            run(key, runId);
+            work(runId, workItemId);
+            return new Result(200, scheduler.resolveWorkItem(request));
+        }
+        queryFields(query, "afterVersion", "limit");
+        long after = historyCursor(query, "afterVersion");
+        int count = limit(query);
+        run(key, runId);
+        work(runId, workItemId);
+        return new Result(200, scheduler.queryWorkItemResolutions(workItemId, after, count));
     }
 
     private JobRun run(JobKey key, String runId) {
@@ -348,8 +376,8 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         }
         boolean runs = parts.length < 4 || parts[3].equals("runs");
         boolean shards = parts.length < 6 || parts[5].equals("shards");
-        boolean attempts = parts.length < 8 || parts[7].equals("attempts");
-        if (!runs || !shards || !attempts) {
+        boolean workDetails = parts.length < 8 || Set.of("attempts", "resolutions").contains(parts[7]);
+        if (!runs || !shards || !workDetails) {
             throw new HttpFailure(404, SchedulerError.NOT_FOUND);
         }
         return parts;

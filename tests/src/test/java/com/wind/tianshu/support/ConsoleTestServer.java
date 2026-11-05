@@ -4,6 +4,7 @@ import com.wind.tianshu.client.HandlerBinding;
 import com.wind.tianshu.client.WindJobWorker;
 import com.wind.tianshu.client.http.HttpSchedulerClient;
 import com.wind.tianshu.enums.RecoveryMode;
+import com.wind.tianshu.exception.WindJobFailureException;
 import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.server.bootstrap.WindJobServerHost;
@@ -23,7 +24,7 @@ import java.util.List;
 
 /**
  * 浏览器验收用的真实 Server/HTTP Worker 宿主；只使用测试临时目录，不生成任务或控制台假数据。
- * sample 处理器向业务表提交分片结果，slow 处理器等待控制台取消，用于验证受理与实际退出的区别。
+ * sample 提交分片结果，slow 等待取消，unknown 在业务写入后回报未知，供核实入口验证历史保持。
  *
  * @author wuxp
  * @since 2026-11-03
@@ -60,7 +61,12 @@ public final class ConsoleTestServer {
                     Thread.sleep(50);
                 }
             });
-            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow), 4,
+            HandlerBinding<String> unknown = new HandlerBinding<>("unknown", capability, value -> value, (input, execution) -> {
+                execution.checkActive();
+                business.update("INSERT INTO processed VALUES(?,?,?)", execution.context().runId(), execution.context().shardIndex(), input);
+                throw new WindJobFailureException(WindJobFailureException.Kind.UNCONFIRMED, "测试业务结果待外部核实");
+            });
+            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow, unknown), 4,
                     Duration.ofMillis(50), Duration.ofMillis(200), Duration.ofMillis(50));
             try {
                 worker.start();

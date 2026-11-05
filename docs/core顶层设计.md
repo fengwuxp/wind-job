@@ -343,7 +343,7 @@ Run 在所有片都终结、且没有有效执行授权时收尾。目标汇总�
 
 用户于2026-11-05确认允许带版本条件和新依据追加更正。新请求须匹配当前工作版本；更改最近业务核实结论时须使用不同的依据引用，引用应定位到可审计记录的版本或条目。框架只比较引用，不验证外部证据真实性。相同结论的新请求沿接受审计语义留记录；同一请求身份先完整重放，返回原工作快照与首次时间，不追加历史，也不让旧请求重放覆盖最新结论。每次新接受仅递增工作版本并同事务追加原格式处置回执，现有result.version分页保持。业务核实不授予重跑许可，不重开原Run，不修改旧Attempt；CONFIRM_EXECUTION_SAFE仍独立核实旧执行风险。
 
-两种Store共用core的窄业务确认规则，取时、版本条件、回执识别及保存留在原子边界。正式UNKNOWN后仅有业务确认和至多一次风险解除，因此读取最近两条处置即可找到最近业务结论；将来新增该终态的动作时须复核这个边界。旧BLOCKED业务确认仍按旧规则推进状态，人工RETRY与ABANDON的前置不扩到UNKNOWN。无新增模型字段、表或状态；HTTP/Console核实入口继续留待后续切片。
+两种Store共用core的窄业务确认规则，取时、版本条件、回执识别及保存留在原子边界。正式UNKNOWN后仅有业务确认和至多一次风险解除，因此读取最近两条处置即可找到最近业务结论；将来新增该终态的动作时须复核这个边界。旧BLOCKED业务确认仍按旧规则推进状态，人工RETRY与ABANDON的前置不扩到UNKNOWN。无新增模型字段、表或状态；HTTP/Console核实入口见第6.14节。
 
 2026-11-01 已确认并落实的默认语义是“当前轮互斥、历史结果保留”。正式固定分片不再继续本轮时，未确认结果均收为 UNKNOWN；NONE/AFTER_FAILURE 不补执行未知的当前轮，INCLUDING_UNCONFIRMED 在预算/期限允许时继续同轮恢复。回报、过期、取消、未开始重试释放及超限输入拒绝保持相同结果含义，未开始且无旧未知不会制造 UNKNOWN。所有片终态且没有 ACTIVE/GRANTED 授权记录时才关闭 Run，UNKNOWN 汇总优先，旧 ABANDONED 保留兼容。
 
@@ -357,7 +357,7 @@ CONFIRM_EXECUTION_SAFE 继续记录历史风险核实，不改变原终态、Att
 
 处置查询复用 `WorkItemResolution(request, result, resolvedAt)`，由原私有回执提升为 core 事实类型；没有新增处置命令、状态或 before 快照。Store 将工作变化与处置记录同事务保存，Server 暴露 `queryWorkItemResolutions`。`result` 是首次提交时的工作快照，`resolvedAt` 是存储记录时间，不是业务完成时间；后续工作变化与请求重放均不覆盖它。按 `result.version` 升序排他分页，首屏 0，limit 为正；没有匹配记录返回空，非法分页为 STATE_CONFLICT，存储不可用抛错。查询不修改 Run、工作或 Attempt，当前 Java 管理宿主负责访问范围与操作人来源。
 
-兼容范围：旧 H2 回执的 request/result/resolvedAt JSON 字段及请求身份不变，可直接读取和重放，无批量数据迁移。新增抽象查询方法要求外部 SchedulerStore/WindJobScheduler 实现补齐并重新编译，不提供默认空结果来掩盖未实现。`WorkItemResolution` 随当前 JobWorkItem/resolveWorkItem 命名保留，正式 JobShardRun 整体迁移时一并核对消费者、历史格式和退役安排；不提前造第二套处置模型。人工处置的管理HTTP和控制台仍未实现；已有文件适配与最小任务HTTP不代表这些治理入口已交付。
+兼容范围：旧 H2 回执的 request/result/resolvedAt JSON 字段及请求身份不变，可直接读取和重放，无批量数据迁移。新增抽象查询方法要求外部 SchedulerStore/WindJobScheduler 实现补齐并重新编译，不提供默认空结果来掩盖未实现。`WorkItemResolution` 随当前 JobWorkItem/resolveWorkItem 命名保留，正式 JobShardRun 整体迁移时一并核对消费者、历史格式和退役安排；不提前造第二套处置模型。人工处置已由管理HTTP与Console消费，沿现有请求和回执，不新增核心接口或模型；生产部署仍须独立验收。
 
 本地让出请求本身不释放分片。Worker 回报的是“已经协作退出”这个事实，并在同一回报中携带本地让出原因；提供者在原子边界复核冻结能力、当前取消及截止事实：取消优先，允许重新READY时才记YIELDED；正常返回仍记成功；没有有效退出回报就按失联规则处理。业务必须能在安全边界退出并重新获取剩余工作。本轮只验证按已提交状态排除已处理行的数据流，不能据此把自动让出应用到所有普通任务。
 
@@ -664,7 +664,7 @@ WorkerScalingTests使用一个正式文件Store和同JVM三个真实HTTP Worker�
 
 ### 6.11 Console 的首条真实管理链路
 
-消费者是可信内网的开发与运维人员。Console采用独立React/TypeScript/Vite/Ant Design工程，构建为静态资源，通过同源代理调用既有management/v1，不进入Maven reactor、不依赖调度数据库。当前覆盖应用范围、任务分页/创建/配置、手动触发、启停退役、取消请求、运行/分片/尝试与变更记录。任务/处理器标识由操作者填写，尚无目录查询时不生成假选项。日志、历史重跑、人工核实和远程实例治理继续列为后续需求；Worker只读观察见第6.13节。
+消费者是可信内网的开发与运维人员。Console采用独立React/TypeScript/Vite/Ant Design工程，构建为静态资源，通过同源代理调用既有management/v1，不进入Maven reactor、不依赖调度数据库。当前覆盖应用范围、任务分页/创建/配置、手动触发、启停退役、取消请求、运行/分片/尝试与变更记录。任务/处理器标识由操作者填写，尚无目录查询时不生成假选项。日志、历史重跑和远程实例治理继续列为后续需求，分片人工核实见第6.14节；Worker只读观察见第6.13节。
 
 浏览器只表达操作意图，202不得展示为业务已完成，暂停不代表已有运行终止。命令发送前保存当前标签页sessionStorage，未知结果保留原目标/请求身份/完整内容，刷新后只允许显式重试原请求；成功或明确拒绝才清除。该暂存含业务输入，关闭标签页后不可恢复，不是调度持久事实。409后保留输入，显式读取当前版本/配置供核对，经用户再次确认才建立新请求；不能更新旧未知请求版本。内网HTTP缺少randomUUID时使用getRandomValues安全随机回退，不依赖登录会话。
 
@@ -691,6 +691,16 @@ WorkerScalingTests使用一个正式文件Store和同JVM三个真实HTTP Worker�
 Console在任务列表后提供默认折叠的WorkerPanel，手动读取、刷新和续页，保持React本地状态，不增加轮询、目录、状态库或资源控制。展示最近上报阶段、占用/总容量、接收时刻、查询采样时刻，以及各实例的handlerKey、contractId、maxRecovery和safeYield；这是声明快照，不是权威处理器目录或创建配置的安全许可。上报年龄只由storeTime减observedAt计算；无法解析或时间倒退明确说明，既不借浏览器时钟计时，也不设定在线阈值。
 
 观察读取不刷新observedAt、不延长Attempt租约，不将DRAINING当退出、STOPPED当业务成功。各页是独立观察，分页不承诺全局快照。响应按当前应用及请求代次复核，切换应用丢弃旧响应；刷新或续页失败保留已有结果及错误，再次操作仍查询原应用。真实生命周期、分页和浏览器证据见当前任务计划，生产容器/多主机与历史清理不在本切片内。
+
+### 6.14 人工核实的管理HTTP与网页入口
+
+运维在运行下选择分片，单查工作当前版本后提交核实意图，或读取处置历史。GET/POST `/management/v1/applications/{application}/jobs/{name}/runs/{runId}/shards/{workItemId}/resolutions` 复用WindJobScheduler.resolveWorkItem/queryWorkItemResolutions；HTTP只校验输入与不可变父子归属，状态、预算、版本、依据和完整请求重放仍由Store原子裁决。默认不鉴权，操作者是声明身份。无新core模型/Store方法/schema。
+
+POST接受expectedVersion、requestId、action、reason、evidence、operatorId，返回200与首次提交的工作快照；它不表示新执行已开始或完成，旧回执不保证为当前事实。GET按afterVersion排他升序、首屏0、limit50/1—100返回原格式WorkItemResolution。读取与提交都核对应用/任务/Run/工作归属，不匹配404；非法格式400、状态/版本/依据409、存储不可用503。相同身份改内容不允许覆盖原记录。
+
+Console在原App/JobEditor内消费该能力，单片详情取得version，动作先明确选择再确认影响；SAFE独立入口，不能把风险解除当作成功确认。未知结果保留schema1 pending原目标、runId/workItemId及完整body，刷新后显式重放；旧命令仍可读。409保留草稿，重新读取该分片版本和风险后再次确认，新请求才能采用新版本。写后重新查询Run、分片及历史，不用原回执覆盖最新结论；切应用/Run/分片的迟到响应按代次隔离。
+
+历史按服务端游标分页，页面只称已加载记录中的最后业务确认，未加载完整时明确不能判断最新结论；风险记录不覆盖业务确认，各页也不构成全局快照。摘要和核实依据不是业务日志，重试旧BLOCKED工作也不是历史重跑。浏览器验证与部署证据分开记录于任务计划。
 
 ## 7. 管理、数据与扩展
 

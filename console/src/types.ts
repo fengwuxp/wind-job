@@ -56,6 +56,7 @@ export interface Shard {
   runId: string;
   state: string;
   unresolvedExecution: boolean;
+  version: number;
   shard: { index: number; count: number; parameter: string | null } | null;
 }
 export interface Attempt {
@@ -82,7 +83,13 @@ export interface CancellationRecord {
   after: Run;
   recordedAt: string;
 }
-export type CommandKind = 'create' | 'edit' | 'trigger' | 'state' | 'cancel';
+export type ResolutionAction = 'CONFIRM_SUCCEEDED' | 'CONFIRM_FAILED' | 'CONFIRM_EXECUTION_SAFE' | 'RETRY' | 'ABANDON';
+export interface ResolutionRecord {
+  request: { workItemId: string; expectedVersion: number; requestId: string; action: ResolutionAction; reason: string; evidence: string; operatorId: string };
+  result: Shard;
+  resolvedAt: string;
+}
+export type CommandKind = 'create' | 'edit' | 'trigger' | 'state' | 'cancel' | 'resolve';
 /** 沿用旧页面schema1载荷，未知操作迁移后仍能重放原请求。 */
 export interface Command {
   schema: 1;
@@ -90,6 +97,7 @@ export interface Command {
   application: string;
   name: string;
   runId: string | null;
+  workItemId?: string;
   label: string;
   body: Record<string, unknown>;
 }
@@ -99,4 +107,6 @@ export interface EditorTarget {
   job: Job | null;
   run: Run | null;
   nextState?: JobState;
+  shard?: Shard;
+  resolutionAction?: ResolutionAction;
 }

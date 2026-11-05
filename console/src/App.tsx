@@ -3,12 +3,12 @@ import type { ReactNode } from 'react';
 import { Alert, Button, Input, Tabs } from 'antd';
 import JobEditor from './JobEditor';
 import WorkerPanel from './WorkerPanel';
-import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, Run, Shard } from './types';
-import { api, ApiError, clearPending, commandEndpoint, errorMessage, jobPath, ownedJob, ownedRun, PAGE_SIZE, pageQuery, readPending, requireOwner, rootPath, safeVersion, savePending, segment } from './api';
+import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, ResolutionAction, ResolutionRecord, Run, Shard } from './types';
+import { api, ApiError, clearPending, commandEndpoint, errorMessage, jobPath, ownedJob, ownedRun, ownedShard, PAGE_SIZE, pageQuery, readPending, requireOwner, rootPath, safeVersion, savePending, segment, shardPath } from './api';
 
 type Tab = 'overview' | 'runs' | 'audit';
-type ListName = 'jobs' | 'runs' | 'shards' | 'attempts' | 'audit' | 'cancellations';
-type QueryName = ListName | 'job' | 'run';
+type ListName = 'jobs' | 'runs' | 'shards' | 'attempts' | 'audit' | 'cancellations' | 'resolutions';
+type QueryName = ListName | 'job' | 'run' | 'shard';
 interface View {
   application: string;
   jobs: Job[];
@@ -19,6 +19,8 @@ interface View {
   requestedRunId: string | null;
   shards: Shard[];
   shard: Shard | null;
+  requestedShardId: string | null;
+  resolutions: ResolutionRecord[] | null;
   attempts: Attempt[];
   audit: AuditRecord[];
   cancellations: CancellationRecord[] | null;
@@ -28,12 +30,16 @@ interface View {
   errors: Partial<Record<QueryName, string>>;
 }
 const initialView = (): View => ({ application: '', jobs: [], job: null, tab: 'overview', runs: [], run: null, requestedRunId: null,
-  shards: [], shard: null, attempts: [], audit: [], cancellations: null, auditType: 'configuration-changes', more: {}, loading: {}, errors: {} });
+  shards: [], shard: null, requestedShardId: null, resolutions: null, attempts: [], audit: [], cancellations: null, auditType: 'configuration-changes', more: {}, loading: {}, errors: {} });
 const labels: Record<string, [string, string]> = {
   ENABLED: ['已启用', 'green'], PAUSED: ['已暂停', 'amber'], RETIRED: ['已退役', ''], OPEN: ['处理中', 'blue'], SUCCEEDED: ['成功', 'green'],
   FAILED: ['失败', 'red'], CANCELLED: ['已取消', ''], UNKNOWN: ['结果未知', 'amber'], ABANDONED: ['已放弃', ''], READY: ['等待分配', 'blue'],
   CLAIMED: ['已分配', 'blue'], BLOCKED: ['待核实', 'amber'], GRANTED: ['等待开始许可', 'blue'], ACTIVE: ['执行授权中', 'blue'],
   REJECTED: ['未开始执行', ''], YIELDED: ['已让出', 'blue'], EXPIRED: ['授权过期', 'amber'], UNCONFIRMED: ['未确认', 'amber'],
+};
+const resolutionLabels: Record<ResolutionAction, string> = {
+  CONFIRM_SUCCEEDED: '确认业务成功', CONFIRM_FAILED: '确认业务失败', CONFIRM_EXECUTION_SAFE: '解除旧执行风险',
+  RETRY: '重试本工作', ABANDON: '放弃本工作',
 };
 const text = (value: unknown) => value == null ? '—' : String(value);
 const date = (value: string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
@@ -143,6 +149,14 @@ export default function App() {
     await loadList<Attempt>('attempts', `${jobPath(application, job.key.name)}/runs/${segment(run.runId)}/shards/${segment(shard.workItemId)}/attempts${pageQuery('afterAttemptNumber', append ? attempts.at(-1)?.attemptNumber : null)}`,
       item => item?.workItemId === shard.workItemId, rows => ({ attempts: append ? [...current.current.attempts, ...rows] : rows }));
   }
+  async function loadResolutions(append = false) {
+    const { application, job, run, shard, resolutions } = current.current;
+    if (!job || !run || !shard) return;
+    const path = shardPath(application, job.key.name, run.runId, shard.workItemId);
+    await loadList<ResolutionRecord>('resolutions', `${path}/resolutions${pageQuery('afterVersion', append ? resolutions?.at(-1)?.result.version : null)}`,
+      item => item?.request?.workItemId === shard.workItemId && ownedShard(item?.result, run.runId, shard.workItemId),
+      rows => ({ resolutions: append ? [...(current.current.resolutions ?? []), ...rows] : rows }));
+  }
   async function loadAudit(append = false) {
     const { application, job, audit, auditType } = current.current;
     if (!job) return;
@@ -159,7 +173,7 @@ export default function App() {
   }
   async function selectJob(name: string, refresh = false) {
     invalidate();
-    if (!refresh) update({ job: null, run: null, requestedRunId: null, shard: null, runs: [], shards: [], attempts: [], audit: [], cancellations: null, more: {}, tab: 'overview' });
+    if (!refresh) update({ job: null, run: null, requestedRunId: null, shard: null, requestedShardId: null, resolutions: null, runs: [], shards: [], attempts: [], audit: [], cancellations: null, more: {}, tab: 'overview' });
     const application = current.current.application;
     const isCurrent = beginQuery('job');
     try {
@@ -179,7 +193,7 @@ export default function App() {
     const { application, job } = current.current;
     if (!job) return;
     invalidate();
-    update({ run: null, requestedRunId: id, shard: null, shards: [], attempts: [], cancellations: null, more: { ...current.current.more, shards: false, attempts: false } });
+    update({ run: null, requestedRunId: id, shard: null, requestedShardId: null, resolutions: null, shards: [], attempts: [], cancellations: null, more: { ...current.current.more, shards: false, attempts: false, resolutions: false } });
     const isCurrent = beginQuery('run');
     try {
       const run = await api<Run>(`${jobPath(application, job.key.name)}/runs/${segment(id)}`);
@@ -187,6 +201,7 @@ export default function App() {
       requireOwner(ownedRun(run, application, job.key.name, id));
       update({ run, runs: current.current.runs.map(item => item.runId === id ? run : item) });
       await loadShards();
+      if (isCurrent()) return epoch.current;
     } catch (failure) {
       if (isCurrent()) { update({ errors: { ...current.current.errors, run: errorMessage(failure) } }); showFailure(failure); }
     } finally {
@@ -194,27 +209,40 @@ export default function App() {
     }
   }
   async function selectShard(id: string) {
-    const shard = current.current.shards.find(item => item.workItemId === id);
-    requireOwner(Boolean(shard && shard.runId === current.current.run?.runId));
+    const { application, job, run } = current.current;
+    if (!job || !run) return;
     invalidate();
-    update({ shard: shard!, attempts: [], more: { ...current.current.more, attempts: false } });
-    await loadAttempts();
+    update({ shard: null, requestedShardId: id, attempts: [], resolutions: null,
+      more: { ...current.current.more, attempts: false, resolutions: false } });
+    const isCurrent = beginQuery('shard');
+    try {
+      const shard = await api<Shard>(shardPath(application, job.key.name, run.runId, id));
+      if (!isCurrent()) return;
+      requireOwner(ownedShard(shard, run.runId, id));
+      update({ shard, shards: current.current.shards.map(item => item.workItemId === id ? shard : item) });
+      await Promise.all([loadAttempts(), loadResolutions()]);
+    } catch (failure) {
+      if (isCurrent()) { update({ errors: { ...current.current.errors, shard: errorMessage(failure) } }); showFailure(failure); }
+    } finally {
+      if (isCurrent()) update({ loading: { ...current.current.loading, shard: false } });
+    }
   }
   function closeEditor() {
     if (inFlight.current) return;
     setEditor(null);
     requestAnimationFrame(() => { if (opener.current?.isConnected) opener.current.focus(); });
   }
-  function openEditor(kind: EditorTarget['kind'], nextState?: JobState) {
+  function openEditor(kind: EditorTarget['kind'], nextState?: JobState, resolutionAction?: ResolutionAction) {
     if (blocked) return;
-    const { application, job, run } = current.current;
+    const { application, job, run, shard } = current.current;
     if (kind !== 'create' && !job) return;
     try {
       if (kind === 'edit' || kind === 'state') safeVersion(job!.version);
       if (kind === 'cancel') { if (!run) return; safeVersion(run.version); }
+      if (kind === 'resolve') { if (!run || !shard) return; safeVersion(shard.version); }
       if (kind === 'edit' && !job?.sharding) throw new Error('旧协议任务不能在此转换分片，请使用原管理入口。');
       opener.current = document.activeElement as HTMLElement;
-      setEditor({ kind, application, job, run, nextState });
+      setEditor({ kind, application, job, run, nextState, shard: shard ?? undefined, resolutionAction });
     } catch (failure) { showFailure(failure); }
   }
 
@@ -226,12 +254,14 @@ export default function App() {
     setStorage({ pending: command, invalid: false });
     inFlight.current = true; setWriting(true);
     const writeScope = invalidate();
-    let result: Job | Run;
+    let result: Job | Run | Shard;
     try {
-      result = await api<Job | Run>(commandEndpoint(command), command.kind === 'edit' ? 'PUT' : 'POST', command.body);
-      const belongs = command.kind === 'trigger' || command.kind === 'cancel'
-        ? ownedRun(result as Run, command.application, command.name, command.kind === 'cancel' ? command.runId! : undefined)
-        : ownedJob(result as Job, command.application, command.name);
+      result = await api<Job | Run | Shard>(commandEndpoint(command), command.kind === 'edit' ? 'PUT' : 'POST', command.body);
+      let belongs: boolean;
+      if (command.kind === 'resolve') belongs = ownedShard(result as Shard, command.runId!, command.workItemId!);
+      else if (command.kind === 'trigger' || command.kind === 'cancel') {
+        belongs = ownedRun(result as Run, command.application, command.name, command.kind === 'cancel' ? command.runId! : undefined);
+      } else belongs = ownedJob(result as Job, command.application, command.name);
       if (!belongs) throw new ApiError('操作响应与原目标不一致。', undefined, undefined, true);
       try { clearPending(); }
       catch { throw new ApiError('操作已返回，但本地待确认记录无法清除。', undefined, undefined, true); }
@@ -247,8 +277,11 @@ export default function App() {
       throw failure;
     }
     inFlight.current = false; setWriting(false); setEditor(null);
-    setNotice({ type: 'success', message: command.kind === 'trigger' ? `已受理运行 ${(result as Run).runId}，请查看并刷新执行结果。`
-      : command.kind === 'cancel' ? '取消请求已受理，业务仍需协作退出；请刷新本轮结果。' : '操作已受理。当前事实以刷新后的查询结果为准。' });
+    let message = '操作已受理。当前事实以刷新后的查询结果为准。';
+    if (command.kind === 'trigger') message = `已受理运行 ${(result as Run).runId}，请查看并刷新执行结果。`;
+    else if (command.kind === 'cancel') message = '取消请求已受理，业务仍需协作退出；请刷新本轮结果。';
+    else if (command.kind === 'resolve') message = '处置已记录，请核对刷新后的调度状态、执行风险和核实历史；受理不代表新的执行已经完成。';
+    setNotice({ type: 'success', message });
     // 写入已完成；后续读取失败不能把命令重新标记成未知，也不能导航到新的用户选择中。
     if (epoch.current !== writeScope) return;
     if (current.current.application !== command.application) {
@@ -259,10 +292,11 @@ export default function App() {
       if (epoch.current !== writeScope) return;
       const selectedEpoch = await selectJob(command.name);
       if (selectedEpoch === undefined || epoch.current !== selectedEpoch) return;
-      if (command.kind === 'trigger' || command.kind === 'cancel') {
+      if (command.kind === 'trigger' || command.kind === 'cancel' || command.kind === 'resolve') {
         update({ tab: 'runs' }); await loadRuns();
         if (epoch.current !== selectedEpoch) return;
-        await selectRun(command.kind === 'trigger' ? (result as Run).runId : command.runId!);
+        const runEpoch = await selectRun(command.kind === 'trigger' ? (result as Run).runId : command.runId!);
+        if (command.kind === 'resolve' && runEpoch !== undefined && epoch.current === runEpoch) await selectShard(command.workItemId!);
       }
     } catch (failure) { if (current.current.application === command.application) showFailure(failure); }
   }
@@ -282,6 +316,10 @@ export default function App() {
   const job = view.job;
   const run = view.run;
   const shard = view.shard;
+  let lastBusinessConfirmation: ResolutionRecord | undefined;
+  for (const item of view.resolutions ?? []) {
+    if (item.request.action === 'CONFIRM_SUCCEEDED' || item.request.action === 'CONFIRM_FAILED') lastBusinessConfirmation = item;
+  }
   return <>
     <a className="skip-link" href="#workspace">跳到任务工作台</a>
     <aside className="sidebar" aria-label="主导航"><div className="brand"><span className="brand-mark" aria-hidden="true">枢</span><span>天枢<small>WIND TIANSHU</small></span></div>
@@ -298,7 +336,7 @@ export default function App() {
       {notice && <Alert id="notice" type={notice.type} showIcon description={notice.message} role="status" />}
       {(storage.pending || storage.invalid) && <section id="pending-panel" className="pending-panel" aria-labelledby="pending-title">
         {storage.invalid ? <><h2 id="pending-title">保留的请求无法读取</h2><p>未自动发送该记录。请先在管理端核对之前的操作结果；清除本地记录不会撤销服务端操作。</p><Button data-action="clear-invalid" onClick={() => invoke(() => { clearPending(); setStorage({ pending: null, invalid: false }); })}>已核对，清除无效本地记录</Button></>
-          : <><h2 id="pending-title">{writing ? '正在提交' : '操作结果待确认'}</h2><p>{storage.pending!.label} · {storage.pending!.application} / {storage.pending!.name}</p><p className="mono">请求标识：{String(storage.pending!.body.requestId ?? `任务名 ${storage.pending!.name}`)}</p><p>结果未知时不会发起新操作。重试会发送原目标、原参数和原请求身份；保留内容仅存于当前浏览器标签页会话。</p><Button type="primary" data-action="retry-pending" disabled={writing} onClick={() => { void send(storage.pending!).catch(() => {}); }}>{writing ? '提交中…' : '重试原请求'}</Button></>}
+          : <><h2 id="pending-title">{writing ? '正在提交' : '操作结果待确认'}</h2><p>{storage.pending!.label} · {storage.pending!.application} / {storage.pending!.name}</p><p className="mono">{storage.pending!.kind === 'resolve' && <>运行：{storage.pending!.runId}<br />分片：{storage.pending!.workItemId}<br /></>}请求标识：{String(storage.pending!.body.requestId ?? `任务名 ${storage.pending!.name}`)}</p><p>结果未知时不会发起新操作。重试会发送原目标、原参数和原请求身份；保留内容仅存于当前浏览器标签页会话。</p><Button type="primary" data-action="retry-pending" disabled={writing} onClick={() => { void send(storage.pending!).catch(() => {}); }}>{writing ? '提交中…' : '重试原请求'}</Button></>}
       </section>}
       <section className="section" aria-labelledby="jobs-title">
         <div className="section-heading"><div><h2 id="jobs-title">任务列表</h2><p id="scope-label">{view.application ? `应用：${view.application} · 按任务名称分页` : '请选择应用范围'}</p></div>
@@ -333,7 +371,31 @@ export default function App() {
               <div className="subsection"><div className="subheading"><h3>分片明细</h3><Button data-action="refresh-shards" onClick={() => invoke(() => loadShards())}>刷新分片</Button></div>{feedback('shards', () => loadShards())}
                 {view.shards.length ? <Grid headers={['逻辑片', '分片标识', '状态', '未确认执行']}>{view.shards.map(item => <tr key={item.workItemId} className={shard?.workItemId === item.workItemId ? 'selected' : undefined}><td>{item.shard?.index ?? '旧协议'}</td><td><Button type="link" className="link mono" data-action="select-shard" data-id={item.workItemId} onClick={() => invoke(() => selectShard(item.workItemId))}>{item.workItemId}</Button></td><td><Status value={item.state} /></td><td>{item.unresolvedExecution ? '有待核实事实' : '无'}</td></tr>)}</Grid> : <p className="muted">当前没有已加载的分片。</p>}
                 {more('shards', () => loadShards(true))}
+                {feedback('shard', () => { if (view.requestedShardId) return selectShard(view.requestedShardId); })}
                 {shard && <div className="subsection"><div className="subheading"><h3>执行尝试 · 片 {shard.shard?.index ?? '旧协议'}</h3><Button data-action="refresh-attempts" onClick={() => invoke(() => loadAttempts())}>刷新尝试</Button></div><p className="help">授权时间不等于业务开始时间；摘要不包含完整业务日志。</p>{feedback('attempts', () => loadAttempts())}
+                  <section id="resolution-panel" className="resolution-panel" aria-labelledby="resolution-title">
+                    <div className="subheading"><h3 id="resolution-title">核实与处置</h3><div className="actions">
+                      <Button data-action="refresh-shard" onClick={() => invoke(() => selectShard(shard.workItemId))}>刷新分片与记录</Button>
+                      {['UNKNOWN', 'BLOCKED'].includes(shard.state) && <Button data-action="resolve-shard" danger disabled={blocked || view.loading.shard} onClick={() => openEditor('resolve')}>核实业务结果{shard.state === 'BLOCKED' ? ' / 处置' : ' / 更正'}</Button>}
+                      {shard.unresolvedExecution && shard.state !== 'CLAIMED' && <Button data-action="confirm-execution-safe" danger disabled={blocked || view.loading.shard} onClick={() => openEditor('resolve', undefined, 'CONFIRM_EXECUTION_SAFE')}>解除旧执行风险</Button>}
+                    </div></div>
+                    <Facts entries={[
+                      ['调度状态', <Status value={shard.state} />], ['工作版本', number(shard.version)], ['旧执行风险', shard.unresolvedExecution ? '仍需核实' : '无未核实风险'],
+                    ]} />
+                    <p className="help">业务确认与旧执行风险分别记录。UNKNOWN 保留本轮结束调度时的未知事实；后验确认不改写运行和执行尝试，也不自动重跑。</p>
+                    <div className="subheading"><h3>核实历史</h3><Button data-action="refresh-resolutions" disabled={view.loading.resolutions} onClick={() => invoke(() => loadResolutions())}>刷新核实历史</Button></div>
+                    {feedback('resolutions', () => loadResolutions())}
+                    {view.resolutions !== null && <p id="resolution-summary" className="help">已加载记录中的最后业务确认：{lastBusinessConfirmation ? resolutionLabels[lastBusinessConfirmation.request.action] : '未发现业务确认'}。{view.more.resolutions ? '仍有后续记录，不能据此判断最新结论，请继续加载。' : '已到本次分页末尾；各页读取不构成全局快照。'}风险解除记录不会覆盖业务确认。</p>}
+                    {view.resolutions?.length ? <Grid headers={['版本 / 时间', '处置动作', '操作者声明', '原因 / 依据', '当时调度状态 / 风险']}>
+                      {view.resolutions.map(item => <tr key={item.result.version} data-resolution-version={item.result.version}>
+                        <td>{number(item.result.version)}<span className="cell-note">{date(item.resolvedAt)}</span></td>
+                        <td>{resolutionLabels[item.request.action] ?? item.request.action}<span className="cell-note mono">{item.request.requestId}</span></td>
+                        <td>{item.request.operatorId}</td><td>{item.request.reason}<span className="cell-note resolution-evidence">{item.request.evidence}</span></td>
+                        <td><Status value={item.result.state} /><span className="cell-note">{item.result.unresolvedExecution ? '旧执行风险仍待核实' : '无未核实风险'}</span></td>
+                      </tr>)}
+                    </Grid> : <p className="help">{view.resolutions === null ? '核实记录尚未读取成功。' : '本次查询没有已加载的核实记录。'}</p>}
+                    {more('resolutions', () => loadResolutions(true), '加载更多核实记录')}
+                  </section>
                   {view.attempts.length ? <Grid headers={['代次 / 执行标识', '状态', 'Worker', '授权 / 结束时间', '结果摘要']}>{view.attempts.map(item => <tr key={item.attemptId}><td>{item.attemptNumber}<span className="cell-note mono">{item.attemptId}</span></td><td><Status value={item.state} /></td><td className="mono">{item.workerId}</td><td>{date(item.claimedAt)}<span className="cell-note">{date(item.finishedAt)}</span></td><td>{text(item.detail)}</td></tr>)}</Grid> : <p className="muted">当前没有已加载的执行尝试。</p>}{more('attempts', () => loadAttempts(true))}
                 </div>}
               </div>

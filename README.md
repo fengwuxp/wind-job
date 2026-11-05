@@ -112,7 +112,7 @@ Worker连接 `http://<host>:<port>/worker/v2/`，缺省无需凭据。GET `/heal
 
 SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP与本地线程，最后关闭文件Store。超时返回或记录未退出，不提前释放仍在使用的存储；远端Handler不由Server强杀。设备IO不能被此预算强制中断，部署终止宽限应留出余量。
 
-当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；人工核实、历史重跑与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
+当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；分片核实及处置历史也已接入；历史重跑与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
 
 ## 控制台
 
@@ -120,7 +120,7 @@ SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP
 
 Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能力，不引入MobX、路由或查询框架。从仓库根目录先运行 `npm --prefix console ci`，再运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev`，访问 `http://127.0.0.1:8090`。`npm --prefix console run build` 执行类型检查并产出dist静态资源；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。该前端工程不加入Maven reactor。
 
-当前尚无网页日志、历史重跑和人工核实入口，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
+当前尚无网页日志和历史重跑入口，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
 
 ## 管理 HTTP v1
 
@@ -137,6 +137,8 @@ Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能
 | GET /{name}/runs/{runId}/shards | 分片工作列表 | afterWorkItemId、limit |
 | GET /{name}/runs/{runId}/shards/{workItemId} | 单个分片工作 | 无 |
 | GET /{name}/runs/{runId}/shards/{workItemId}/attempts | 执行尝试历史 | afterAttemptNumber、limit |
+| POST /{name}/runs/{runId}/shards/{workItemId}/resolutions | 接受核实或处置，200返回首次工作快照 | 无 |
+| GET /{name}/runs/{runId}/shards/{workItemId}/resolutions | 核实及处置历史 | afterVersion、limit |
 | PUT /{name}/configuration | 条件更新完整配置，200 | 无 |
 | GET /{name}/configuration-changes | 配置变更历史 | afterVersion、limit |
 | POST /{name}/state-changes | 暂停、恢复或退役，200 | 无 |
@@ -177,6 +179,10 @@ schedule为null时只手动触发；周期配置为`{"cron":"0 * * * * *","zoneI
 请求与响应各最多1MiB，严格拒绝重复、缺失、未知字段和坏类型。管理标识为合法Unicode且最多256个Java UTF-16单元，Worker归属游标上限为512；业务参数不归一化，仍受core单片128KiB输入预算约束。HTTP新建及修改配置最多1024片，这是配置入口的预算，不是全局片数限制；受控Java创建的更大定义仍沿原触发契约处理，不通过当前配置拦截历史请求重放。
 
 错误响应只有`{"version":1,"error":"稳定错误码"}`：非法输入400、找不到或父资源不匹配404、方法不支持405、调度状态/请求冲突409、请求过大413、媒体类型不支持415、不可用或响应超预算503。列表响应过大可减小limit；单条超预算不能靠分页解决。写入已提交但响应超预算仍可能503，不能据此认定未生效。请求解析错误与核心规则拒绝分别处理，核心输入预算拒绝沿REQUEST_CONFLICT映射409；查询失败不伪造空数组。
+
+核实POST体为 `{"expectedVersion":3,"requestId":"verify-1","action":"CONFIRM_SUCCEEDED","reason":"核对业务记录","evidence":"case-7#v1","operatorId":"operator"}`。工作身份只取路径，严格接受这六个字段；action支持CONFIRM_SUCCEEDED、CONFIRM_FAILED、CONFIRM_EXECUTION_SAFE、RETRY、ABANDON，适用状态及预算由既有核心规则裁决。应用/任务/Run/工作归属不匹配返回404；版本或依据不满足返回409。200表示已接受处置，旧请求重放返回首次工作快照，可能早于当前版本，须另查当前工作和历史。
+
+核实历史result为WorkItemResolution数组，afterVersion首屏省略或0，后续取上页末项result.version，limit默认50、范围1—100；按版本升序，不将最后一条风险解除记录当业务结论。网页选分片后读取真实版本，明确选择动作、原因和依据并确认后提交；409保留输入，读取当前版本再确认，网络结果未知则只重试原请求。历史未加载完时只表述已加载记录，不声称最新全量结论。示例见 [WorkItemResolutionHttpTests](tests/src/test/java/com/wind/tianshu/WorkItemResolutionHttpTests.java)。
 
 旧Java/JDBC数据若使用孤立代理项等非合法Unicode标识，不能通过本HTTP的单查或游标管理；应继续使用Java入口或协调迁移，不自动归一化、截断或改写旧数据。
 
@@ -222,7 +228,7 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 
 正式UNKNOWN分片可通过Java管理入口 `resolveWorkItem` 后验确认成功或失败。提交当前工作版本、稳定请求身份、原因、依据引用和操作者；结果保存在 `queryWorkItemResolutions` 返回的 `request.action`，原工作仍为UNKNOWN，原Run/Attempt及风险标记不变。需要更改已确认结论时用新请求、当前版本和新的可追溯依据引用追加更正，历史全部保留；同一原请求重放返回原快照，不会覆盖最新结论。读取当前核实结果应按结果版本取最后一条成功/失败确认，不能把最后一条风险解除记录或 `result.state` 当作业务结论。
 
-`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前该能力只提供Java入口，管理HTTP/网页及历史重跑尚待后续实现。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
+`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前该能力可通过Java、管理HTTP和网页使用；历史重跑尚待后续实现。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
 
 **3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。Spring应用可使用上方Starter装配参数和生命周期，非Spring应用继续显式管理。
 
@@ -230,7 +236,7 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 
 **5. 查询结果并正确退出。** `triggerJob` 返回表示已受理；通过 `findRun`、`queryWorkItems`、`queryAttempts` 查看运行、分片和尝试。当前分片持久视图仍为过渡类型 `JobWorkItem`，不要根据 workKey 猜测片号。Server 的恢复扫描需要显式启动。关闭时停止 Worker 领取、等待业务和回报收敛，关闭 Server 扫描并等待退出；发送 shutdown 不等于业务已停止。
 
-人工核实后，可信管理宿主可调用 `queryWorkItemResolutions(workItemId, afterVersion, limit)` 查看动作、原因、依据引用、操作人、首次处置时间及当时工作快照。首屏传 `0`，后续页用上一页末条 `result().version()`；按版本升序，版本不要求连续。同一请求重放不追加记录，后续核实不覆盖旧快照；核实执行风险不把原 UNKNOWN 或 Attempt 改为成功。查询不可用时抛错，不能按无历史处理。可编译用例见 [WorkItemResolutionHistoryTests](tests/src/test/java/com/wind/tianshu/WorkItemResolutionHistoryTests.java)。此能力目前是 Java 管理入口，尚无管理 HTTP/网页；访问范围由宿主确认，操作人字段本身不构成认证。
+人工核实后，可信管理宿主可调用 `queryWorkItemResolutions(workItemId, afterVersion, limit)` 查看动作、原因、依据引用、操作人、首次处置时间及当时工作快照。首屏传 `0`，后续页用上一页末条 `result().version()`；按版本升序，版本不要求连续。同一请求重放不追加记录，后续核实不覆盖旧快照；核实执行风险不把原 UNKNOWN 或 Attempt 改为成功。查询不可用时抛错，不能按无历史处理。可编译用例见 [WorkItemResolutionHistoryTests](tests/src/test/java/com/wind/tianshu/WorkItemResolutionHistoryTests.java)。此能力同时提供管理HTTP/网页入口；访问范围由宿主确认，操作人字段本身不构成认证。
 
 业务返回后，回报等待受本次 Attempt 固定期限约束；调用 `shutdown(reportGrace)` 时再取关闭宽限的更早期限，首次回报和已经发出的调用也受限。窗口结束保留结果未确认，不重新调用 Handler；Server 仍根据持久事实进行失效恢复或核实。只有 Handler 已返回才释放业务容量。自定义 SchedulerClient 应配置有限超时并响应中断；忽略中断的回报仍占通信资源，`awaitTermination` 会继续返回未退出，迟到的远端成功也不会被本地取消覆盖。无客户端磁盘 Outbox 保证。
 

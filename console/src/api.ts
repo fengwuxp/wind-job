@@ -1,4 +1,4 @@
-import type { Command, Job, Run } from './types';
+import type { Command, Job, Run, Shard } from './types';
 
 export const PAGE_SIZE = 20;
 export const STORAGE_KEY = 'wind.tianshu.pending.v1';
@@ -10,7 +10,7 @@ export class ApiError extends Error {
 
 export function errorMessage(error: unknown): string {
   const messages: Record<string, string> = {
-    STATE_CONFLICT: '状态或版本冲突。请读取当前任务／运行，核对后重新操作。',
+    STATE_CONFLICT: '状态、版本或核实依据不符合当前条件，请读取当前事实并核对后重新操作。',
     REQUEST_CONFLICT: '请求内容冲突或不符合约束，请核对配置与参数。',
     NOT_FOUND: '对象不存在或不属于当前应用，请刷新列表。',
     UNAVAILABLE: '调度服务暂不可用。', ACCESS_DENIED: '操作被服务端拒绝。',
@@ -78,6 +78,11 @@ export function ownedJob(value: Job | null | undefined, application: string, nam
 export function ownedRun(value: Run | null | undefined, application: string, name: string, id?: string): boolean {
   return value?.jobKey?.application === application && value.jobKey.name === name && (id === undefined || value.runId === id);
 }
+export function ownedShard(value: Shard | null | undefined, runId: string, id: string): boolean {
+  return value?.runId === runId && value.workItemId === id;
+}
+export const shardPath = (application: string, name: string, runId: string, workItemId: string) =>
+  `${jobPath(application, name)}/runs/${segment(runId)}/shards/${segment(workItemId)}`;
 export function requireOwner(valid: boolean): void {
   if (!valid) throw new Error('服务响应与当前查询对象不一致，已拒绝显示。');
 }
@@ -87,19 +92,27 @@ export function commandEndpoint(command: Command): string {
   if (command.kind === 'edit') return `${base}/configuration`;
   if (command.kind === 'trigger') return `${base}/runs`;
   if (command.kind === 'state') return `${base}/state-changes`;
+  if (command.kind === 'resolve') return `${shardPath(command.application, command.name, command.runId!, command.workItemId!)}/resolutions`;
   return `${base}/runs/${segment(command.runId!)}/cancellations`;
 }
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const identity = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 256 && value !== '.' && value !== '..';
 export function validPending(value: unknown): value is Command {
-  if (!object(value) || value.schema !== 1 || !['create', 'edit', 'trigger', 'state', 'cancel'].includes(String(value.kind))) return false;
+  if (!object(value) || value.schema !== 1 || !['create', 'edit', 'trigger', 'state', 'cancel', 'resolve'].includes(String(value.kind))) return false;
   if (![value.application, value.name, value.label].every(identity) || !object(value.body)) return false;
   const body = value.body;
-  if (value.kind === 'cancel' && !identity(value.runId)) return false;
+  if (['cancel', 'resolve'].includes(String(value.kind)) && !identity(value.runId)) return false;
   if (value.kind !== 'create' && !identity(body.requestId)) return false;
-  if (['edit', 'state', 'cancel'].includes(String(value.kind))) {
+  if (['edit', 'state', 'cancel', 'resolve'].includes(String(value.kind))) {
     if (!Number.isSafeInteger(body.expectedVersion) || Number(body.expectedVersion) < 1) return false;
     if (![body.operatorId, body.reason].every(v => typeof v === 'string' && v.trim().length > 0)) return false;
+  }
+  if (value.kind === 'resolve') {
+    if (!identity(value.workItemId) || !identity(body.operatorId)) return false;
+    if (!['CONFIRM_SUCCEEDED', 'CONFIRM_FAILED', 'CONFIRM_EXECUTION_SAFE', 'RETRY', 'ABANDON'].includes(String(body.action))) return false;
+    if (typeof body.evidence !== 'string' || !body.evidence.trim()) return false;
+    const fields = ['expectedVersion', 'requestId', 'action', 'reason', 'evidence', 'operatorId'];
+    if (Object.keys(body).length !== fields.length || !fields.every(field => Object.hasOwn(body, field))) return false;
   }
   if (value.kind === 'trigger' && body.parameters !== null && typeof body.parameters !== 'string') return false;
   if (value.kind === 'state' && !['ENABLED', 'PAUSED', 'RETIRED'].includes(String(body.nextState))) return false;

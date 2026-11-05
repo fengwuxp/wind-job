@@ -130,3 +130,9 @@ fieldset:disabled input,fieldset:disabled textarea,fieldset:disabled select { ba
 .ant-modal .dialog-actions { position:sticky; bottom:0; background:#fff; padding-bottom:4px; }
 #editor-fields > .ant-checkbox-wrapper { margin-bottom:16px; }
 @media(max-width:600px) { .detail-tabs.ant-tabs { padding:0 16px; }.ant-modal-body { max-height:75dvh; }.ant-modal .dialog-actions { flex-wrap:wrap; } }
+
+.resolution-panel { margin:18px 0 24px; padding:18px; border:1px solid var(--line); border-radius:var(--radius); background:#fcfdff; }
+.resolution-evidence { white-space:pre-wrap; overflow-wrap:anywhere; }
+#resolution-consequence { margin:12px 0; }
+#resolution-confirm { margin-top:16px; }
+@media(max-width:600px) { .resolution-panel { padding:14px 12px; }.resolution-panel .actions { width:100%; } }
