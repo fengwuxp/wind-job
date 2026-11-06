@@ -36,6 +36,7 @@ import com.wind.tianshu.spi.ScheduleCalculator;
 import com.wind.tianshu.support.ScheduleTransitions;
 import com.wind.tianshu.support.ScheduleTransitions.Fire;
 import com.wind.tianshu.model.JobContext;
+import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
@@ -105,6 +106,19 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
      */
     public static EmbeddedSchedulerStore open(Path directory, JsonMapper mapper, ScheduleCalculator calculator) {
         return construct(directory, mapper, calculator, false);
+    }
+
+    /**
+     * 将已关闭的 schema 1 数据库复制到新目录并升级为 schema 2，不打开或改写源数据库。
+     * 失败副本保留并禁止普通恢复；成功后须由部署方隔离旧实例再切换，新写入后不能无损退回旧快照。
+     *
+     * @param source 原数据库目录，必须已完成关闭，升级期间持有源文件和目录锁
+     * @param target 尚不存在的新目录，父目录必须存在，不能位于源目录内
+     * @param mapper 读取原快照的映射器
+     * @throws SchedulerException 路径、版本、锁、快照或同步/关闭校验失败
+     */
+    public static void upgradeCopy(Path source, Path target, JsonMapper mapper) {
+        EmbeddedStoreMigration.upgradeCopy(source, target, mapper);
     }
 
     private static EmbeddedSchedulerStore construct(Path directory, JsonMapper mapper, ScheduleCalculator calculator, boolean create) {
@@ -965,6 +979,44 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
             requireState(limit > 0, "分页参数不合法");
             return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.RUN_COLUMNS + " FROM t_tianshu_run WHERE application=? AND job_name=? AND run_id>? ORDER BY run_id LIMIT ?",
                     facts.runRow, identity(key.application()), identity(key.name()), cursor(afterRunId), limit));
+        });
+    }
+
+    @Override
+    public List<JobRun> queryRecentRuns(JobRunQuery query) {
+        return atomic(() -> {
+            StringBuilder sql = new StringBuilder("SELECT " + JdbcFacts.RUN_COLUMNS
+                    + " FROM t_tianshu_run WHERE application=? AND job_name=?");
+            List<Object> parameters = new ArrayList<>();
+            parameters.add(identity(query.jobKey().application()));
+            parameters.add(identity(query.jobKey().name()));
+            if (query.state() != null) {
+                sql.append(" AND state=?");
+                parameters.add(query.state().name());
+            }
+            if (query.acceptedFrom() != null) {
+                sql.append(" AND (accepted_second>? OR (accepted_second=? AND accepted_nano>=?))");
+                parameters.add(query.acceptedFrom().getEpochSecond());
+                parameters.add(query.acceptedFrom().getEpochSecond());
+                parameters.add(query.acceptedFrom().getNano());
+            }
+            if (query.acceptedUntil() != null) {
+                sql.append(" AND (accepted_second<? OR (accepted_second=? AND accepted_nano<?))");
+                parameters.add(query.acceptedUntil().getEpochSecond());
+                parameters.add(query.acceptedUntil().getEpochSecond());
+                parameters.add(query.acceptedUntil().getNano());
+            }
+            if (query.beforeAcceptedAt() != null) {
+                sql.append(" AND (accepted_second<? OR (accepted_second=? AND (accepted_nano<? OR (accepted_nano=? AND run_id<?))))");
+                parameters.add(query.beforeAcceptedAt().getEpochSecond());
+                parameters.add(query.beforeAcceptedAt().getEpochSecond());
+                parameters.add(query.beforeAcceptedAt().getNano());
+                parameters.add(query.beforeAcceptedAt().getNano());
+                parameters.add(identity(query.beforeRunId()));
+            }
+            sql.append(" ORDER BY accepted_second DESC,accepted_nano DESC,run_id DESC LIMIT ?");
+            parameters.add(query.limit());
+            return List.copyOf(facts.jdbc.query(sql.toString(), facts.runRow, parameters.toArray()));
         });
     }
 

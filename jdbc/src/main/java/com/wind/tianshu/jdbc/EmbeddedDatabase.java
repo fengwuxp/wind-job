@@ -55,6 +55,9 @@ final class EmbeddedDatabase implements AutoCloseable {
             }
             Path root = directory.toRealPath();
             validatePath(root);
+            if (Files.exists(root.resolve(EmbeddedStoreMigration.IN_PROGRESS), LinkOption.NOFOLLOW_LINKS)) {
+                throw new SchedulerException(SchedulerError.UNAVAILABLE, "升级副本尚未完成，不能恢复服务");
+            }
             Path database = root.resolve("scheduler.mv.db");
             Path lockPath = root.resolve("scheduler.lock");
             if (Files.isSymbolicLink(database) || Files.isSymbolicLink(lockPath)) {
@@ -87,7 +90,7 @@ final class EmbeddedDatabase implements AutoCloseable {
             }
             try (var statement = connection.createStatement();
                  var rows = statement.executeQuery("SELECT schema_version FROM t_tianshu_schema WHERE id = 1")) {
-                if (!rows.next() || rows.getInt(1) != 1) {
+                if (!rows.next() || rows.getInt(1) != 2) {
                     throw new SQLException("存储版本不受支持");
                 }
             }

@@ -11,6 +11,7 @@ import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
 import com.wind.tianshu.model.Sharding;
@@ -202,6 +203,11 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
     @Override
     public List<JobRun> queryRuns(JobKey jobKey, @Nullable String afterRunId, int limit) {
         return store.queryRuns(jobKey, afterRunId, limit);
+    }
+
+    @Override
+    public List<JobRun> queryRecentRuns(JobRunQuery query) {
+        return store.queryRecentRuns(query);
     }
 
     @Override

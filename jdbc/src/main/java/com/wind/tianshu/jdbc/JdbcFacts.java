@@ -158,9 +158,9 @@ final class JdbcFacts {
     }
 
     void insertRun(JobRun value) {
-        jdbc.update("INSERT INTO t_tianshu_run(run_id,application,job_name,state,version,cancel_second,cancel_nano,sharded,snapshot) VALUES(?,?,?,?,?,?,?,?,?)",
+        jdbc.update("INSERT INTO t_tianshu_run(run_id,application,job_name,state,version,cancel_second,cancel_nano,sharded,snapshot,accepted_second,accepted_nano) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 identity(value.runId()), identity(value.jobKey().application()), identity(value.jobKey().name()), value.state().name(), value.version(),
-                seconds(value.cancelRequestedAt()), nanos(value.cancelRequestedAt()), value.sharding() != null, json(value));
+                seconds(value.cancelRequestedAt()), nanos(value.cancelRequestedAt()), value.sharding() != null, json(value), value.acceptedAt().getEpochSecond(), value.acceptedAt().getNano());
     }
 
     void saveRun(JobRun value) {

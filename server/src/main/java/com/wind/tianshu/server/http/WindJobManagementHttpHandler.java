@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.wind.tianshu.WindJobScheduler;
 import com.wind.tianshu.enums.JobDefinitionState;
+import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.MisfirePolicy;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.enums.SchedulerError;
@@ -12,6 +13,7 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobSchedule;
 import com.wind.tianshu.model.JobSpec;
 import com.wind.tianshu.model.JobWorkItem;
@@ -30,6 +32,7 @@ import tools.jackson.core.json.JsonWriteFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -39,7 +42,10 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -142,6 +148,9 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
                 String parameters = nullableString(body.required("parameters"));
                 return new Result(202, scheduler.triggerJob(key, requestId, parameters));
             }
+            if (query.containsKey("order")) {
+                return recentRuns(key, query);
+            }
             queryFields(query, "afterRunId", "limit");
             String after = cursor(query, "afterRunId");
             int count = limit(query);
@@ -182,6 +191,62 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         run(key, runId);
         work(runId, workItemId);
         return new Result(200, scheduler.queryAttempts(workItemId, after, count));
+    }
+
+    private Result recentRuns(JobKey key, Map<String, String> query) {
+        queryFields(query, "order", "state", "acceptedFrom", "acceptedUntil", "cursor", "limit");
+        if (!"acceptedAtDesc".equals(query.get("order"))) {
+            throw new IllegalArgumentException("不支持的运行排序");
+        }
+        JobRunState state = query.containsKey("state") ? JobRunState.valueOf(query.get("state")) : null;
+        Instant from = optionalInstant(query, "acceptedFrom");
+        Instant until = optionalInstant(query, "acceptedUntil");
+        ObjectNode scope = mapper.createObjectNode().put("version", 1).put("application", key.application()).put("name", key.name());
+        scope.put("state", state == null ? null : state.name());
+        scope.put("acceptedFrom", from == null ? null : from.toString());
+        scope.put("acceptedUntil", until == null ? null : until.toString());
+        Instant beforeTime = null;
+        String beforeId = null;
+        String cursor = query.get("cursor");
+        if (cursor != null) {
+            if (cursor.isEmpty() || cursor.length() > 8192) {
+                throw new IllegalArgumentException("近期运行游标无效");
+            }
+            JsonNode token;
+            try {
+                token = mapper.readTree(utf8(Base64.getUrlDecoder().decode(cursor)));
+            } catch (JacksonException failure) {
+                throw new IllegalArgumentException("近期运行游标格式不合法", failure);
+            }
+            if (token == null) {
+                throw new IllegalArgumentException("近期运行游标为空");
+            }
+            fields(token, "scope", "acceptedAt", "runId");
+            if (!scope.equals(token.required("scope"))) {
+                throw new IllegalArgumentException("游标不属于当前任务或筛选条件");
+            }
+            beforeTime = Instant.parse(string(token, "acceptedAt"));
+            beforeId = identity(string(token, "runId"));
+        }
+        JobRunQuery request = new JobRunQuery(key, state, from, until, beforeTime, beforeId, limit(query));
+        required(scheduler.findJob(key));
+        List<JobRun> items = scheduler.queryRecentRuns(request);
+        String next = null;
+        if (items.size() == request.limit()) {
+            JobRun last = items.getLast();
+            ObjectNode token = mapper.createObjectNode().put("acceptedAt", last.acceptedAt().toString()).put("runId", last.runId());
+            token.set("scope", scope);
+            next = Base64.getUrlEncoder().withoutPadding().encodeToString(mapper.writeValueAsBytes(token));
+        }
+        return new Result(200, new RecentRunPage(items, next));
+    }
+
+    private static @Nullable Instant optionalInstant(Map<String, String> query, String name) {
+        String value = query.get(name);
+        return value == null ? null : Instant.parse(value);
+    }
+
+    private record RecentRunPage(List<JobRun> items, @Nullable String nextCursor) {
     }
 
     private Result governJob(HttpExchange exchange, JobKey key, String resource, Map<String, String> query) throws IOException {

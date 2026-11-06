@@ -3,18 +3,25 @@ import type { ReactNode } from 'react';
 import { Alert, Button, Input, Tabs } from 'antd';
 import JobEditor from './JobEditor';
 import WorkerPanel from './WorkerPanel';
-import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, ResolutionAction, ResolutionRecord, Run, Shard } from './types';
+import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, ResolutionAction, ResolutionRecord, Run, RunPage, Shard } from './types';
 import { api, ApiError, clearPending, commandEndpoint, errorMessage, jobPath, ownedJob, ownedRun, ownedShard, PAGE_SIZE, pageQuery, readPending, requireOwner, rootPath, safeVersion, savePending, segment, shardPath } from './api';
 
 type Tab = 'overview' | 'runs' | 'audit';
 type ListName = 'jobs' | 'runs' | 'shards' | 'attempts' | 'audit' | 'cancellations' | 'resolutions';
 type QueryName = ListName | 'job' | 'run' | 'shard';
+interface RunFilter { state: string; acceptedFrom: string; acceptedUntil: string }
+interface RunFilterDraft { state: string; fromLocal: string; untilLocal: string }
+const emptyRunFilter = (): RunFilter => ({ state: '', acceptedFrom: '', acceptedUntil: '' });
+const emptyRunDraft = (): RunFilterDraft => ({ state: '', fromLocal: '', untilLocal: '' });
 interface View {
   application: string;
   jobs: Job[];
   job: Job | null;
   tab: Tab;
   runs: Run[];
+  runFilter: RunFilter;
+  runCursor: string | null;
+  runRetryAppend: boolean;
   run: Run | null;
   requestedRunId: string | null;
   shards: Shard[];
@@ -30,7 +37,8 @@ interface View {
   errors: Partial<Record<QueryName, string>>;
 }
 const initialView = (): View => ({ application: '', jobs: [], job: null, tab: 'overview', runs: [], run: null, requestedRunId: null,
-  shards: [], shard: null, requestedShardId: null, resolutions: null, attempts: [], audit: [], cancellations: null, auditType: 'configuration-changes', more: {}, loading: {}, errors: {} });
+  runFilter: emptyRunFilter(), runCursor: null, runRetryAppend: false, shards: [], shard: null, requestedShardId: null,
+  resolutions: null, attempts: [], audit: [], cancellations: null, auditType: 'configuration-changes', more: {}, loading: {}, errors: {} });
 const labels: Record<string, [string, string]> = {
   ENABLED: ['已启用', 'green'], PAUSED: ['已暂停', 'amber'], RETIRED: ['已退役', ''], OPEN: ['处理中', 'blue'], SUCCEEDED: ['成功', 'green'],
   FAILED: ['失败', 'red'], CANCELLED: ['已取消', ''], UNKNOWN: ['结果未知', 'amber'], ABANDONED: ['已放弃', ''], READY: ['等待分配', 'blue'],
@@ -44,6 +52,17 @@ const resolutionLabels: Record<ResolutionAction, string> = {
 const text = (value: unknown) => value == null ? '—' : String(value);
 const date = (value: string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const number = (value: number) => Number.isSafeInteger(value) ? String(value) : '超出网页可安全表示范围';
+const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+function queryInstant(value: string): string {
+  if (!value) return '';
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) throw new Error('受理时间无效，请重新选择。');
+  const parts = value.split(/[-T:]/).map(Number);
+  const sameLocalTime = parsed.getFullYear() === parts[0] && parsed.getMonth() + 1 === parts[1] && parsed.getDate() === parts[2]
+    && parsed.getHours() === parts[3] && parsed.getMinutes() === parts[4] && parsed.getSeconds() === (parts[5] ?? 0);
+  if (!sameLocalTime) throw new Error('此本地时间不存在或已被调整，请选择有效时间。');
+  return parsed.toISOString();
+}
 function Status({ value }: { value: string }) {
   const [label, color] = labels[value] ?? [value, ''];
   return <span className={`status ${color}`}>{label}</span>;
@@ -74,6 +93,8 @@ export default function App() {
   const tickets = useRef<Partial<Record<QueryName, number>>>({});
   const inFlight = useRef(false);
   const [applicationInput, setApplicationInput] = useState('');
+  const [runDraft, setRunDraft] = useState<RunFilterDraft>(emptyRunDraft);
+  const [runFilterError, setRunFilterError] = useState('');
   const [storage, setStorage] = useState(readPending);
   const [writing, setWriting] = useState(false);
   const [editor, setEditor] = useState<EditorTarget | null>(null);
@@ -132,10 +153,44 @@ export default function App() {
     await loadList<Job>('jobs', path, item => ownedJob(item, snapshot.application), rows => ({ jobs: append ? [...current.current.jobs, ...rows] : rows }));
   }
   async function loadRuns(append = false) {
-    const { application, job, runs } = current.current;
-    if (!job) return;
-    await loadList<Run>('runs', jobPath(application, job.key.name) + '/runs' + pageQuery('afterRunId', append ? runs.at(-1)?.runId : null),
-      item => ownedRun(item, application, job.key.name), rows => ({ runs: append ? [...current.current.runs, ...rows] : rows }));
+    const { application, job, runFilter, runCursor, loading } = current.current;
+    if (!job || loading.runs || (append && runCursor === null)) return;
+    const query = new URLSearchParams({ order: 'acceptedAtDesc', limit: String(PAGE_SIZE) });
+    if (runFilter.state) query.set('state', runFilter.state);
+    if (runFilter.acceptedFrom) query.set('acceptedFrom', runFilter.acceptedFrom);
+    if (runFilter.acceptedUntil) query.set('acceptedUntil', runFilter.acceptedUntil);
+    if (append) query.set('cursor', runCursor!);
+    const isCurrent = beginQuery('runs');
+    try {
+      const page = await api<RunPage>(`${jobPath(application, job.key.name)}/runs?${query.toString()}`);
+      if (!isCurrent()) return;
+      requireOwner(Array.isArray(page?.items) && page.items.every(item => ownedRun(item, application, job.key.name)));
+      if (page.nextCursor !== null && (typeof page.nextCursor !== 'string' || !page.nextCursor)) {
+        throw new Error('运行查询返回了无法识别的分页游标。');
+      }
+      update({ runs: append ? [...current.current.runs, ...page.items] : page.items, runCursor: page.nextCursor,
+        runRetryAppend: false, more: { ...current.current.more, runs: page.nextCursor !== null } });
+    } catch (failure) {
+      if (isCurrent()) update({ runRetryAppend: append, errors: { ...current.current.errors, runs: errorMessage(failure) } });
+    } finally {
+      if (isCurrent()) update({ loading: { ...current.current.loading, runs: false } });
+    }
+  }
+  function applyRunFilter(reset = false) {
+    try {
+      let filter = emptyRunFilter();
+      if (!reset) {
+        filter = { state: runDraft.state, acceptedFrom: queryInstant(runDraft.fromLocal), acceptedUntil: queryInstant(runDraft.untilLocal) };
+        if (filter.acceptedFrom && filter.acceptedUntil && Date.parse(filter.acceptedFrom) >= Date.parse(filter.acceptedUntil)) {
+          throw new Error('受理起始时间必须早于截止时间。');
+        }
+      }
+      if (reset) setRunDraft(emptyRunDraft());
+      setRunFilterError('');
+      invalidate();
+      update({ runs: [], runFilter: filter, runCursor: null, runRetryAppend: false, more: { ...current.current.more, runs: false } });
+      void loadRuns();
+    } catch (failure) { setRunFilterError(errorMessage(failure)); }
   }
   async function loadShards(append = false) {
     const { application, job, run, shards } = current.current;
@@ -173,7 +228,11 @@ export default function App() {
   }
   async function selectJob(name: string, refresh = false) {
     invalidate();
-    if (!refresh) update({ job: null, run: null, requestedRunId: null, shard: null, requestedShardId: null, resolutions: null, runs: [], shards: [], attempts: [], audit: [], cancellations: null, more: {}, tab: 'overview' });
+    if (!refresh) {
+      setRunDraft(emptyRunDraft()); setRunFilterError('');
+      update({ job: null, run: null, requestedRunId: null, shard: null, requestedShardId: null, resolutions: null, runs: [],
+        runFilter: emptyRunFilter(), runCursor: null, runRetryAppend: false, shards: [], attempts: [], audit: [], cancellations: null, more: {}, tab: 'overview' });
+    }
     const application = current.current.application;
     const isCurrent = beginQuery('job');
     try {
@@ -359,11 +418,30 @@ export default function App() {
           items={[
             { key: 'overview', label: <span data-tab="overview">任务配置</span>, children: <div className="detail-body"><ConfigFacts job={job} /><div className="subsection actions"><Button data-action="edit" disabled={blocked} onClick={() => openEditor('edit')}>编辑配置</Button>{job.state !== 'RETIRED' ? <Button data-action="retire" danger disabled={blocked} onClick={() => openEditor('state', 'RETIRED')}>退役任务</Button> : <p className="muted">任务已退役，历史保留，不能恢复。</p>}</div></div> },
             { key: 'runs', label: <span data-tab="runs">运行记录</span>, children: <div className="detail-body">
-            <div className="subheading"><h3>运行历史</h3><Button data-action="refresh-runs" onClick={() => invoke(() => loadRuns())}>刷新运行</Button></div><p className="help">按运行标识分页，不按时间排序。触发受理后，请刷新查看当前执行结果。</p>
-            {feedback('runs', () => loadRuns())}{feedback('run', () => { if (view.requestedRunId) return selectRun(view.requestedRunId); })}
-            {view.runs.length ? <Grid headers={['运行标识', '状态', '受理时间', '来源']}>{view.runs.map(item => <tr key={item.runId} className={run?.runId === item.runId ? 'selected' : undefined}><td><Button type="link" className="link mono" data-action="select-run" data-id={item.runId} onClick={() => invoke(() => selectRun(item.runId))}>{item.runId}</Button></td><td><Status value={item.state} />{item.cancelRequestedAt && <span className="cell-note">已请求取消，等待实际收尾</span>}</td><td>{date(item.acceptedAt)}</td><td>{item.trigger}</td></tr>)}</Grid> : <p className="muted">当前没有已加载的运行。</p>}
+            <div className="subheading"><h3>近期运行</h3><Button data-action="refresh-runs" onClick={() => invoke(() => loadRuns())}>刷新运行</Button></div>
+            <form id="run-filter" className="run-filter" onSubmit={event => { event.preventDefault(); applyRunFilter(); }}>
+              <div className="field"><label htmlFor="run-state">调度状态</label>
+                <select id="run-state" value={runDraft.state} onChange={event => setRunDraft(previous => ({ ...previous, state: event.target.value }))}>
+                  <option value="">全部状态</option><option value="FAILED">失败</option><option value="UNKNOWN">结果未知</option>
+                  <option value="OPEN">处理中</option><option value="SUCCEEDED">成功</option><option value="CANCELLED">已取消</option><option value="ABANDONED">已放弃</option>
+                </select>
+              </div>
+              <div className="field"><label htmlFor="run-accepted-from">受理起始（含）</label>
+                <Input id="run-accepted-from" type="datetime-local" step={1} value={runDraft.fromLocal} onChange={event => setRunDraft(previous => ({ ...previous, fromLocal: event.target.value }))} />
+              </div>
+              <div className="field"><label htmlFor="run-accepted-until">受理截止（不含）</label>
+                <Input id="run-accepted-until" type="datetime-local" step={1} value={runDraft.untilLocal} onChange={event => setRunDraft(previous => ({ ...previous, untilLocal: event.target.value }))} />
+              </div>
+              <div className="actions"><Button id="apply-run-filter" type="primary" htmlType="submit">应用筛选</Button><Button id="reset-run-filter" htmlType="button" onClick={() => applyRunFilter(true)}>清除筛选</Button></div>
+            </form>
+            {runFilterError && <Alert id="run-filter-error" className="inline-error" type="error" showIcon description={runFilterError} role="alert" />}
+            <p className="help">时间输入使用本机时区 {localTimeZone}，查询受理时刻而非失败时刻。按受理时间倒序，同刻按运行标识倒序；结果未知不等于尚未核实。</p>
+            <p id="applied-run-filter" className="help">已应用：{view.runFilter.state ? labels[view.runFilter.state]?.[0] ?? view.runFilter.state : '全部状态'}；受理时间 [{view.runFilter.acceptedFrom || '不限'}, {view.runFilter.acceptedUntil || '不限'})，时间点以 UTC 表示。各页读取不构成全局快照。</p>
+            {feedback('runs', () => loadRuns(view.runRetryAppend))}{feedback('run', () => { if (view.requestedRunId) return selectRun(view.requestedRunId); })}
+            {view.runs.length ? <Grid headers={['运行标识', '调度状态', '受理时间', '来源']}>{view.runs.map(item => <tr key={item.runId} className={run?.runId === item.runId ? 'selected' : undefined}><td><Button type="link" className="link mono" data-action="select-run" data-id={item.runId} onClick={() => invoke(() => selectRun(item.runId))}>{item.runId}</Button></td><td><Status value={item.state} />{item.cancelRequestedAt && <span className="cell-note">已请求取消，等待实际收尾</span>}</td><td>{date(item.acceptedAt)}</td><td>{item.trigger}</td></tr>)}</Grid> : <p className="muted">{view.loading.runs ? '正在读取符合条件的运行。' : view.errors.runs ? '运行查询失败，请重试；当前没有可显示的结果。' : '本次查询未返回符合条件的运行。'}</p>}
             {more('runs', () => loadRuns(true))}
             {run && <div className="subsection"><div className="subheading"><h3>本次运行 <span className="mono">{run.runId}</span></h3><div className="actions"><Button data-action="refresh-run" onClick={() => invoke(() => selectRun(run.runId))}>刷新本轮</Button>{run.state === 'OPEN' && <Button data-action="cancel-run" danger disabled={blocked} onClick={() => openEditor('cancel')}>请求取消本轮</Button>}</div></div>
+              <p className="help">下方为独立打开的运行详情，列表筛选不会隐藏它；当前运行不一定属于上方筛选结果。</p>
               <Facts entries={[
                 ['当前结果', <Status value={run.state} />], ['冻结配置版本', number(run.definitionVersion)], ['受理时间', date(run.acceptedAt)], ['计划时间', date(run.scheduledAt)],
                 ['取消请求', date(run.cancelRequestedAt)], ['逻辑分片', run.sharding?.count ?? '旧协议'], ['本轮参数', <pre>{run.parameters}</pre>, true],

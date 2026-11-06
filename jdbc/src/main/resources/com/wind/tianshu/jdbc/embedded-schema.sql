@@ -11,11 +11,14 @@ CREATE TABLE t_tianshu_run (
  run_id VARBINARY(512) PRIMARY KEY, application VARBINARY(512) NOT NULL, job_name VARBINARY(512) NOT NULL,
  state VARCHAR(16) NOT NULL, version BIGINT NOT NULL, cancel_second BIGINT, cancel_nano INT,
  sharded BOOLEAN NOT NULL, snapshot CLOB NOT NULL,
+ accepted_second BIGINT NOT NULL, accepted_nano INT NOT NULL CHECK (accepted_nano BETWEEN 0 AND 999999999),
  CHECK ((cancel_second IS NULL AND cancel_nano IS NULL) OR (cancel_second IS NOT NULL AND cancel_nano IS NOT NULL AND cancel_nano BETWEEN 0 AND 999999999)),
  FOREIGN KEY(application, job_name) REFERENCES t_tianshu_job(application, job_name)
 );
 CREATE INDEX idx_run_job ON t_tianshu_run(application, job_name, state, run_id);
 CREATE INDEX idx_run_open ON t_tianshu_run(state, run_id);
+CREATE INDEX idx_run_recent ON t_tianshu_run(application, job_name, accepted_second DESC, accepted_nano DESC, run_id DESC);
+CREATE INDEX idx_run_recent_state ON t_tianshu_run(application, job_name, state, accepted_second DESC, accepted_nano DESC, run_id DESC);
 CREATE TABLE t_tianshu_work (
  work_id VARBINARY(512) PRIMARY KEY, run_id VARBINARY(512) NOT NULL, work_key VARBINARY(512) NOT NULL,
  shard_index INT, state VARCHAR(16) NOT NULL, version BIGINT NOT NULL,
@@ -52,4 +55,4 @@ CREATE TABLE t_tianshu_worker (
 );
 -- 最后写入完成标记，初始化部分失败不能作为正常数据库打开。
 CREATE TABLE t_tianshu_schema (id INT PRIMARY KEY, schema_version INT NOT NULL);
-INSERT INTO t_tianshu_schema(id,schema_version) VALUES(1,1);
+INSERT INTO t_tianshu_schema(id,schema_version) VALUES(1,2);

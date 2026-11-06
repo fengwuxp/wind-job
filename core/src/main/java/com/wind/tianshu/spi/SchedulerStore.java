@@ -8,6 +8,7 @@ import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
 import com.wind.tianshu.model.Sharding;
@@ -417,6 +418,16 @@ public interface SchedulerStore {
      * @return 本页不可变结果
      */
     List<JobRun> queryRuns(JobKey jobKey, @Nullable String afterRunId, int limit);
+
+    /**
+     * 按受理时间及运行标识倒序查询，先按任务、状态和时间范围过滤再限量。
+     * 不改变旧 queryRuns 的标识升序契约；不可用抛错，不伪造空结果。
+     *
+     * @param query 完整查询范围与排他游标；时间保留纳秒，状态反映本页读取时事实
+     * @return 不可变结果，无匹配记录为空，不承诺跨页快照
+     */
+    List<JobRun> queryRecentRuns(JobRunQuery query);
+
 
     /**
      * 按 workItemId 升序查询运行中的工作事实，供历史查询、恢复和汇总使用。

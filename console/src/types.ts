@@ -51,6 +51,11 @@ export interface Run extends Omit<JobSpec, 'sharding'> {
   cancelRequestedAt: string | null;
   sharding: Sharding | null;
 }
+/** 受理时间倒序查询的一页；游标由 Server 绑定查询条件，页面原样传递。 */
+export interface RunPage {
+  items: Run[];
+  nextCursor: string | null;
+}
 export interface Shard {
   workItemId: string;
   runId: string;

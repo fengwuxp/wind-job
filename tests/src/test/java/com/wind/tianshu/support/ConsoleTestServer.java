@@ -66,7 +66,17 @@ public final class ConsoleTestServer {
                 business.update("INSERT INTO processed VALUES(?,?,?)", execution.context().runId(), execution.context().shardIndex(), input);
                 throw new WindJobFailureException(WindJobFailureException.Kind.UNCONFIRMED, "测试业务结果待外部核实");
             });
-            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow, unknown), 4,
+            HandlerBinding<String> history = new HandlerBinding<>("history", capability, value -> value, (input, execution) -> {
+                execution.checkActive();
+                if (input.equals("failed")) {
+                    throw new WindJobFailureException(WindJobFailureException.Kind.NON_RETRYABLE, "测试业务校验失败");
+                }
+                business.update("INSERT INTO processed VALUES(?,?,?)", execution.context().runId(), execution.context().shardIndex(), input);
+                if (input.equals("unknown")) {
+                    throw new WindJobFailureException(WindJobFailureException.Kind.UNCONFIRMED, "测试完成确认不可用");
+                }
+            });
+            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow, unknown, history), 4,
                     Duration.ofMillis(50), Duration.ofMillis(200), Duration.ofMillis(50));
             try {
                 worker.start();

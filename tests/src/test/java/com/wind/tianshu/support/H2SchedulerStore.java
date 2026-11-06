@@ -18,6 +18,7 @@ import com.wind.tianshu.support.ExecutionInputLimits;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
 import com.wind.tianshu.model.Shard;
@@ -903,6 +904,19 @@ public final class H2SchedulerStore implements SchedulerStore {
     @Override
     public List<JobRun> queryRuns(JobKey key, @Nullable String afterRunId, int limit) {
         return page(all("run", JobRun.class).stream().filter(run -> run.jobKey().equals(key)).toList(), afterRunId, limit, JobRun::runId);
+    }
+
+    @Override
+    public List<JobRun> queryRecentRuns(JobRunQuery query) {
+        return atomic(() -> all("run", JobRun.class).stream()
+                .filter(run -> run.jobKey().equals(query.jobKey()))
+                .filter(run -> query.state() == null || run.state() == query.state())
+                .filter(run -> query.acceptedFrom() == null || !run.acceptedAt().isBefore(query.acceptedFrom()))
+                .filter(run -> query.acceptedUntil() == null || run.acceptedAt().isBefore(query.acceptedUntil()))
+                .filter(run -> query.beforeAcceptedAt() == null || run.acceptedAt().isBefore(query.beforeAcceptedAt())
+                        || (run.acceptedAt().equals(query.beforeAcceptedAt()) && run.runId().compareTo(query.beforeRunId()) < 0))
+                .sorted(Comparator.comparing(JobRun::acceptedAt).thenComparing(JobRun::runId).reversed())
+                .limit(query.limit()).toList());
     }
 
     @Override

@@ -58,6 +58,11 @@ tbody tr:hover td { background:#f8faff; }
 .status.amber { color:#8d5b10; background:#fff5df; }
 .pagination { padding:12px 24px; text-align:center; }
 .pagination:has(button[hidden]) { display:none; }
+.run-filter { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:12px; }
+.run-filter .field { flex:1 1 190px; min-width:0; }
+.run-filter .field:first-child { flex-basis:130px; }
+.run-filter .actions { margin-bottom:1px; }
+#applied-run-filter { overflow-wrap:anywhere; }
 .worker-panel > summary { padding:18px 24px; font-size:16px; font-weight:600; cursor:pointer; }
 .worker-intro { padding:0 24px; }
 .worker-intro .subheading { margin-top:4px; }

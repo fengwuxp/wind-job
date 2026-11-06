@@ -100,6 +100,16 @@ TIANSHU_DATA_DIR=/absolute/path/tianshu-data java -cp 'server/target/wind-tiansh
 TIANSHU_DATA_DIR=/absolute/path/tianshu-data java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication serve
 ```
 
+新建库使用schema 2，已有schema 1不能由serve/open自动升级。关闭并核实源Store已退出后，显式生成升级副本（目标必须不存在且父目录已存在）：
+
+```sh
+java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication upgrade /absolute/path/old-data /absolute/path/upgraded-data
+```
+
+升级不读取TIANSHU_DATA_DIR，不启动HTTP或扫描。工具持有源目录和数据库文件锁，只读复制原库，在新副本回填受理时间并建索引；原快照、运行/分片/尝试、请求回执保持。升级标记仅在校验、同步、关闭和文件同步均成功后撤销；失败保留源库与隔离副本，勿手动删除标记强行serve，修复原因后使用新的目标目录重试。DDL可能独立提交，不能承诺失败副本事务回滚。
+
+确认升级成功、原实例及旧执行已隔离后，将TIANSHU_DATA_DIR切到升级目录启动新版本。切换前可继续保留原库；切换后新库一旦产生新受理、授权或结果，直接回旧快照会丢失事实，不能无损自动回滚。旧程序也不能打开schema 2。此工具的本机验证不证明断电/PVC或目录元数据的持久保障，实际部署仍需演练。
+
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | TIANSHU_DATA_DIR | ./data | 专属持久目录，serve要求已经初始化 |
@@ -146,7 +156,11 @@ Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能
 | POST /{name}/runs/{runId}/cancellations | 取消请求接受，202 | 无 |
 | GET /{name}/runs/{runId}/cancellations | 取消操作接受历史 | afterSequence、limit |
 
-成功响应为 `{"version":1,"result":...}`，列表result直接为数组；当前视图沿用JobDefinition/JobRun/JobWorkItem/ExecutionAttempt，分片标识仍为 `workItemId`。游标排他，取上一页最后条目的name/runId/workItemId/attemptNumber继续查询；定义使用`key.name`。字符串按Java字符串顺序，运行列表不是时间排序。limit默认50、范围1—100；尝试首屏afterAttemptNumber为0，其余首屏省略游标。空页表示当前没有后续项，不承诺分页过程中有全局快照。
+成功响应为 `{"version":1,"result":...}`，旧查询的列表result直接为数组；当前视图沿用JobDefinition/JobRun/JobWorkItem/ExecutionAttempt，分片标识仍为 `workItemId`。游标排他，取上一页最后条目的name/runId/workItemId/attemptNumber继续查询；定义使用`key.name`。字符串按Java字符串顺序，旧运行列表不是时间排序。limit默认50、范围1—100；尝试首屏afterAttemptNumber为0，其余首屏省略游标。空页表示当前没有后续项，不承诺分页过程中有全局快照。
+
+近期运行查询使用同一runs集合并显式指定 `order=acceptedAtDesc`：例如 `GET /management/v1/applications/billing/jobs/daily/runs?order=acceptedAtDesc&state=FAILED&limit=20`。可选state、acceptedFrom、acceptedUntil，时间为带偏移的ISO时点，区间左闭右开；查询的是受理时间和调度状态，UNKNOWN不等于未核实，受理时间不等于失败时间。返回v1信封，result为 `{"items":[...],"nextCursor":"..."}`；游标为空时结束，否则原样传cursor。游标绑定任务、状态及规范化时间条件，保留纳秒；不是认证令牌，不承诺跨页快照。新模式不能混用afterRunId，无order的旧模式仍按ID升序返回数组；新参数与游标格式错误400，任务不存在404，不可用503。limit默认50、1—100；整页结果可能提供游标后再读到空页。
+
+Java调用新增 `queryRecentRuns(JobRunQuery)`，外部自定义Scheduler/Store实现需实现新方法并重编译；不以默认空列表掩盖未支持。核心查询对象仅承载任务、状态、受理窗口与精确排他游标，不依赖HTTP/Base64。Console默认使用新模式，时间输入注明本机时区并显示实际UTC条件，切筛选重置列表和游标，已打开详情独立保留。
 
 Worker观察使用同级集合 `GET /management/v1/applications/{application}/workers`，查询参数为 `afterWorkerId`、`limit`。响应仍为v1信封，result每项是 `WorkerObservation(status, observedAt, storeTime)`；后续页取上一页末项的 `status.workerId`，该游标最多512个Java UTF-16单元，空格编码为`%20`、加号为`%2B`。实例快照包含阶段、已占用/总容量和Handler能力。查询不刷新observedAt、不续租、不改变执行状态；空数组表示没有已接收快照，503表示查询不可用。网页手动读取，不设置在线阈值：间隔仅由storeTime减observedAt表达查询时的上报年龄，各页采样时间可能不同。快照较新也不能证明当前在线、Handler健康或可领取工作。
 
