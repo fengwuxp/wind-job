@@ -18,6 +18,7 @@ import com.wind.tianshu.model.JobSchedule;
 import com.wind.tianshu.model.JobSpec;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.Sharding;
+import com.wind.tianshu.server.ScanObservation;
 import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.ChangeJobStateRequest;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
@@ -48,6 +49,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * 可信内网的管理 HTTP v1，提供任务治理、持久明细和 Worker 最近上报查询，默认不鉴权。
@@ -69,6 +71,8 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
 
     private final WindJobScheduler scheduler;
 
+    private final @Nullable Supplier<Map<String, ScanObservation>> scans;
+
     private final JsonMapper mapper = JsonMapper.builder(JsonFactory.builder()
                     .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(32)
                             .maxStringLength(MAX_MESSAGE_BYTES).maxNumberLength(20).build())
@@ -80,7 +84,16 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
      * @param scheduler 已装配的管理能力；宿主负责可信网络范围和请求生命周期
      */
     public WindJobManagementHttpHandler(WindJobScheduler scheduler) {
+        this(scheduler, null);
+    }
+
+    /**
+     * @param scheduler 已装配的管理能力，默认可信内网
+     * @param scans 可选的本实例扫描快照读取器；应只读内存且不阻塞，缺省不提供扫描诊断资源
+     */
+    public WindJobManagementHttpHandler(WindJobScheduler scheduler, @Nullable Supplier<Map<String, ScanObservation>> scans) {
         this.scheduler = scheduler;
+        this.scans = scans;
     }
 
     @Override
@@ -102,6 +115,14 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
     }
 
     private Result dispatch(HttpExchange exchange) throws IOException {
+        if (exchange.getRequestURI().getRawPath().equals("/management/v1/server/scans")) {
+            if (scans == null) {
+                throw new HttpFailure(404, SchedulerError.NOT_FOUND);
+            }
+            method(exchange, "GET");
+            queryFields(query(exchange));
+            return new Result(200, scans.get());
+        }
         String[] path = path(exchange);
         Map<String, String> query = query(exchange);
         String application = identity(path[0]);

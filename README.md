@@ -120,6 +120,12 @@ java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.ti
 
 Worker连接 `http://<host>:<port>/worker/v2/`，缺省无需凭据。GET `/health/live`表示宿主仍能响应，GET `/health/ready`表示正在接单且近期存储检查成功；返回200或503，不返回内部诊断。就绪不是业务结果或执行权证明，满载时探针也可能不可达。直接Java宿主使用 `WindJobServerHost.start(options)`，必须在JVM启动前自行配置HTTP全局超时；main则在HTTP初始化前设定默认限制，`-D`可显式覆盖。本机JDK25请求/响应时限实际单位为秒，跨JDK升级需重新核验。
 
+扫描诊断使用 `GET /management/v1/server/scans`，无需查询参数，响应为v1信封，result固定包含scheduling和reconciliation。它只读本实例内存快照，不读取调度库；两项独立采样，重启后重新开始，不是持久审计或集群健康判断。后台尚未启动为NOT_STARTED，在途为RUNNING；完整遍历且无局部拒绝为SUCCEEDED，有隔离项但扫完为PARTIAL，整体异常为FAILED，因停止实际退出为INTERRUPTED。空轮也能成功，不代表受理过任务或完成业务。
+
+startedAt/finishedAt/lastSucceededAt来自Server观察时钟，不是Store授权时间；在途finishedAt为null，关闭请求或等待超时不伪报结束。finishedAt描述扫描处理阶段结束，失败回调可能尚未返回，线程实际退出仍需awaitTermination确认。examined是本轮已进入处理的任务/运行数，rejected是隔离拒绝数；failure只保存本轮最后一条code/type和适用jobKey/runId，不包含原始异常正文。读取诊断不会刷新成功时间；新轮次只保留自身状态，历史完整成功时间单独保留。HTTP200表示快照读取成功，即使某种扫描FAILED；方法不支持405，参数不支持400，未装配资源404，读取失败503。
+
+直接Java组装可使用WindJobServer四参构造器提供 `BiConsumer<ScanObservation, Throwable>`，接收已发布快照和原始失败原因；两种扫描可并发同步回调，必须快速有界，由宿主负责脱敏与保存。回调RuntimeException不会改变扫描分类或阻止后续目标处理；旧构造器及默认发行Host仅记录稳定摘要，不代表已接入原始日志设施。诊断仅覆盖后台完整轮次，直接调用单页扫描仍沿原异常/停止语义，不更新整轮观察。该接口与ready/live含义分开；共享HTTP线程池饱和时诊断请求也可能不可达。
+
 SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP与本地线程，最后关闭文件Store。超时返回或记录未退出，不提前释放仍在使用的存储；远端Handler不由Server强杀。设备IO不能被此预算强制中断，部署终止宽限应留出余量。
 
 当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；分片核实及处置历史也已接入；历史重跑与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。

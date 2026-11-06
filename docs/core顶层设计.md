@@ -714,6 +714,16 @@ H2 DDL可独立提交，升级不伪称整段事务可回滚。目标必须不�
 
 本轮以迁移、查询、HTTP和实际网页用户结果为一条交付链；扫描诊断仍是独立后续切片，不为了它阻塞检索，也不引入通用迁移框架。
 
+### 6.16 Server 扫描诊断
+
+消费者是判断本实例后台计划/恢复扫描是否正常遍历的维护者。Server模块新增ScanObservation，只有scheduling/reconciliation两份不可变最新快照，后台整轮独立更新；不进core/Store，不持久化，不新建线程或监控平台。旧公开分页方法只负责该页，保留原返回、异常与停止语义，不把手动一页调用冒称完整扫描。
+
+轮次状态为NOT_STARTED/RUNNING/SUCCEEDED/PARTIAL/FAILED/INTERRUPTED。只有确实遍历到末页且无隔离拒绝才刷新lastSucceededAt；空轮也可成功。有局部领域拒绝继续后续目标并记PARTIAL，整体RuntimeException记FAILED后按旧节奏重试，Error记录失败后仍抛出。停止只发意图，在途仍RUNNING，存储调用返回且轮次实际结束后才记INTERRUPTED。时间为Server Clock观察，不参与租约或健康阈值；finishedAt只属于当前轮的扫描处理阶段，在途为null；失败结果先发布后执行本地诊断，故该时间不证明回调或线程已退出，整体退出仍由awaitTermination确认。
+
+examined计已进入处理的顶层Job/Run，rejected计隔离拒绝，不是受理次数或业务成功数。failure只保留最后一条受控code/type/jobKey/runId，普通异常分类UNEXPECTED；不在快照放Throwable/message/cause。先发布快照再同步调用可选本地原因回调，RuntimeException隔离，宿主承担快速有界和脱敏保存责任；两种扫描可能并发调用。默认日志仅记录受控摘要。
+
+queryScanObservations只读内存，返回固定两项Map，各项不是同一全局时间快照。Host通过既有管理HTTP适配器的可选Supplier装配GET /management/v1/server/scans，无参数、v1信封；旧构造未装配时404，不伪空。快照读取成功始终200，不因扫描FAILED改成健康503；ready/live继续沿原存储可读和宿主存活定义。故障测试中的HTTP独立装配与正式Host接线分别验证，共享线程池饱和与部署可达性仍有原边界。
+
 ## 7. 管理、数据与扩展
 
 ### 7.1 控制台和信息上报的完整路径

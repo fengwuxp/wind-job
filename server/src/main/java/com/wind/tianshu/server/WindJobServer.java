@@ -32,16 +32,19 @@ import com.wind.tianshu.spi.model.ExecutionAssignment;
 import com.wind.tianshu.spi.model.LeaseRenewal;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import com.wind.tianshu.spi.model.ShardExecutionAssignment;
+import com.wind.tianshu.server.ScanObservation.Failure;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 /**
  * 调度服务用例。身份认证、通信和存储装配由外围负责。
@@ -60,6 +63,14 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
 
     private final Duration leaseDuration;
 
+    private final BiConsumer<ScanObservation, Throwable> scanFailureObserver;
+
+    private volatile ScanObservation schedulingObservation = new ScanObservation(ScanObservation.Kind.SCHEDULING,
+            ScanObservation.State.NOT_STARTED, null, null, null, 0, 0, null);
+
+    private volatile ScanObservation reconciliationObservation = new ScanObservation(ScanObservation.Kind.RECONCILIATION,
+            ScanObservation.State.NOT_STARTED, null, null, null, 0, 0, null);
+
     private @Nullable ScheduledExecutorService reconciliationExecutor;
 
     private volatile boolean reconciliationStopped;
@@ -69,12 +80,37 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
     private volatile boolean schedulingStopped;
 
     public WindJobServer(SchedulerStore store, Clock clock, Duration leaseDuration) {
+        this(store, clock, leaseDuration, WindJobServer::logScanFailure);
+    }
+
+    /**
+     * @param store 原子持久状态能力
+     * @param clock 本实例观察时钟，不替代存储授权的权威时间
+     * @param leaseDuration 正数租约时长
+     * @param scanFailureObserver 后台扫描失败的本地原始原因诊断出口；两种扫描可并发同步回调，必须快速有界。
+     *                            宿主负责脱敏与保存，回调 RuntimeException 不改变扫描结果
+     */
+    public WindJobServer(SchedulerStore store, Clock clock, Duration leaseDuration,
+                         BiConsumer<ScanObservation, Throwable> scanFailureObserver) {
         if (leaseDuration.isZero() || leaseDuration.isNegative()) {
             throw new IllegalArgumentException("租约时长必须为正数");
         }
         this.store = store;
         this.clock = clock;
         this.leaseDuration = leaseDuration;
+        this.scanFailureObserver = scanFailureObserver;
+    }
+
+    /**
+     * 只读本实例两类后台扫描观察，不读取存储、不推进扫描或计算健康阈值。
+     * @return 固定 scheduling/reconciliation 两项不可变快照，各项独立采样，重启后重新开始
+     */
+    public Map<String, ScanObservation> queryScanObservations() {
+        return Map.of("scheduling", schedulingObservation, "reconciliation", reconciliationObservation);
+    }
+
+    private static void logScanFailure(ScanObservation observation, Throwable failure) {
+        LOGGER.log(System.Logger.Level.WARNING, "扫描未完成，kind=" + observation.kind() + "，failure=" + observation.failure());
     }
 
     @Override
@@ -273,16 +309,8 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
         }
         long intervalNanos = interval.toNanos();
         schedulingExecutor = Executors.newSingleThreadScheduledExecutor();
-        schedulingExecutor.scheduleWithFixedDelay(() -> {
-            try {
-                JobKey cursor = null;
-                do {
-                    cursor = scanScheduledJobs(cursor, pageSize);
-                } while (cursor != null && !schedulingStopped);
-            } catch (RuntimeException failure) {
-                LOGGER.log(System.Logger.Level.WARNING, "计划扫描未完成，将在下一轮重试");
-            }
-        }, 0, intervalNanos, TimeUnit.NANOSECONDS);
+        schedulingExecutor.scheduleWithFixedDelay(() -> scanRound(ScanObservation.Kind.SCHEDULING, pageSize),
+                0, intervalNanos, TimeUnit.NANOSECONDS);
     }
 
     /** 停止后续计划推进，等待已进入的原子受理完成；不暂停持久定义或取消已有运行。 */
@@ -314,16 +342,26 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
      * @return 排他的继续扫描游标；当前无数据或驱动已关闭时为 null
      */
     public @Nullable JobKey scanScheduledJobs(@Nullable JobKey afterKey, int pageSize) {
+        return scanScheduledJobs(afterKey, pageSize, null);
+    }
+
+    private @Nullable JobKey scanScheduledJobs(@Nullable JobKey afterKey, int pageSize, @Nullable ScanRound round) {
         if (pageSize < 1) {
             throw new IllegalArgumentException("计划扫描分页必须为正数");
         }
         if (schedulingStopped) {
             return null;
         }
+        if (round != null) {
+            round.clearTarget();
+        }
         List<JobDefinition> definitions = store.queryDueJobs(afterKey, pageSize);
         for (JobDefinition definition : definitions) {
             if (schedulingStopped) {
                 return null;
+            }
+            if (round != null) {
+                round.examine(definition.key(), null);
             }
             try {
                 store.acceptScheduledRun(definition.key(), definition.version());
@@ -333,8 +371,12 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
                 if (!configurationRejected) {
                     throw failure;
                 }
-                LOGGER.log(System.Logger.Level.WARNING, "计划未受理，需复核任务配置或前提，jobKey=" + definition.key()
-                        + "，error=" + failure.getError());
+                if (round == null) {
+                    LOGGER.log(System.Logger.Level.WARNING, "计划未受理，需复核任务配置或前提，jobKey=" + definition.key()
+                            + "，error=" + failure.getError());
+                } else {
+                    round.reject(failure);
+                }
             }
         }
         return definitions.isEmpty() ? null : definitions.getLast().key();
@@ -351,16 +393,8 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
         long intervalNanos = interval.toNanos();
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
         reconciliationExecutor = executor;
-        executor.scheduleWithFixedDelay(() -> {
-            try {
-                String cursor = null;
-                do {
-                    cursor = reconcileOpenRuns(cursor, pageSize);
-                } while (cursor != null && !reconciliationStopped);
-            } catch (RuntimeException failure) {
-                LOGGER.log(System.Logger.Level.WARNING, "恢复扫描失败，将在下一轮重试");
-            }
-        }, 0, intervalNanos, TimeUnit.NANOSECONDS);
+        executor.scheduleWithFixedDelay(() -> scanRound(ScanObservation.Kind.RECONCILIATION, pageSize),
+                0, intervalNanos, TimeUnit.NANOSECONDS);
     }
 
     /** 停止后续扫描；当前存储调用不被强制中断。 */
@@ -394,16 +428,26 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
      * @return 本页最后的运行标识；无数据时为 null
      */
     public @Nullable String reconcileOpenRuns(@Nullable String afterRunId, int pageSize) {
+        return reconcileOpenRuns(afterRunId, pageSize, null);
+    }
+
+    private @Nullable String reconcileOpenRuns(@Nullable String afterRunId, int pageSize, @Nullable ScanRound round) {
         if (pageSize < 1) {
             throw new IllegalArgumentException("分页大小必须为正数");
         }
         if (reconciliationStopped) {
             return null;
         }
+        if (round != null) {
+            round.clearTarget();
+        }
         List<JobRun> runs = store.queryOpenRuns(afterRunId, pageSize);
         for (JobRun run : runs) {
             if (reconciliationStopped) {
                 return null;
+            }
+            if (round != null) {
+                round.examine(run.jobKey(), run.runId());
             }
             try {
                 reconcileRun(run, pageSize);
@@ -411,10 +455,125 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
                 if (!isolatedRunFailure(failure.getError())) {
                     throw failure;
                 }
-                LOGGER.log(System.Logger.Level.WARNING, "运行恢复未完成，继续后续运行，runId=" + run.runId() + "，原因=" + failure.getError());
+                if (round == null) {
+                    LOGGER.log(System.Logger.Level.WARNING, "运行恢复未完成，继续后续运行，runId=" + run.runId() + "，原因=" + failure.getError());
+                } else {
+                    round.reject(failure);
+                }
             }
         }
         return runs.isEmpty() ? null : runs.getLast().runId();
+    }
+
+    private void scanRound(ScanObservation.Kind kind, int pageSize) {
+        ScanRound round = new ScanRound(kind);
+        round.publish(ScanObservation.State.RUNNING, null);
+        try {
+            if (kind == ScanObservation.Kind.SCHEDULING) {
+                JobKey cursor = null;
+                do {
+                    cursor = scanScheduledJobs(cursor, pageSize, round);
+                } while (cursor != null && !schedulingStopped);
+            } else {
+                String cursor = null;
+                do {
+                    cursor = reconcileOpenRuns(cursor, pageSize, round);
+                } while (cursor != null && !reconciliationStopped);
+            }
+            boolean stopped = kind == ScanObservation.Kind.SCHEDULING ? schedulingStopped : reconciliationStopped;
+            ScanObservation.State state;
+            if (stopped) {
+                state = ScanObservation.State.INTERRUPTED;
+            } else if (round.rejected > 0) {
+                state = ScanObservation.State.PARTIAL;
+            } else {
+                state = ScanObservation.State.SUCCEEDED;
+            }
+            round.publish(state, clock.instant());
+        } catch (RuntimeException failure) {
+            round.fail(failure);
+        } catch (Error failure) {
+            try {
+                round.fail(failure);
+            } finally {
+                // Error 仍由调度执行器终止该后台任务，不能因增加观察而悄悄吞掉。
+                throw failure;
+            }
+        }
+    }
+
+    private void observeScanFailure(ScanObservation observation, Throwable failure) {
+        try {
+            scanFailureObserver.accept(observation, failure);
+        } catch (RuntimeException observerFailure) {
+            LOGGER.log(System.Logger.Level.WARNING, "扫描诊断回调失败，原扫描结果保持，kind=" + observation.kind()
+                    + "，errorType=" + observerFailure.getClass().getName());
+        }
+    }
+
+    /** 每个后台轮次独占的累加器；显式传递到私有分页入口，公共单页调用不冒充完整轮次。 */
+    private final class ScanRound {
+        private final ScanObservation.Kind kind;
+        private final Instant startedAt;
+        private final @Nullable Instant lastSucceededAt;
+        private long examined;
+        private long rejected;
+        private @Nullable JobKey jobKey;
+        private @Nullable String runId;
+        private @Nullable Failure failure;
+
+        private ScanRound(ScanObservation.Kind kind) {
+            this.kind = kind;
+            startedAt = clock.instant();
+            ScanObservation previous = kind == ScanObservation.Kind.SCHEDULING ? schedulingObservation : reconciliationObservation;
+            lastSucceededAt = previous.lastSucceededAt();
+        }
+
+        private void clearTarget() {
+            jobKey = null;
+            runId = null;
+        }
+
+        private void examine(JobKey jobKey, @Nullable String runId) {
+            this.jobKey = jobKey;
+            this.runId = runId;
+            examined++;
+            publish(ScanObservation.State.RUNNING, null);
+        }
+
+        private void reject(RuntimeException cause) {
+            rejected++;
+            failure = failure(cause);
+            observeScanFailure(publish(ScanObservation.State.RUNNING, null), cause);
+        }
+
+        private void fail(Throwable cause) {
+            failure = failure(cause);
+            // 处理阶段失败先发布；同步诊断回调和线程退出仍可能在途，须另行 awaitTermination。
+            observeScanFailure(publish(ScanObservation.State.FAILED, clock.instant()), cause);
+        }
+
+        private Failure failure(Throwable cause) {
+            String code = "UNEXPECTED";
+            if (cause instanceof SchedulerException schedulerFailure) {
+                code = schedulerFailure.getError().name();
+            }
+            return new Failure(code, cause.getClass().getName(), jobKey, runId);
+        }
+
+        private ScanObservation publish(ScanObservation.State state, @Nullable Instant finishedAt) {
+            @Nullable Instant succeededAt = lastSucceededAt;
+            if (state == ScanObservation.State.SUCCEEDED) {
+                succeededAt = finishedAt;
+            }
+            ScanObservation observation = new ScanObservation(kind, state, startedAt, finishedAt, succeededAt, examined, rejected, failure);
+            if (kind == ScanObservation.Kind.SCHEDULING) {
+                schedulingObservation = observation;
+            } else {
+                reconciliationObservation = observation;
+            }
+            return observation;
+        }
     }
 
     private static boolean isolatedRunFailure(SchedulerError error) {

@@ -126,7 +126,7 @@ public final class WindJobServerHost implements AutoCloseable {
             }
             worker.handle(exchange);
         });
-        WindJobManagementHttpHandler management = new WindJobManagementHttpHandler(scheduler);
+        WindJobManagementHttpHandler management = new WindJobManagementHttpHandler(scheduler, scheduler::queryScanObservations);
         listener.createContext("/management/v1/", exchange -> {
             if (!accepting) {
                 respond(exchange, 503, "{\"version\":1,\"error\":\"UNAVAILABLE\"}");
