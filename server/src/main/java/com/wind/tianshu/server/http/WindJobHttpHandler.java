@@ -157,7 +157,7 @@ public final class WindJobHttpHandler implements HttpHandler {
         };
     }
 
-    private static String executionOwner(String application, String workerId) {
+    static String executionOwner(String application, String workerId) {
         if (!UUID.fromString(workerId).toString().equals(workerId)) {
             throw new IllegalArgumentException("进程 ID 必须为规范 UUID");
         }

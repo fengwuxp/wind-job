@@ -22,6 +22,11 @@
 
     <dependencies>
         <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>com.wind.tianshu</groupId>
             <artifactId>wind-tianshu-spring-boot-starter</artifactId>
             <version>${project.version}</version>

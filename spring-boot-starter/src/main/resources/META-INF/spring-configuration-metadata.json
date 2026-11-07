@@ -4,6 +4,11 @@
       "name": "wind.tianshu",
       "type": "com.wind.tianshu.spring.boot.WindTianshuProperties",
       "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties"
+    },
+    {
+      "name": "wind.tianshu.logs",
+      "type": "com.wind.tianshu.spring.boot.WindTianshuProperties$Logs",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties$Logs"
     }
   ],
   "properties": [
@@ -74,6 +79,29 @@
       "description": "回报和同步停止等待宽限，不强制停止业务。",
       "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
       "defaultValue": "20s"
+    },
+    {
+      "name": "wind.tianshu.logs.enabled",
+      "type": "java.lang.Boolean",
+      "description": "是否启用执行日志副本；要求 Logback 和具名 windTianshuLogSanitizer Bean。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties$Logs",
+      "defaultValue": false
+    },
+    {
+      "name": "wind.tianshu.logs.minimum-level",
+      "type": "java.lang.String",
+      "description": "仅采集宿主已启用且达到此级别的事件。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties$Logs",
+      "defaultValue": "INFO"
+    },
+    {
+      "name": "wind.tianshu.logs.logger-names",
+      "type": "java.util.List<java.lang.String>",
+      "description": "挂接的 logger 名称；ROOT 及明确的非 additive logger，不改变原有输出。",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties$Logs",
+      "defaultValue": [
+        "ROOT"
+      ]
     }
   ]
 }

@@ -117,6 +117,11 @@ java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.ti
 | TIANSHU_PORT | 8080 | HTTP端口，0表示由系统分配并在启动输出实际端口 |
 | TIANSHU_HTTP_THREADS | 16 | 固定HTTP线程数，等待队列有界 |
 | TIANSHU_SHUTDOWN_SECONDS | 30 | 等待本地HTTP、健康和扫描退出的预算 |
+| TIANSHU_LOG_ENABLED | false | 是否启用独立日志副本；true时必须同时提供下列三个预算变量 |
+| TIANSHU_LOG_DIR | `${TIANSHU_DATA_DIR}/logs` | 独立日志目录，不与调度库目录混用 |
+| TIANSHU_LOG_RETENTION_DAYS | 无（启用时必填） | 从 Attempt 创建时间计算的固定保留天数 |
+| TIANSHU_LOG_MAX_ATTEMPT_BYTES | 无（启用时必填） | 单 Attempt 日志预算，至少 4096 字节 |
+| TIANSHU_LOG_MAX_TOTAL_BYTES | 无（启用时必填） | 日志根总预算，需额外容纳归档元数据 |
 
 Worker连接 `http://<host>:<port>/worker/v2/`，缺省无需凭据。GET `/health/live`表示宿主仍能响应，GET `/health/ready`表示正在接单且近期存储检查成功；返回200或503，不返回内部诊断。就绪不是业务结果或执行权证明，满载时探针也可能不可达。直接Java宿主使用 `WindJobServerHost.start(options)`，必须在JVM启动前自行配置HTTP全局超时；main则在HTTP初始化前设定默认限制，`-D`可显式覆盖。本机JDK25请求/响应时限实际单位为秒，跨JDK升级需重新核验。
 
@@ -136,7 +141,7 @@ SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP
 
 Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能力，不引入MobX、路由或查询框架。从仓库根目录先运行 `npm --prefix console ci`，再运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev`，访问 `http://127.0.0.1:8090`。`npm --prefix console run build` 执行类型检查并产出dist静态资源；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。该前端工程不加入Maven reactor。
 
-当前已有历史重跑入口，尚无网页日志，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
+当前已有历史重跑和执行日志入口。日志采集默认关闭；显式启用时需应用提供具名脱敏器，Server 使用独立有界日志目录保存 Attempt 副本，Console 以纯文本分页查询。日志故障、缺失和截断不改变业务结果；这不等于完整日志平台。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
 
 ## 管理 HTTP v1
 

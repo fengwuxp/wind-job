@@ -1,3 +1,4 @@
+import { AttemptLogs } from './AttemptLogs';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert, Button, Input, Tabs } from 'antd';
@@ -541,7 +542,7 @@ export default function App() {
                     </Grid> : <p className="help">{view.resolutions === null ? '核实记录尚未读取成功。' : '本次查询没有已加载的核实记录。'}</p>}
                     {more('resolutions', () => loadResolutions(true), '加载更多核实记录')}
                   </section>
-                  {view.attempts.length ? <Grid headers={['代次 / 执行标识', '状态', 'Worker', '授权 / 结束时间', '结果摘要']}>{view.attempts.map(item => <tr key={item.attemptId}><td>{item.attemptNumber}<span className="cell-note mono">{item.attemptId}</span></td><td><Status value={item.state} /></td><td className="mono">{item.workerId}</td><td>{date(item.claimedAt)}<span className="cell-note">{date(item.finishedAt)}</span></td><td>{text(item.detail)}</td></tr>)}</Grid> : <p className="muted">当前没有已加载的执行尝试。</p>}{more('attempts', () => loadAttempts(true))}
+                  {view.attempts.length ? <Grid headers={['代次 / 执行标识', '状态', 'Worker', '授权 / 结束时间', '结果摘要', '业务日志']}>{view.attempts.map(item => <tr key={item.attemptId}><td>{item.attemptNumber}<span className="cell-note mono">{item.attemptId}</span></td><td><Status value={item.state} /></td><td className="mono">{item.workerId}</td><td>{date(item.claimedAt)}<span className="cell-note">{date(item.finishedAt)}</span></td><td>{text(item.detail)}</td><td><AttemptLogs application={view.application} jobName={job.key.name} runId={run.runId} workItemId={shard.workItemId} attemptId={item.attemptId} /></td></tr>)}</Grid> : <p className="muted">当前没有已加载的执行尝试。</p>}{more('attempts', () => loadAttempts(true))}
                 </div>}
               </div>
               <details className="subsection"><summary>本轮取消记录</summary><div className="actions"><Button data-action="load-cancellations" disabled={view.loading.cancellations} onClick={() => invoke(loadCancellations)}>读取取消记录</Button></div>{feedback('cancellations', loadCancellations)}<div id="cancellation-history">{view.cancellations && (view.cancellations.length ? <><pre>{JSON.stringify(view.cancellations, null, 2)}</pre><p className="help">最多显示100条，完整历史请使用管理接口分页查询。</p></> : <p className="help">没有取消记录。</p>)}</div></details>

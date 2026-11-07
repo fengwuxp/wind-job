@@ -12,6 +12,11 @@
     <description>天枢应用内 Worker 的 Spring Boot 装配与生命周期</description>
     <dependencies>
         <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
             <groupId>com.wind.tianshu</groupId>
             <artifactId>wind-tianshu-client</artifactId>
             <version>${project.version}</version>

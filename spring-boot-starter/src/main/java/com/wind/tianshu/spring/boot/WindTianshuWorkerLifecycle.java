@@ -1,16 +1,21 @@
 package com.wind.tianshu.spring.boot;
 
+import ch.qos.logback.classic.LoggerContext;
 import com.wind.tianshu.client.HandlerBinding;
+import com.wind.tianshu.client.WindJobLogs;
 import com.wind.tianshu.client.WindJobWorker;
 import com.wind.tianshu.client.http.HttpSchedulerClient;
+import com.wind.tianshu.client.logback.WindJobLogbackAppender;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.JobContext;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.util.ClassUtils;
 
 import java.net.URI;
 import java.time.Duration;
@@ -25,6 +30,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
+import java.util.function.UnaryOperator;
 
 /**
  * 单个 Spring 上下文中的 Worker 资源所有者，启动时声明处理器，不创建服务端任务。
@@ -49,6 +55,8 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
 
     private final @Nullable BiConsumer<JobContext, Throwable> failureObserver;
 
+    private final @Nullable UnaryOperator<String> logSanitizer;
+
     private final Object monitor = new Object();
 
     private final CountDownLatch startupFinished = new CountDownLatch(1);
@@ -64,6 +72,10 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
     private @Nullable HttpSchedulerClient client;
 
     private @Nullable WindJobWorker worker;
+
+    private @Nullable WindJobLogs logs;
+
+    private Runnable detachLogs = () -> { };
 
     /**
      * 在创建线程或 HTTP 资源之前校验实际生效配置；通常由自动装配调用。
@@ -88,10 +100,35 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
      */
     public WindTianshuWorkerLifecycle(WindTianshuProperties properties, @Nullable String application,
                                       List<HandlerBinding<?>> bindings, @Nullable BiConsumer<JobContext, Throwable> failureObserver) {
+        this(properties, application, bindings, failureObserver, null);
+    }
+
+    /**
+     * 可选采集日志；原诊断回调与日志上传分别保持，日志失败不改变业务回报。
+     *
+     * @param properties 本上下文配置；开启 logs 时要求应用实际使用 Logback
+     * @param application 应用声明
+     * @param bindings 本地处理器绑定
+     * @param failureObserver 可选本地诊断回调，语义与旧构造器相同
+     * @param logSanitizer 开启采集时必须显式提供，发送线程执行；失败不回退原文
+     */
+    public WindTianshuWorkerLifecycle(WindTianshuProperties properties, @Nullable String application,
+                                      List<HandlerBinding<?>> bindings, @Nullable BiConsumer<JobContext, Throwable> failureObserver,
+                                      @Nullable UnaryOperator<String> logSanitizer) {
         this.properties = properties;
         this.application = application(application);
         this.endpoint = endpoint(properties.serverUri());
         this.failureObserver = failureObserver;
+        this.logSanitizer = logSanitizer;
+        if (properties.logs().enabled()) {
+            if (logSanitizer == null) {
+                throw new IllegalArgumentException("开启日志采集必须提供 windTianshuLogSanitizer 脱敏器");
+            }
+            if (!ClassUtils.isPresent("ch.qos.logback.classic.LoggerContext", getClass().getClassLoader())) {
+                throw new IllegalArgumentException("开启日志采集需要应用使用 Logback");
+            }
+            LogbackSupport.validateProvider();
+        }
         if (properties.capacity() < 1 || properties.capacity() > 128) {
             throw new IllegalArgumentException("Worker 容量必须在 1 至 128 之间");
         }
@@ -128,22 +165,30 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
                 throw new IllegalStateException("Worker 生命周期只允许启动一次");
             }
             startAttempted = true;
-            HttpSchedulerClient transport = new HttpSchedulerClient(endpoint, application, properties.requestTimeout());
             try {
+                HttpSchedulerClient transport = new HttpSchedulerClient(endpoint, application, properties.requestTimeout());
+                client = transport;
+                if (logSanitizer != null && properties.logs().enabled()) {
+                    logs = new WindJobLogs(endpoint.resolve("/"), application, transport.workerId(), logSanitizer);
+                    detachLogs = LogbackSupport.install(logs, properties.logs());
+                }
                 if (failureObserver == null) {
                     created = new WindJobWorker(transport, application, transport.workerId(), bindings, properties.capacity(),
-                            properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval());
+                            properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval(), logs);
                 } else {
                     created = new WindJobWorker(transport, application, transport.workerId(), bindings, properties.capacity(),
-                            properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval(), failureObserver);
+                            properties.pollInterval(), properties.renewInterval(), properties.safetyMargin(), properties.statusInterval(), failureObserver, logs);
                 }
             } catch (RuntimeException | Error failure) {
-                transport.close();
                 startupFinished.countDown();
-                terminated.complete(null);
+                beginStop();
+                try {
+                    awaitStopped();
+                } catch (RuntimeException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
                 throw failure;
             }
-            client = transport;
             worker = created;
             running = true;
         }
@@ -165,7 +210,7 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
     }
 
     /**
-     * 启动声明和排空中仍为 true；仅在 Worker 真实退出且 HTTP 客户端关闭后为 false。
+     * 启动声明和排空中仍为 true；仅在 Worker、日志发送真实退出且 HTTP 客户端关闭后为 false。
      */
     @Override
     public boolean isRunning() {
@@ -181,7 +226,7 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
     }
 
     /**
-     * 停止领取并异步等待真实退出。callback 仅在 Worker 及自有通信资源关闭后执行。
+     * 停止领取并异步等待真实退出。callback 仅在 Worker、日志及自有通信资源关闭后执行。
      * 宽限后只诊断未退出，不提前调用 callback；Spring 阶段等待另由宿主配置。
      */
     @Override
@@ -215,31 +260,46 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
             stopping = true;
             WindJobWorker active = worker;
             HttpSchedulerClient transport = client;
-            if (active == null || transport == null) {
+            if (active == null && transport == null && logs == null) {
                 startupFinished.countDown();
                 running = false;
                 terminated.complete(null);
                 return;
             }
-            active.shutdown(properties.shutdownGrace());
+            if (active != null) {
+                active.shutdown(properties.shutdownGrace());
+            }
             ExecutorService cleanup = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("tianshu-worker-stop").factory());
             cleanup.execute(() -> finishStop(active, transport, cleanup));
         }
     }
 
-    private void finishStop(WindJobWorker active, HttpSchedulerClient transport, ExecutorService cleanup) {
+    private void finishStop(@Nullable WindJobWorker active, @Nullable HttpSchedulerClient transport, ExecutorService cleanup) {
         long startedAt = System.nanoTime();
         boolean interrupted = false;
         boolean warned = false;
+        boolean logsClosing = false;
         try {
             while (true) {
                 try {
                     boolean startupDone = startupFinished.await(1, TimeUnit.SECONDS);
-                    if (startupDone && active.awaitTermination(Duration.ofSeconds(1))) {
-                        transport.close();
-                        running = false;
-                        terminated.complete(null);
-                        return;
+                    boolean workerDone = startupDone && (active == null || active.awaitTermination(Duration.ofSeconds(1)));
+                    if (workerDone) {
+                        if (!logsClosing) {
+                            detachLogs.run();
+                            if (logs != null) {
+                                logs.shutdown(properties.shutdownGrace());
+                            }
+                            logsClosing = true;
+                        }
+                        if (logs == null || logs.awaitTermination(Duration.ofSeconds(1))) {
+                            if (transport != null) {
+                                transport.close();
+                            }
+                            running = false;
+                            terminated.complete(null);
+                            return;
+                        }
                     }
                 } catch (InterruptedException interruption) {
                     // 中断收尾线程不能证明业务已经退出；继续保留资源，结束时恢复中断标志。
@@ -247,7 +307,7 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
                 }
                 if (!warned && System.nanoTime() - startedAt >= properties.shutdownGrace().toNanos()) {
                     warned = true;
-                    log.warn("天枢 Worker 关闭宽限已过，业务或通信仍未退出，application={}", application);
+                    log.warn("天枢 Worker 关闭宽限已过，业务、日志或通信仍未退出，application={}", application);
                 }
             }
         } catch (RuntimeException | Error failure) {
@@ -306,5 +366,22 @@ public final class WindTianshuWorkerLifecycle implements SmartLifecycle, Disposa
             throw new IllegalArgumentException("Worker 时间配置必须为正数，安全余量可为零");
         }
         value.toNanos();
+    }
+
+    /** 只在明确启用后加载此类，缺少可选 Logback 不影响原 Worker 路径。 */
+    private static final class LogbackSupport {
+
+        private static void validateProvider() {
+            if (!(LoggerFactory.getILoggerFactory() instanceof LoggerContext)) {
+                throw new IllegalArgumentException("开启日志采集需要应用实际使用 Logback provider");
+            }
+        }
+
+        private static Runnable install(WindJobLogs logs, WindTianshuProperties.Logs properties) {
+            var context = (LoggerContext) LoggerFactory.getILoggerFactory();
+            WindJobLogbackAppender appender = WindJobLogbackAppender.install(context, logs,
+                    properties.minimumLevel(), properties.loggerNames());
+            return appender::close;
+        }
     }
 }

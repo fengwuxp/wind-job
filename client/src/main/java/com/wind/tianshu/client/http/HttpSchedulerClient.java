@@ -350,7 +350,7 @@ public final class HttpSchedulerClient implements SchedulerClient, AutoCloseable
     private record WireResponse(int status, JsonNode body) {
     }
 
-    private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+    static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
 
         private final CompletableFuture<byte[]> result = new CompletableFuture<>();
 

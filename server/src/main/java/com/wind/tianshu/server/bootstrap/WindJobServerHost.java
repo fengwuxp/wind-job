@@ -8,8 +8,11 @@ import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
 import com.wind.tianshu.server.WindJobServer;
 import com.wind.tianshu.server.http.WindJobHttpHandler;
 import com.wind.tianshu.server.http.WindJobManagementHttpHandler;
+import com.wind.tianshu.server.http.WindJobLogHttpHandler;
+import com.wind.tianshu.server.logging.AttemptLogArchive;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -55,6 +58,8 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private final Duration shutdownTimeout;
 
+    private final @Nullable WindJobLogHttpHandler logs;
+
     private volatile boolean accepting;
 
     private volatile boolean storageAvailable;
@@ -76,6 +81,10 @@ public final class WindJobServerHost implements AutoCloseable {
                 new ArrayBlockingQueue<>(options.httpThreads() * 4), Thread.ofPlatform().name("tianshu-http-", 0).factory(),
                 new ThreadPoolExecutor.AbortPolicy());
         this.healthExecutor = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("tianshu-health").factory());
+        var logOptions = options.logs();
+        this.logs = logOptions == null ? null : new WindJobLogHttpHandler(new AttemptLogArchive(logOptions.directory(),
+                logOptions.retention(), logOptions.maxAttemptBytes(), logOptions.maxTotalBytes(), store,
+                Clock.systemDefaultZone(), JsonMapper.builder().build()));
     }
 
     /**
@@ -132,8 +141,21 @@ public final class WindJobServerHost implements AutoCloseable {
                 respond(exchange, 503, "{\"version\":1,\"error\":\"UNAVAILABLE\"}");
                 return;
             }
-            management.handle(exchange);
+            if (logs != null && WindJobLogHttpHandler.isManagementLogPath(exchange.getRequestURI().getRawPath())) {
+                logs.handle(exchange);
+            } else {
+                management.handle(exchange);
+            }
         });
+        if (logs != null) {
+            listener.createContext("/logs/v1/", exchange -> {
+                if (!accepting) {
+                    respond(exchange, 503, "{\"version\":1,\"error\":\"UNAVAILABLE\"}");
+                    return;
+                }
+                logs.handle(exchange);
+            });
+        }
         listener.createContext("/health/live", exchange -> health(exchange, "/health/live", false));
         listener.createContext("/health/ready", exchange -> health(exchange, "/health/ready", true));
         listener.createContext("/", exchange -> respond(exchange, 404, "{\"status\":\"NOT_FOUND\"}"));
@@ -219,6 +241,9 @@ public final class WindJobServerHost implements AutoCloseable {
         scheduler.shutdownScheduling();
         scheduler.shutdownReconciliation();
         healthExecutor.shutdown();
+        if (logs != null) {
+            logs.shutdown();
+        }
         if (!listenerStopped) {
             int delay = 0;
             if (listenerStarted) {
@@ -233,12 +258,16 @@ public final class WindJobServerHost implements AutoCloseable {
             boolean healthStopped = healthExecutor.awaitTermination(remaining(startedAt, budget).toNanos(), TimeUnit.NANOSECONDS);
             boolean schedulingStopped = scheduler.awaitSchedulingTermination(remaining(startedAt, budget));
             boolean reconciliationStopped = scheduler.awaitReconciliationTermination(remaining(startedAt, budget));
-            if (!httpStopped || !healthStopped || !schedulingStopped || !reconciliationStopped) {
+            boolean logsStopped = logs == null || logs.awaitTermination(remaining(startedAt, budget));
+            if (!httpStopped || !healthStopped || !schedulingStopped || !reconciliationStopped || !logsStopped) {
                 throw new SchedulerException(SchedulerError.UNAVAILABLE, "Server 本地任务尚未退出，存储仍保持占用");
             }
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new SchedulerException(SchedulerError.UNAVAILABLE, "Server 关闭等待被中断，存储仍保持占用", failure);
+        }
+        if (logs != null) {
+            logs.close();
         }
         store.close();
         closed = true;

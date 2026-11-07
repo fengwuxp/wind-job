@@ -68,6 +68,8 @@ public final class WindJobWorker {
     private final Map<String, HandlerBinding<?>> bindings;
     private final Map<String, HandlerCapability> capabilities;
     private final BiConsumer<JobContext, Throwable> failureObserver;
+
+    private final @Nullable WindJobLogs logs;
     private final Semaphore slots;
     private final int capacity;
     private final long pollNanos;
@@ -115,6 +117,14 @@ public final class WindJobWorker {
                 WindJobWorker::logFailure);
     }
 
+    /** 使用原有受控摘要诊断，并可选采集执行日志；日志资源由宿主独立关闭。 */
+    public WindJobWorker(SchedulerClient scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
+                         int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin, Duration statusInterval,
+                         @Nullable WindJobLogs logs) {
+        this(scheduler, application, workerId, handlers, capacity, pollInterval, renewInterval, safetyMargin, statusInterval,
+                WindJobWorker::logFailure, logs);
+    }
+
     /**
      * 为业务和输入转换失败提供本地诊断出口；旧构造器仅记录执行关联及错误类型，不输出异常原文。
      * 回调在执行线程同步调用，必须快速且有界；不得以阻塞远端日志服务延长任务执行。
@@ -126,6 +136,16 @@ public final class WindJobWorker {
     public WindJobWorker(SchedulerClient scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
                          int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin, Duration statusInterval,
                          BiConsumer<JobContext, Throwable> failureObserver) {
+        this(scheduler, application, workerId, handlers, capacity, pollInterval, renewInterval, safetyMargin, statusInterval,
+                failureObserver, null);
+    }
+
+    /**
+     * @param logs 可选的执行日志采集器；日志的关闭和上传由宿主独立管理，不参与业务回报
+     */
+    public WindJobWorker(SchedulerClient scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
+                         int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin, Duration statusInterval,
+                         BiConsumer<JobContext, Throwable> failureObserver, @Nullable WindJobLogs logs) {
         if (application.isBlank() || workerId.isBlank() || capacity < 1 || handlers.isEmpty()
                 || pollInterval.isNegative() || pollInterval.isZero() || renewInterval.isNegative() || renewInterval.isZero()
                 || safetyMargin.isNegative()) {
@@ -135,6 +155,7 @@ public final class WindJobWorker {
         this.application = application;
         this.workerId = workerId;
         this.failureObserver = Objects.requireNonNull(failureObserver, "本地诊断回调不能为空");
+        this.logs = logs;
         Map<String, HandlerBinding<?>> local = new HashMap<>();
         Map<String, HandlerCapability> declared = new HashMap<>();
         for (HandlerBinding<?> handler : handlers) {
@@ -634,6 +655,13 @@ public final class WindJobWorker {
     }
 
     private @Nullable ReportExecutionRequest perform(HandlerBinding<?> binding, ActiveExecution execution) {
+        if (logs != null) {
+            return logs.capture(execution.context(), () -> performInScope(binding, execution));
+        }
+        return performInScope(binding, execution);
+    }
+
+    private @Nullable ReportExecutionRequest performInScope(HandlerBinding<?> binding, ActiveExecution execution) {
         ExecutionOutcome outcome;
         boolean retryable = false;
         boolean yieldRequested = false;
@@ -680,6 +708,9 @@ public final class WindJobWorker {
     }
 
     private void observeFailure(JobContext context, Throwable failure) {
+        if (logs != null) {
+            logs.failure(failure);
+        }
         try {
             failureObserver.accept(context, failure);
         } catch (RuntimeException observerFailure) {

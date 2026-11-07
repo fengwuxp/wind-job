@@ -148,3 +148,10 @@ fieldset:disabled input,fieldset:disabled textarea,fieldset:disabled select { ba
 .rerun-shards th { position:sticky; top:0; z-index:1; }
 #rerun-confirm { margin-top:16px; }
 .rerun-editor .form-grid { margin-bottom:18px; }
+
+.log-notice { margin-top: 16px; }
+.log-identity, .log-logger { overflow-wrap: anywhere; }
+.log-event { border-top: 1px solid #e5e7eb; padding: 16px 0; }
+.log-event-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.log-logger { color: #667085; font-size: 12px; margin-top: 4px; }
+.log-event pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }

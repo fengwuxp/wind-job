@@ -2,6 +2,11 @@ package com.wind.tianshu.support;
 
 import com.wind.tianshu.client.HandlerBinding;
 import com.wind.tianshu.client.WindJobWorker;
+import com.wind.tianshu.client.WindJobLogs;
+import com.wind.tianshu.client.logback.WindJobLogbackAppender;
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.Level;
+import org.slf4j.LoggerFactory;
 import com.wind.tianshu.client.http.HttpSchedulerClient;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.exception.WindJobFailureException;
@@ -46,10 +51,15 @@ public final class ConsoleTestServer {
         }
         JdbcTemplate business = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:file:" + directory.resolve("business"), "sa", ""));
         business.execute("CREATE TABLE processed(run_id VARCHAR(256), shard_index INT, input VARCHAR(2048), PRIMARY KEY(run_id,shard_index))");
-        WindJobServerOptions options = new WindJobServerOptions(data, "127.0.0.1", 0, 8, Duration.ofSeconds(10));
+        WindJobServerOptions options = new WindJobServerOptions(data, "127.0.0.1", 0, 8, Duration.ofSeconds(10),
+                new WindJobServerOptions.LogOptions(directory.resolve("logs"), Duration.ofDays(1), 1024 * 1024, 8 * 1024 * 1024));
         try (WindJobServerHost host = WindJobServerHost.start(options);
              HttpSchedulerClient client = new HttpSchedulerClient(URI.create("http://127.0.0.1:" + host.address().getPort() + "/worker/v2/"),
-                     "billing", Duration.ofSeconds(2))) {
+                     "billing", Duration.ofSeconds(2));
+             WindJobLogs logs = new WindJobLogs(URI.create("http://127.0.0.1:" + host.address().getPort() + "/"), "billing", client.workerId(),
+                     text -> text.replace("secret-value", "[已脱敏]"));
+             WindJobLogbackAppender ignored = WindJobLogbackAppender.install((LoggerContext) LoggerFactory.getILoggerFactory(), logs, "INFO", List.of("tianshu.browser.business"))) {
+            ((LoggerContext) LoggerFactory.getILoggerFactory()).getLogger("tianshu.browser.business").setLevel(Level.INFO);
             HandlerCapability capability = new HandlerCapability("console-sample-v1", RecoveryMode.AFTER_FAILURE);
             HandlerBinding<String> sample = new HandlerBinding<>("sample", capability, value -> value, (input, execution) -> {
                 execution.checkActive();
@@ -76,8 +86,15 @@ public final class ConsoleTestServer {
                     throw new WindJobFailureException(WindJobFailureException.Kind.UNCONFIRMED, "测试完成确认不可用");
                 }
             });
-            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow, unknown, history), 4,
-                    Duration.ofMillis(50), Duration.ofMillis(200), Duration.ofMillis(50));
+            HandlerBinding<String> logging = new HandlerBinding<>("logs", capability, value -> value, (input, execution) -> {
+                for (int index = 1; index <= 65; index++) {
+                    LoggerFactory.getLogger("tianshu.browser.business").info("业务日志 {} secret-value <script>window.logExecuted=true</script>", index);
+                }
+                LoggerFactory.getLogger("tianshu.browser.business").info("截断样例 {}", "长".repeat(9000));
+                throw new WindJobFailureException(WindJobFailureException.Kind.NON_RETRYABLE, "业务异常 secret-value");
+            });
+            WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(sample, slow, unknown, history, logging), 4,
+                    Duration.ofMillis(50), Duration.ofMillis(200), Duration.ofMillis(50), Duration.ofSeconds(10), logs);
             try {
                 worker.start();
                 System.out.println("TIANSHU_BROWSER_SERVER " + host.address().getPort());
@@ -97,6 +114,10 @@ public final class ConsoleTestServer {
                 worker.shutdown(Duration.ofSeconds(3));
                 if (!worker.awaitTermination(Duration.ofSeconds(40))) {
                     throw new IllegalStateException("测试Worker未在授权期限内退出");
+                }
+                logs.shutdown(Duration.ofSeconds(5));
+                if (!logs.awaitTermination(Duration.ofSeconds(10))) {
+                    throw new IllegalStateException("测试日志发送器尚未退出");
                 }
                 System.out.println("TIANSHU_BROWSER_BUSINESS_ROWS " + business.queryForObject("SELECT COUNT(*) FROM processed", Integer.class));
                 System.out.flush();

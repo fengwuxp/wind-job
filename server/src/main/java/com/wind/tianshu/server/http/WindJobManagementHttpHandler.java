@@ -512,7 +512,7 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         return parts;
     }
 
-    private static Map<String, String> query(HttpExchange exchange) {
+    static Map<String, String> query(HttpExchange exchange) {
         String raw = exchange.getRequestURI().getRawQuery();
         if (raw == null || raw.isEmpty()) {
             return Map.of();
@@ -532,7 +532,7 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         return values;
     }
 
-    private static String decode(String raw) {
+    static String decode(String raw) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(raw.length());
         for (int index = 0; index < raw.length();) {
             char ch = raw.charAt(index);
@@ -568,7 +568,7 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         }
     }
 
-    private static String identity(String value) {
+    static String identity(String value) {
         return identity(value, 256);
     }
 
