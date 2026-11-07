@@ -8,6 +8,9 @@ package com.wind.tianshu.enums;
  */
 public enum RunTriggerType {
     MANUAL,
+
+    /** 基于已结束运行快照的人工重跑。 */
+    RERUN,
     SCHEDULED,
     MISFIRE_DELAY,
     MISFIRE_BLOCKED

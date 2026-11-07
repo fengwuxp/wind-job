@@ -8,6 +8,7 @@ import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobRunRerun;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
@@ -22,6 +23,7 @@ import com.wind.tianshu.model.request.ChangeJobStateRequest;
 import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ExecutionAssignment;
@@ -131,6 +133,19 @@ public interface SchedulerStore {
      * null 参数表示使用定义默认值。本方法仅承接显式触发；周期推进由 acceptScheduledRun 使用独立去重空间。
      */
     JobRun acceptShardRun(JobKey key, long expectedVersion, String triggerId, Instant scheduledAt, @Nullable String parameters);
+
+    /**
+     * 原子重跑已结束的正式运行：先比较完整原请求，再复核当前治理版本、源分片版本、能力、风险与运行互斥。
+     * 所选 UNKNOWN 须已有业务核实且旧执行风险解除；不将同轮自动恢复承诺扩展到跨轮。
+     * 来源、原片号/总数/参数、首次新 Run、全部所选工作和审计同事务提交；时刻来自存储。
+     * 同请求重放返回首次 OPEN 快照，不表示当前状态或业务完成；异内容 REQUEST_CONFLICT，状态或版本 STATE_CONFLICT。
+     * @param request 明确的来源选择及治理版本、请求身份与操作者声明
+     * @return 首次受理的新运行快照；原 Run、工作和 Attempt 历史保持
+     */
+    JobRun acceptRerun(RerunJobRequest request);
+
+    /** 查询指定新运行的首次重跑受理事实；普通运行或不存在为 null，不可用抛错，须遵守存储生命周期。 */
+    @Nullable JobRunRerun findRunRerun(String runId);
 
     /**
      * 只领取固定分片工作，不得将旧任意工作映射为分片。领取和旧协议共享请求身份作用域；

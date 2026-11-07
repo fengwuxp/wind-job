@@ -154,7 +154,7 @@ class EmbeddedStoreMigrationTests {
         }
     }
 
-    /** 版本已标记为2后同步或关闭确认失败，真实子JVM仍必须保留隔离标记，原库字节不变。 */
+    /** 版本已标记为3后同步或关闭确认失败，真实子JVM仍必须保留隔离标记，原库字节不变。 */
     @Test
     void testPostVersionSynchronizationAndCloseFailureKeepCopyIsolated() throws Exception {
         for (String mode : List.of("sync-after", "close-after")) {
@@ -181,7 +181,7 @@ class EmbeddedStoreMigrationTests {
                  var statement = connection.createStatement();
                  var rows = statement.executeQuery("SELECT schema_version FROM t_tianshu_schema WHERE id=1")) {
                 assertTrue(rows.next());
-                assertEquals(2, rows.getInt(1), "必须实际越过版本标记后才证明末端失败隔离");
+                assertEquals(3, rows.getInt(1), "必须实际越过版本标记后才证明末端失败隔离");
             }
             assertThrows(SchedulerException.class, () -> open(target));
         }

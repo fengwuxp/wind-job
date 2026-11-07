@@ -19,6 +19,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,7 +32,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 固定 schema 1 的历史数据夹具；仅为迁移和精确时间查询提供旧文件，不实现调度规则。
+ * 固定 schema 1/2 的历史数据夹具；仅为迁移和精确时间查询提供旧文件，不实现调度规则。
  *
  * @author wuxp
  * @since 2026-11-06
@@ -43,15 +44,25 @@ public final class LegacyEmbeddedDatabase implements AutoCloseable {
     private static final HandlerCapability CAPABILITY = new HandlerCapability("legacy-v1", RecoveryMode.NONE);
     private final Connection connection;
     private final JdbcTemplate jdbc;
+    private final int schemaVersion;
     private final Set<JobKey> jobs = new HashSet<>();
 
     /** @param directory 测试专用新目录；使用冻结旧DDL，不从当前生产schema反推旧数据。 */
     public LegacyEmbeddedDatabase(Path directory) throws Exception {
+        this(directory, 1);
+    }
+
+    /** @param schemaVersion 冻结旧 DDL 的版本，仅支持 1 或 2。 */
+    public LegacyEmbeddedDatabase(Path directory, int schemaVersion) throws Exception {
+        if (schemaVersion != 1 && schemaVersion != 2) {
+            throw new IllegalArgumentException("旧夹具只支持 schema 1/2");
+        }
+        this.schemaVersion = schemaVersion;
         Files.createDirectory(directory);
         Files.createFile(directory.resolve("scheduler.lock"));
         connection = DriverManager.getConnection("jdbc:h2:file:" + directory.resolve("scheduler") + ";WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE", "sa", "");
         jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
-        ScriptUtils.executeSqlScript(connection, new ClassPathResource("embedded-schema-v1.sql"));
+        ScriptUtils.executeSqlScript(connection, new ClassPathResource("embedded-schema-v" + schemaVersion + ".sql"));
     }
 
     /** @return 仅供测试准备坏旧数据或未知版本，不用于被测操作的实现。 */
@@ -76,8 +87,16 @@ public final class LegacyEmbeddedDatabase implements AutoCloseable {
         ExecutionAttemptState attemptState = unknown ? ExecutionAttemptState.UNCONFIRMED : ExecutionAttemptState.valueOf(state.name());
         ExecutionAttempt attempt = new ExecutionAttempt("attempt-" + runId, work.workItemId(), 1, "old-worker", attemptState,
                 acceptedAt, acceptedAt.plusSeconds(10), acceptedAt.plusSeconds(60), acceptedAt.plusSeconds(1), "旧结果", "old-start");
-        jdbc.update("INSERT INTO t_tianshu_run(run_id,application,job_name,state,version,sharded,snapshot) VALUES(?,?,?,?,?,?,?)",
-                identity(runId), identity(key.application()), identity(key.name()), state.name(), run.version(), true, MAPPER.writeValueAsString(run));
+        ObjectNode snapshot = (ObjectNode) MAPPER.valueToTree(run);
+        snapshot.remove("sourceRunId");
+        if (schemaVersion == 1) {
+            jdbc.update("INSERT INTO t_tianshu_run(run_id,application,job_name,state,version,sharded,snapshot) VALUES(?,?,?,?,?,?,?)",
+                    identity(runId), identity(key.application()), identity(key.name()), state.name(), run.version(), true, MAPPER.writeValueAsString(snapshot));
+        } else {
+            jdbc.update("INSERT INTO t_tianshu_run(run_id,application,job_name,state,version,sharded,snapshot,accepted_second,accepted_nano) VALUES(?,?,?,?,?,?,?,?,?)",
+                    identity(runId), identity(key.application()), identity(key.name()), state.name(), run.version(), true,
+                    MAPPER.writeValueAsString(snapshot), acceptedAt.getEpochSecond(), acceptedAt.getNano());
+        }
         jdbc.update("INSERT INTO t_tianshu_work VALUES(?,?,?,?,?,?,?,?,?,?,?)", identity(work.workItemId()), identity(runId), identity("0"), 0,
                 workState.name(), 3L, null, unknown, acceptedAt.getEpochSecond(), acceptedAt.getNano(), MAPPER.writeValueAsString(work));
         jdbc.update("INSERT INTO t_tianshu_attempt VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", identity(attempt.attemptId()), identity(work.workItemId()), 1,

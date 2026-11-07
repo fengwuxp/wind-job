@@ -14,10 +14,12 @@ import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.spi.model.WorkContext;
 import com.wind.tianshu.support.ExecutionTransitions;
+import com.wind.tianshu.support.RerunTransitions;
 import com.wind.tianshu.support.ExecutionInputLimits;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobRunRerun;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
@@ -39,6 +41,7 @@ import com.wind.tianshu.support.ScheduleTransitions.Fire;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
@@ -61,7 +64,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
@@ -387,6 +392,50 @@ public final class H2SchedulerStore implements SchedulerStore {
             insert("shard_trigger", triggerKey, new ShardTrigger(expectedVersion, scheduledAt, parameters));
             return run;
         });
+    }
+
+    @Override
+    public JobRun acceptRerun(RerunJobRequest request) {
+        return atomic(() -> {
+            String requestKey = key(request.jobKey().application(), request.jobKey().name(), request.requestId());
+            JobRunRerun previous = read("rerun", requestKey, JobRunRerun.class);
+            if (previous != null) {
+                requireSameRequest(previous.request(), request);
+                return previous.run();
+            }
+            JobDefinition current = required(findJob(request.jobKey()));
+            JobRun source = required(findRun(request.sourceRunId()));
+            HandlerCapability declared = read("handler_capability", key(source.jobKey().application(), source.handlerKey()), HandlerCapability.class);
+            RerunTransitions.validateSource(request, current, source, declared);
+            requireState(!hasUnfinishedRun(request.jobKey(), null), "任务还有未收尾运行、授权或旧协议风险");
+            Map<Integer, JobWorkItem> selected = new HashMap<>();
+            for (JobWorkItem work : works(source.runId())) {
+                if (work.shard() != null && request.sourceShardVersions().containsKey(work.shard().index())) {
+                    RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), recentResolutions(work));
+                    requireState(attempts(work.workItemId()).stream().noneMatch(H2SchedulerStore::hasAuthorization), "来源分片仍有活动授权");
+                    requireState(selected.putIfAbsent(work.shard().index(), work) == null, "来源运行包含重复片号");
+                }
+            }
+            requireState(selected.size() == request.sourceShardVersions().size(), "来源分片不存在");
+            Instant acceptedAt = clock.instant();
+            String runId = UUID.randomUUID().toString();
+            JobRun rerun = new JobRun(runId, source.jobKey(), source.definitionVersion(), source.handlerKey(),
+                    source.parameters(), source.executionPolicy(), "rerun:" + runId, source.scheduledAt(), acceptedAt,
+                    JobRunState.OPEN, null, 1L, source.sharding(), source.handlerCapability(), source.schedule(), RunTriggerType.RERUN, source.runId());
+            insert("run", rerun.runId(), rerun);
+            for (JobWorkItem sourceWork : selected.values()) {
+                JobWorkItem work = new JobWorkItem(UUID.randomUUID().toString(), rerun.runId(), sourceWork.workKey(), sourceWork.parameters(),
+                        JobWorkItemState.READY, null, false, acceptedAt, 1L, sourceWork.shard());
+                insert("work", work.workItemId(), work);
+            }
+            insert("rerun", requestKey, new JobRunRerun(request, rerun, acceptedAt));
+            return rerun;
+        });
+    }
+
+    @Override
+    public @Nullable JobRunRerun findRunRerun(String runId) {
+        return atomic(() -> all("rerun", JobRunRerun.class).stream().filter(value -> value.run().runId().equals(runId)).findFirst().orElse(null));
     }
 
     private JobRun createShardRun(JobDefinition current, String triggerId, Instant scheduledAt, String parameters, Instant now, RunTriggerType trigger) {
@@ -985,7 +1034,7 @@ public final class H2SchedulerStore implements SchedulerStore {
     private JobRun saveRun(JobRun run, JobRunState state, @Nullable Instant cancelRequestedAt) {
         JobRun result = new JobRun(run.runId(), run.jobKey(), run.definitionVersion(), run.handlerKey(), run.parameters(), run.executionPolicy(),
                 run.triggerId(), run.scheduledAt(), run.acceptedAt(), state, cancelRequestedAt, run.version() + 1, run.sharding(), run.handlerCapability(),
-                run.schedule(), run.trigger());
+                run.schedule(), run.trigger(), run.sourceRunId());
         save("run", result.runId(), result);
         return result;
     }
@@ -1003,6 +1052,7 @@ public final class H2SchedulerStore implements SchedulerStore {
         return all("attempt", ExecutionAttempt.class).stream().filter(attempt -> attempt.workItemId().equals(workItemId))
                 .sorted(Comparator.comparingInt(ExecutionAttempt::attemptNumber)).toList();
     }
+
 
     private int budgetAttempts(String workItemId) {
         return (int) attempts(workItemId).stream().filter(attempt -> attempt.state() != ExecutionAttemptState.REJECTED && attempt.state() != ExecutionAttemptState.YIELDED).count();

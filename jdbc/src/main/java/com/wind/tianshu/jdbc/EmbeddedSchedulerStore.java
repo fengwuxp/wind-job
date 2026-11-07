@@ -14,10 +14,12 @@ import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.spi.model.WorkContext;
 import com.wind.tianshu.support.ExecutionTransitions;
+import com.wind.tianshu.support.RerunTransitions;
 import com.wind.tianshu.support.ExecutionInputLimits;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobRunRerun;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
 import com.wind.tianshu.model.Shard;
@@ -38,6 +40,7 @@ import com.wind.tianshu.support.ScheduleTransitions.Fire;
 import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
@@ -57,7 +60,9 @@ import java.nio.file.Path;
 import static com.wind.tianshu.jdbc.JdbcFacts.identity;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -109,7 +114,7 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
     }
 
     /**
-     * 将已关闭的 schema 1 数据库复制到新目录并升级为 schema 2，不打开或改写源数据库。
+     * 将已关闭的 schema 1/2 数据库复制到新目录并升级为 schema 3，不打开或改写源数据库。
      * 失败副本保留并禁止普通恢复；成功后须由部署方隔离旧实例再切换，新写入后不能无损退回旧快照。
      *
      * @param source 原数据库目录，必须已完成关闭，升级期间持有源文件和目录锁
@@ -441,6 +446,55 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
             facts.insertReceipt("shard_trigger", triggerKey, "", 0, new ShardTrigger(expectedVersion, scheduledAt, parameters));
             return run;
         });
+    }
+
+    @Override
+    public JobRun acceptRerun(RerunJobRequest request) {
+        return atomic(() -> {
+            jobKey(request.jobKey());
+            identity(request.sourceRunId());
+            identity(request.requestId());
+            identity(request.operatorId());
+            String requestKey = key(request.jobKey().application(), request.jobKey().name(), request.requestId());
+            JobRunRerun previous = facts.receipt("rerun", requestKey, JobRunRerun.class);
+            if (previous != null) {
+                requireSameRequest(previous.request(), request);
+                return previous.run();
+            }
+            JobDefinition current = required(findJob(request.jobKey()));
+            JobRun source = required(findRun(request.sourceRunId()));
+            HandlerCapability declared = facts.handler(source.jobKey().application(), source.handlerKey());
+            RerunTransitions.validateSource(request, current, source, declared);
+            requireState(!hasUnfinishedRun(request.jobKey(), null), "任务还有未收尾运行、授权或旧协议风险");
+            Map<Integer, JobWorkItem> selected = new HashMap<>();
+            for (JobWorkItem work : works(source.runId())) {
+                if (work.shard() != null && request.sourceShardVersions().containsKey(work.shard().index())) {
+                    RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), recentResolutions(work));
+                    requireState(attempts(work.workItemId()).stream().noneMatch(EmbeddedSchedulerStore::hasAuthorization), "来源分片仍有活动授权");
+                    requireState(selected.putIfAbsent(work.shard().index(), work) == null, "来源运行包含重复片号");
+                }
+            }
+            requireState(selected.size() == request.sourceShardVersions().size(), "来源分片不存在");
+            Instant acceptedAt = database.now();
+            String runId = UUID.randomUUID().toString();
+            JobRun rerun = new JobRun(runId, source.jobKey(), source.definitionVersion(), source.handlerKey(),
+                    source.parameters(), source.executionPolicy(), "rerun:" + runId, source.scheduledAt(), acceptedAt,
+                    JobRunState.OPEN, null, 1L, source.sharding(), source.handlerCapability(), source.schedule(), RunTriggerType.RERUN, source.runId());
+            facts.insertRun(rerun);
+            for (JobWorkItem sourceWork : selected.values()) {
+                JobWorkItem work = new JobWorkItem(UUID.randomUUID().toString(), rerun.runId(), sourceWork.workKey(), sourceWork.parameters(),
+                        JobWorkItemState.READY, null, false, acceptedAt, 1L, sourceWork.shard());
+                facts.insertWork(work);
+            }
+            facts.insertReceipt("rerun", requestKey, rerun.runId(), rerun.version(), new JobRunRerun(request, rerun, acceptedAt));
+            return rerun;
+        });
+    }
+
+    @Override
+    public @Nullable JobRunRerun findRunRerun(String runId) {
+        return atomic(() -> facts.jdbc.query("SELECT receipt FROM t_tianshu_request WHERE operation='rerun' AND target_key=? ORDER BY result_version LIMIT 1",
+                (rs, row) -> facts.read(rs.getString(1), JobRunRerun.class), identity(runId)).stream().findFirst().orElse(null));
     }
 
     private JobRun createShardRun(JobDefinition current, String triggerId, Instant scheduledAt, String parameters, Instant now, RunTriggerType trigger) {
@@ -1084,7 +1138,7 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
     private JobRun saveRun(JobRun run, JobRunState state, @Nullable Instant cancelRequestedAt) {
         JobRun result = new JobRun(run.runId(), run.jobKey(), run.definitionVersion(), run.handlerKey(), run.parameters(), run.executionPolicy(),
                 run.triggerId(), run.scheduledAt(), run.acceptedAt(), state, cancelRequestedAt, run.version() + 1, run.sharding(), run.handlerCapability(),
-                run.schedule(), run.trigger());
+                run.schedule(), run.trigger(), run.sourceRunId());
         facts.saveRun(result);
         return result;
     }
@@ -1101,6 +1155,7 @@ public final class EmbeddedSchedulerStore implements SchedulerStore, AutoCloseab
     private List<ExecutionAttempt> attempts(String workItemId) {
         return facts.jdbc.query("SELECT " + JdbcFacts.ATTEMPT_COLUMNS + " FROM t_tianshu_attempt WHERE work_id=? ORDER BY attempt_number", facts.attemptRow, identity(workItemId));
     }
+
 
     private int budgetAttempts(String workItemId) {
         return attemptCount(workItemId, true);

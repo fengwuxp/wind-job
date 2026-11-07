@@ -11,6 +11,7 @@ import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobRunRerun;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
@@ -25,6 +26,7 @@ import com.wind.tianshu.model.request.ChangeJobStateRequest;
 import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.spi.SchedulerClient;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
@@ -189,6 +191,16 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
             throw new SchedulerException(SchedulerError.STATE_CONFLICT, "旧工作定义不能作为固定分片运行");
         }
         return store.acceptShardRun(jobKey, definition.version(), requestId, clock.instant(), parameters);
+    }
+
+    @Override
+    public JobRun rerun(RerunJobRequest request) {
+        return store.acceptRerun(request);
+    }
+
+    @Override
+    public @Nullable JobRunRerun findRunRerun(String runId) {
+        return store.findRunRerun(runId);
     }
 
     @Override

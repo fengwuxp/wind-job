@@ -55,4 +55,4 @@ CREATE TABLE t_tianshu_worker (
 );
 -- 最后写入完成标记，初始化部分失败不能作为正常数据库打开。
 CREATE TABLE t_tianshu_schema (id INT PRIMARY KEY, schema_version INT NOT NULL);
-INSERT INTO t_tianshu_schema(id,schema_version) VALUES(1,2);
+INSERT INTO t_tianshu_schema(id,schema_version) VALUES(1,3);

@@ -44,7 +44,7 @@ final class JdbcFacts {
         JobRun frozen = read(rs.getString("snapshot"), JobRun.class);
         return new JobRun(frozen.runId(), frozen.jobKey(), frozen.definitionVersion(), frozen.handlerKey(), frozen.parameters(), frozen.executionPolicy(),
                 frozen.triggerId(), frozen.scheduledAt(), frozen.acceptedAt(), JobRunState.valueOf(rs.getString("state")), time(rs, "cancel"),
-                rs.getLong("version"), frozen.sharding(), frozen.handlerCapability(), frozen.schedule(), frozen.trigger());
+                rs.getLong("version"), frozen.sharding(), frozen.handlerCapability(), frozen.schedule(), frozen.trigger(), frozen.sourceRunId());
     };
 
     final RowMapper<JobWorkItem> workRow = (rs, row) -> {

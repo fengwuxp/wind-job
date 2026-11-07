@@ -6,7 +6,7 @@
 
 ## 当前可以验证什么
 
-已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，MySQL适配及日志/历史重跑仍待实现，容器运行尚未验证。
+已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store 入口；MySQL适配、网页日志及网页重跑仍待实现，容器运行尚未验证。
 
 从项目根目录使用 JDK 25 和已配置 Maven 运行：
 
@@ -100,15 +100,15 @@ TIANSHU_DATA_DIR=/absolute/path/tianshu-data java -cp 'server/target/wind-tiansh
 TIANSHU_DATA_DIR=/absolute/path/tianshu-data java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication serve
 ```
 
-新建库使用schema 2，已有schema 1不能由serve/open自动升级。关闭并核实源Store已退出后，显式生成升级副本（目标必须不存在且父目录已存在）：
+新建库使用 schema 3，已有 schema 1/2 不能由 serve/open 自动升级。关闭并核实源Store已退出后，显式生成升级副本（目标必须不存在且父目录已存在）：
 
 ```sh
 java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication upgrade /absolute/path/old-data /absolute/path/upgraded-data
 ```
 
-升级不读取TIANSHU_DATA_DIR，不启动HTTP或扫描。工具持有源目录和数据库文件锁，只读复制原库，在新副本回填受理时间并建索引；原快照、运行/分片/尝试、请求回执保持。升级标记仅在校验、同步、关闭和文件同步均成功后撤销；失败保留源库与隔离副本，勿手动删除标记强行serve，修复原因后使用新的目标目录重试。DDL可能独立提交，不能承诺失败副本事务回滚。
+升级不读取TIANSHU_DATA_DIR，不启动HTTP或扫描。工具持有源目录和数据库文件锁，只读复制原库，schema 1 在新副本回填受理时间并建索引，schema 2 核对原时间列/索引/快照，最后标记为 schema 3；原快照、运行/分片/尝试、请求回执保持。升级标记仅在校验、同步、关闭和文件同步均成功后撤销；失败保留源库与隔离副本，勿手动删除标记强行serve，修复原因后使用新的目标目录重试。DDL可能独立提交，不能承诺失败副本事务回滚。
 
-确认升级成功、原实例及旧执行已隔离后，将TIANSHU_DATA_DIR切到升级目录启动新版本。切换前可继续保留原库；切换后新库一旦产生新受理、授权或结果，直接回旧快照会丢失事实，不能无损自动回滚。旧程序也不能打开schema 2。此工具的本机验证不证明断电/PVC或目录元数据的持久保障，实际部署仍需演练。
+确认升级成功、原实例及旧执行已隔离后，将TIANSHU_DATA_DIR切到升级目录启动新版本。切换前可继续保留原库；切换后新库一旦产生新受理、授权或结果，直接回旧快照会丢失事实，不能无损自动回滚。只支持 schema 1/2 的旧程序不能打开 schema 3。此工具的本机验证不证明断电/PVC或目录元数据的持久保障，实际部署仍需演练。
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ startedAt/finishedAt/lastSucceededAt来自Server观察时钟，不是Store授权
 
 SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP与本地线程，最后关闭文件Store。超时返回或记录未退出，不提前释放仍在使用的存储；远端Handler不由Server强杀。设备IO不能被此预算强制中断，部署终止宽限应留出余量。
 
-当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；分片核实及处置历史也已接入；历史重跑与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
+当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；分片核实及处置历史也已接入；历史重跑的 HTTP/网页入口与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
 
 ## 控制台
 
@@ -248,7 +248,7 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 
 正式UNKNOWN分片可通过Java管理入口 `resolveWorkItem` 后验确认成功或失败。提交当前工作版本、稳定请求身份、原因、依据引用和操作者；结果保存在 `queryWorkItemResolutions` 返回的 `request.action`，原工作仍为UNKNOWN，原Run/Attempt及风险标记不变。需要更改已确认结论时用新请求、当前版本和新的可追溯依据引用追加更正，历史全部保留；同一原请求重放返回原快照，不会覆盖最新结论。读取当前核实结果应按结果版本取最后一条成功/失败确认，不能把最后一条风险解除记录或 `result.state` 当作业务结论。
 
-`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前该能力可通过Java、管理HTTP和网页使用；历史重跑尚待后续实现。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
+`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前核实能力可通过Java、管理HTTP和网页使用；核实后可通过下方 Java 重跑入口明确受理，HTTP/网页重跑尚未提供。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
 
 **3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。Spring应用可使用上方Starter装配参数和生命周期，非Spring应用继续显式管理。
 
@@ -269,6 +269,25 @@ Worker 完成全部能力声明后自动发送实例观察，旧构造器默认�
 已取得但本地无法开始的短授权按处理器冷却，间隔为 1、2、4、8、16、30 秒，之后保持 30 秒，实际重查还受轮询间隔影响；其它处理器可继续领取。有效开始许可确认后清零冷却，已知未开始才释放。释放重试窗口最多一秒，单次在途通信仍受适配器超时约束；未确认则由 Server 回收，不能当成释放成功或消耗业务失败预算。完整例子见 [WorkerClaimRecoveryTests](tests/src/test/java/com/wind/tianshu/WorkerClaimRecoveryTests.java)。
 
 数据流使用 `WindDataflowJobHandlers.singleBatch` 或 `streaming` 组合业务 `fetch/process`。业务提交标记、事务和幂等由业务系统承担，框架不保存逐条业务进度，也不保证从任意业务位置断点继续。
+
+## 按历史快照重跑
+
+Java 管理调用方通过 `WindJobScheduler.rerun` 选择已结束运行的原片号和工作版本。下面的 `source`、`current`、`sourceShard1`、`sourceShard3` 均为查询所得的来源 Run、当前定义和来源工作事实；普通任务同样使用唯一的第 0 片。
+
+```java
+RerunJobRequest request = new RerunJobRequest(
+        source.jobKey(), source.runId(), current.version(),
+        Map.of(1, sourceShard1.version(), 3, sourceShard3.version()),
+        requestId, operatorId, "重新核算原业务日期的两个片");
+JobRun accepted = scheduler.rerun(request);
+JobRunRerun receipt = scheduler.findRunRerun(accepted.runId());
+```
+
+即使当前配置从 4 片改为 8 片，仍按原输入及 `1/4、3/4` 执行。返回新 runId 表示受理，状态另用 findRun 查询；相同完整请求重放返回首次受理快照，不会再次执行。网络或结果未知时保留原 requestId 和请求内容，不能换身份重试。定义暂停/退役、版本过期、同任务有未收尾运行或授权时，首次请求被拒绝。当前定义版本只用于治理前提，处理器/参数/分片/策略/计划快照均来自原运行；能力快照不恢复旧代码二进制。
+
+所有所选片的旧执行风险必须先解除，UNKNOWN 还须先完成业务结果核实；原恢复档位不能替代这些条件。确认成功的片也可以被明确再次执行，业务仍负责重复副作用。重跑一个重跑时，只选择直接来源实际拥有的片；“全部”必须分页查完该集合，不能把首屏当全部或按原总片数补出不存在的片。
+
+可执行用例见 [EmbeddedRerunTests](tests/src/test/java/com/wind/tianshu/EmbeddedRerunTests.java)：真实 Worker 写原日期结果、稀疏片执行、旧历史不变、并发重放、文件重开及回执写失败回滚。当前只有 Java/Store 入口，HTTP/Console 重跑属于下一切片；Worker v2 协议保持。
 
 ## 配置修改与周期计划
 

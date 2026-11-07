@@ -229,13 +229,13 @@ PAUSED 暂时沿用“拒绝所有新运行”的契约，包括手动触发与�
 
 #### 4.2.1 历史重跑的实施契约
 
-本节为下一实现切片的设计，尚无正式 `rerun` Java/HTTP/网页入口。消费者是需要重新处理旧业务日期或旧分片范围的开发与运维人员；普通 `triggerJob` 使用当前定义，不能替代这个能力。重跑表示一次新的、有审计的人工执行意图，不表示业务补偿、自动失败重试或外部副作用恰好一次。
+本节的 Java/Store 重跑及文件版本升级已落地；HTTP/网页仍是下一切片的设计。消费者是需要重新处理旧业务日期或旧分片范围的开发与运维人员；普通 `triggerJob` 使用当前定义，不能替代这个能力。重跑表示一次新的、有审计的人工执行意图，不表示业务补偿、自动失败重试或外部副作用恰好一次。
 
-**请求与最小模型。** 在现有 WindJobScheduler 增加 `JobRun rerun(RerunJobRequest)`，Store 以 `acceptRerun` 原子受理；两者提供 `findRunRerun(newRunId)` 查询本次审计，不存在为 null、不可用抛错，不另建重跑服务。请求草案 `RerunJobRequest` 包含 jobKey、sourceRunId、expectedDefinitionVersion、非空 sourceShardVersions（原片号 → 当前工作版本）、requestId、operatorId 和 reason。版本为正数，片号非负且确实属于直接来源运行；HTTP 采用规范十进制键并拒绝重复或归一后冲突，不静默覆盖。选择是集合，比较完整原请求时不依赖 Map 顺序。请求不接受新参数、分片配置、执行规则、时间或安全覆盖开关。
+**请求与最小模型。** 现有 WindJobScheduler 已增加 `JobRun rerun(RerunJobRequest)`，Store 以 `acceptRerun` 原子受理；两者提供 `findRunRerun(newRunId)` 查询本次审计，不存在为 null、不可用抛错，不另建重跑服务。请求 `RerunJobRequest` 包含 jobKey、sourceRunId、expectedDefinitionVersion、非空 sourceShardVersions（原片号 → 当前工作版本）、requestId、operatorId 和 reason。版本为正数，片号非负且确实属于直接来源运行；HTTP 采用规范十进制键并拒绝重复或归一后冲突，不静默覆盖。选择是集合，比较完整原请求时不依赖 Map 顺序。请求不接受新参数、分片配置、执行规则、时间或安全覆盖开关。
 
 “全部”是界面选择便利：分页读完直接来源运行的实际分片集合，再冻结为显式片号/版本集合；失败片快捷选择同样先展示并确认。不能把当前已加载的一页当全部，也不能用 `0..count-1` 猜测部分重跑的集合。沿用管理 HTTP 的 1 MiB 请求预算和至多 1024 个所选片的边界，超限明确拒绝；分页中断不提交不完整的“全部”。这不修改现有 Java 创建任务的分片数量契约。
 
-JobRun 增加可空 sourceRunId，RunTriggerType 增加 RERUN；实际 JobWorkItem 集合已经表达本次选择，不再加 selectedCount 或重复片号列表。新增一份受理审计 `JobRunRerun`，保存完整原请求、首次新 Run 快照及存储受理时间；按新 runId 查询这一次事实即可。新 Run 来源与审计、全部所选工作必须在一次 Store 原子边界提交，不出现有 Run 无工作、无审计的半次受理。
+JobRun 增加可空 sourceRunId，RunTriggerType 增加 RERUN；实际 JobWorkItem 集合已经表达本次选择，不再加 selectedCount 或重复片号列表。受理审计 `JobRunRerun(request, run, recordedAt)` 保存完整原请求、首次新 Run 快照及存储受理时间；按新 runId 查询这一次事实即可。新 Run 的内部 triggerId 使用 rerun 命名空间和新 runId，原 requestId 保存在完整回执中；即使请求标识达到上限，也不因拼接前缀截断。来源与审计、全部所选工作在一次 Store 原子边界提交，不出现有 Run 无工作、无审计的半次受理。
 
 **受理顺序与安全边界。** Store 负责以下全过程，HTTP/Console 不拼装合法后继：
 
@@ -252,7 +252,7 @@ JobRun 增加可空 sourceRunId，RunTriggerType 增加 RERUN；实际 JobWorkIt
 
 **管理接口与兼容。** 计划以 POST `/management/v1/applications/{application}/jobs/{name}/runs/{sourceRunId}/reruns` 受理；GET `/management/v1/applications/{application}/jobs/{name}/runs/{newRunId}/rerun` 查询来源受理审计。HTTP 从路径构造 jobKey/sourceRunId，正文仅含 expectedDefinitionVersion、sourceShardVersions、requestId、operatorId、reason；正文重复提供路径字段按未知字段返回 400，避免两份目标身份。沿用手动触发的 HTTP 语义，正常受理/重放返回 202 的原 Run 快照，仅表示受理；归属/对象不符 404、非法输入 400、内容或状态冲突 409、不可用 503。普通 Run 没有重跑审计时 GET 返回 404。界面沿用 pending 原请求保存与显式重放；409 后保留输入、刷新当前定义和所选源工作版本，再确认新请求。受理后的详情分别展示调度状态、业务核实和旧执行风险，不把其中之一替代另外两者。
 
-新增抽象方法由正式 Store、H2 模拟和 Server 一起实现，外部自定义实现须补齐；不加悄悄退化成 trigger 的默认方法。JobRun 现有构造器保留，旧 JSON 缺 sourceRunId 读作 null，所有重建/复制路径保持来源字段。新增 RERUN 枚举意味着旧程序未必能读新快照，即使没有新 SQL 列也有持久格式变化：实现时提升文件 schema 至 3，init/open 仅接受 3，复用显式副本升级。schema 1 先完成既有时间索引迁移，schema 2 保留原数据，再最后写 3；旧记录不回填虚构来源。源库保持不变，升级标记、同步、失败隔离规则不变，不自动清库或降级。当前代码仍为 schema 2，迁移尚未实现。
+新增抽象方法已由正式 Store、H2 模拟和 Server 首片实现，外部自定义实现须补齐；不加悄悄退化成 trigger 的默认方法。JobRun 现有构造器保留，旧 JSON 缺 sourceRunId 读作 null，所有重建/复制路径保持来源字段。新返回 JSON 会包含 sourceRunId，重跑的 trigger 为 RERUN；仓内 Console 接受扩展字段并以字符串展示 trigger，但外部严格字段/枚举消费者须适配，未取得外部旧客户端的双向兼容证据。新增 RERUN 枚举意味着旧程序未必能读新快照，即使没有新 SQL 列也有持久格式变化：当前文件 schema 已提升为 3，init/open 仅接受 3，显式副本升级兼容 schema 1/2。schema 1 先完成既有时间索引迁移，schema 2 保留原数据，再写 3；旧记录不回填虚构来源。源库保持不变，升级标记、同步、失败隔离规则不变，不自动清库或降级。当前已验证 Store 首片和迁移行为，管理 HTTP/网页完整链路仍未实现。
 
 **验收先行。** 首个 TDD 场景是源 4 片、当前定义已改 8 片，选择源 1/3 片，Worker 实际处理原日期及 `1/4、3/4`，新 Run 完成且旧历史不变。随后覆盖请求丢响应/重启重放、不同内容冲突、暂停/定时受理竞争、源核实版本竞争、UNKNOWN 两项前提、成功但风险未清、空/越界/重复选择、部分重跑再次重跑、超过一页的全部选择，以及 schema 1/2→3 的真实副本恢复和旧二进制拒绝新格式。源风险未清时失败必须零新 Run/工作/回执；不能只断言抛了异常。
 
@@ -382,7 +382,7 @@ Run 在所有片都终结、且没有有效执行授权时收尾。目标汇总�
 
 兼容边界：本轮不批量迁移存量 BLOCKED；它仍保持 OPEN，可通过已有有据处置后收尾。旧任意工作以其 Run.sharding 为 null 识别，保留旧状态与跨运行风险门禁，不能从当前定义或 workKey 追认转换。正式路径面对这种旧历史仍保守阻挡。已受理且尚未终结的正式执行，在后续回报/过期/停止时采用新规则，因此依赖旧人工阻断承诺的外部消费者需先明确暂停、排空与升级安排。没有新增模型字段，Worker HTTP v2 结构不变。
 
-CONFIRM_EXECUTION_SAFE 继续记录历史风险核实，不改变原终态、Attempt 或重开原 Run；它不再是已收尾正式轮次的必经放行条件。现有人工处置的Java历史查询已经补齐，UNKNOWN业务后验核实本轮沿该契约实现；历史重跑仍为后续能力。同轮重试预算与下一周期各自独立，业务级重试上限不能靠调度器的每轮 maxAttempts 推导。
+CONFIRM_EXECUTION_SAFE 继续记录历史风险核实，不改变原终态、Attempt 或重开原 Run；它不再是已收尾正式轮次的必经放行条件。现有人工处置的Java历史查询已经补齐，UNKNOWN业务后验核实本轮沿该契约实现；历史重跑 HTTP/网页仍为后续能力。同轮重试预算与下一周期各自独立，业务级重试上限不能靠调度器的每轮 maxAttempts 推导。
 
 处置查询复用 `WorkItemResolution(request, result, resolvedAt)`，由原私有回执提升为 core 事实类型；没有新增处置命令、状态或 before 快照。Store 将工作变化与处置记录同事务保存，Server 暴露 `queryWorkItemResolutions`。`result` 是首次提交时的工作快照，`resolvedAt` 是存储记录时间，不是业务完成时间；后续工作变化与请求重放均不覆盖它。按 `result.version` 升序排他分页，首屏 0，limit 为正；没有匹配记录返回空，非法分页为 STATE_CONFLICT，存储不可用抛错。查询不修改 Run、工作或 Attempt，当前 Java 管理宿主负责访问范围与操作人来源。
 
@@ -737,11 +737,11 @@ Console在原App/JobEditor内消费该能力，单片详情取得version，动�
 
 管理HTTP的runs集合以order=acceptedAtDesc显式进入新模式，返回items及nextCursor。HTTP游标保留完整Instant字符串并绑定规范化后的任务、状态和起止；格式或错用条件返回400，无需认证签名来证明分页位置。浏览器只原样传游标，时间表单采用明确的本机时区转ISO，展示已应用UTC条件。切筛选清列表游标并隔离旧响应，已打开的运行详情独立保留；查询失败不冒充空结果，重试续页仍使用原游标。外部自定义Scheduler/Store须补新增抽象方法，旧HTTP无order模式和旧游标保持。
 
-schema 2新增accepted_second/accepted_nano及任务时间、任务状态时间两个索引；新受理与运行快照同事务写入，后续状态变化不更改受理时间。schema 1时间只在snapshot，不以全历史JSON解码排序替代索引查询。init直接建2，open/serve只接受2，不隐式升级。显式upgradeCopy及CLI upgrade源目录/新目标目录持源目录与数据库文件锁，只读复制关闭的旧库，再按128条分批从快照精确回填；核对runId/jobKey与关系列一致，不重写旧快照和回执。
+schema 2新增accepted_second/accepted_nano及任务时间、任务状态时间两个索引；新受理与运行快照同事务写入，后续状态变化不更改受理时间。schema 1时间只在snapshot，不以全历史JSON解码排序替代索引查询。历史重跑首片已将当前文件版本提升至3，init/open/serve只接受3，不隐式升级。显式upgradeCopy及CLI upgrade源目录/新目标目录持源目录与数据库文件锁，只读复制关闭的旧库；schema1按128条分批从快照精确回填，schema2保留原表，再写3；核对runId/jobKey与关系列一致，不重写旧快照和回执。
 
-H2 DDL可独立提交，升级不伪称整段事务可回滚。目标必须不存在、父目录存在且不能位于源目录内；副本先建立upgrade.in-progress，校验、版本最后写2、CHECKPOINT SYNC、关闭、文件同步和锁退出均成功后才撤销。带标记目标被open拒绝；失败保留源库与隔离副本，不自动清理或重试覆盖。版本已写2后的同步/关闭失败通过子JVM公开JDBC故障边界验证。物理掉电、目录元数据持久性、实际PVC与升级切换后的恢复另验；产生新受理/结果后不能无损退回旧快照。
+H2 DDL可独立提交，升级不伪称整段事务可回滚。目标必须不存在、父目录存在且不能位于源目录内；副本先建立upgrade.in-progress，校验、当前版本最后写3、CHECKPOINT SYNC、关闭、文件同步和锁退出均成功后才撤销。带标记目标被open拒绝；失败保留源库与隔离副本，不自动清理或重试覆盖。版本标记后的同步/关闭失败通过子JVM公开JDBC故障边界验证。物理掉电、目录元数据持久性、实际PVC与升级切换后的恢复另验；产生新受理/结果后不能无损退回旧快照。
 
-本轮以迁移、查询、HTTP和实际网页用户结果为一条交付链；扫描诊断仍是独立后续切片，不为了它阻塞检索，也不引入通用迁移框架。
+近期检索切片以迁移、查询、HTTP和实际网页用户结果为交付链；扫描诊断已由下节承接，后续 schema 3 复用同一副本升级边界，不引入通用迁移框架。
 
 ### 6.16 Server 扫描诊断
 

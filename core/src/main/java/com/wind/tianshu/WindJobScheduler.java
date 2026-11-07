@@ -6,6 +6,7 @@ import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobRunRerun;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
@@ -19,6 +20,7 @@ import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -103,6 +105,19 @@ public interface WindJobScheduler {
      * @return 已持久化的运行，不表示已经开始执行
      */
     JobRun triggerJob(JobKey jobKey, String requestId, @Nullable String parameters);
+
+    /**
+     * 按已结束运行快照重新受理明确分片，保留原参数/片号/总数，建立新的运行、工作和尝试身份。
+     * 当前定义须启用且版本匹配；所选旧执行风险先解除，UNKNOWN 还须先核实业务结果。
+     * 原请求重放返回首次受理快照；同身份改内容冲突，不能换请求身份掩盖结果未知。
+     * 不读取当前配置替换来源输入，不表示业务已完成或副作用恰好一次。
+     * @param request 来源、显式选片版本、当前定义版本及请求身份/操作者/原因
+     * @return 首次受理的新运行快照；查看当前事实另用 findRun
+     */
+    JobRun rerun(RerunJobRequest request);
+
+    /** 查询重跑新运行的首次受理审计；普通运行或不存在为 null，不可用抛错；操作者声明不构成认证。 */
+    @Nullable JobRunRerun findRunRerun(String runId);
 
     /**
      * 条件暂停新运行受理并清除待补偿计划；已受理运行及其合法重试继续执行。

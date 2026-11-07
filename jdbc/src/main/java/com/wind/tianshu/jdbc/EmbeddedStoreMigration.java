@@ -15,13 +15,15 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-/** schema 1 到 2 的显式离线副本升级；DDL 可能独立提交，失败副本以标记隔离。 */
+/** schema 1/2 到 3 的显式离线副本升级；DDL 可能独立提交，失败副本以标记隔离。 */
 @NullMarked
 final class EmbeddedStoreMigration {
 
@@ -84,27 +86,60 @@ final class EmbeddedStoreMigration {
         String url = "jdbc:h2:file:" + directory.resolve("scheduler")
                 + ";MODE=MySQL;WRITE_DELAY=0;FILE_LOCK=FS;AUTO_SERVER=FALSE;DB_CLOSE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE;IFEXISTS=TRUE";
         try (Connection connection = DriverManager.getConnection(url, "sa", "")) {
+            int version;
             try (var statement = connection.createStatement();
                  var rows = statement.executeQuery("SELECT schema_version FROM t_tianshu_schema WHERE id=1")) {
-                requireRequest(rows.next() && rows.getInt(1) == 1, "只支持 schema 1 到 2 的升级");
+                requireRequest(rows.next() && (rows.getInt(1) == 1 || rows.getInt(1) == 2), "只支持 schema 1/2 到 3 的升级");
+                version = rows.getInt(1);
             }
-            execute(connection, "ALTER TABLE t_tianshu_run ADD COLUMN accepted_second BIGINT");
-            execute(connection, "ALTER TABLE t_tianshu_run ADD COLUMN accepted_nano INT CHECK (accepted_nano BETWEEN 0 AND 999999999)");
-            backfill(connection, mapper);
-            execute(connection, "ALTER TABLE t_tianshu_run ALTER COLUMN accepted_second SET NOT NULL");
-            execute(connection, "ALTER TABLE t_tianshu_run ALTER COLUMN accepted_nano SET NOT NULL");
-            execute(connection, "CREATE INDEX idx_run_recent ON t_tianshu_run(application,job_name,accepted_second DESC,accepted_nano DESC,run_id DESC)");
-            execute(connection, "CREATE INDEX idx_run_recent_state ON t_tianshu_run(application,job_name,state,accepted_second DESC,accepted_nano DESC,run_id DESC)");
-            execute(connection, "UPDATE t_tianshu_schema SET schema_version=2 WHERE id=1");
+            if (version == 1) {
+                execute(connection, "ALTER TABLE t_tianshu_run ADD COLUMN accepted_second BIGINT");
+                execute(connection, "ALTER TABLE t_tianshu_run ADD COLUMN accepted_nano INT CHECK (accepted_nano BETWEEN 0 AND 999999999)");
+                validateRunTimes(connection, mapper, true);
+                execute(connection, "ALTER TABLE t_tianshu_run ALTER COLUMN accepted_second SET NOT NULL");
+                execute(connection, "ALTER TABLE t_tianshu_run ALTER COLUMN accepted_nano SET NOT NULL");
+                execute(connection, "CREATE INDEX idx_run_recent ON t_tianshu_run(application,job_name,accepted_second DESC,accepted_nano DESC,run_id DESC)");
+                execute(connection, "CREATE INDEX idx_run_recent_state ON t_tianshu_run(application,job_name,state,accepted_second DESC,accepted_nano DESC,run_id DESC)");
+                execute(connection, "UPDATE t_tianshu_schema SET schema_version=2 WHERE id=1");
+            } else {
+                validateSchemaTwo(connection);
+                validateRunTimes(connection, mapper, false);
+            }
+            execute(connection, "UPDATE t_tianshu_schema SET schema_version=3 WHERE id=1");
             execute(connection, "CHECKPOINT SYNC");
         }
     }
 
-    private static void backfill(Connection connection, JsonMapper mapper) throws SQLException {
+    private static void validateSchemaTwo(Connection connection) throws SQLException {
+        try (var statement = connection.createStatement();
+             var rows = statement.executeQuery("SELECT accepted_second,accepted_nano FROM t_tianshu_run WHERE 1=0")) {
+            ResultSetMetaData columns = rows.getMetaData();
+            requireSource(columns.getColumnType(1) == Types.BIGINT && columns.getColumnType(2) == Types.INTEGER,
+                    "schema 2 受理时间列类型不正确");
+            requireSource(columns.isNullable(1) == ResultSetMetaData.columnNoNulls && columns.isNullable(2) == ResultSetMetaData.columnNoNulls,
+                    "schema 2 受理时间列缺少非空约束");
+        }
+        validateIndex(connection, "IDX_RUN_RECENT", List.of("APPLICATION:A", "JOB_NAME:A", "ACCEPTED_SECOND:D", "ACCEPTED_NANO:D", "RUN_ID:D"));
+        validateIndex(connection, "IDX_RUN_RECENT_STATE", List.of("APPLICATION:A", "JOB_NAME:A", "STATE:A", "ACCEPTED_SECOND:D", "ACCEPTED_NANO:D", "RUN_ID:D"));
+    }
+
+    private static void validateIndex(Connection connection, String name, List<String> expectedColumns) throws SQLException {
+        List<String> columns = new ArrayList<>();
+        try (var rows = connection.getMetaData().getIndexInfo(null, "PUBLIC", "T_TIANSHU_RUN", false, false)) {
+            while (rows.next()) {
+                if (name.equals(rows.getString("INDEX_NAME"))) {
+                    columns.add(rows.getString("COLUMN_NAME") + ":" + rows.getString("ASC_OR_DESC"));
+                }
+            }
+        }
+        requireSource(columns.equals(expectedColumns), "schema 2 受理时间索引缺失或定义不正确");
+    }
+
+    private static void validateRunTimes(Connection connection, JsonMapper mapper, boolean backfill) throws SQLException {
         byte[] after = new byte[0];
         while (true) {
             List<AcceptedTime> batch = new ArrayList<>();
-            try (var statement = connection.prepareStatement("SELECT run_id,application,job_name,snapshot FROM t_tianshu_run WHERE run_id>? ORDER BY run_id LIMIT 128")) {
+            try (var statement = connection.prepareStatement("SELECT run_id,application,job_name,snapshot,accepted_second,accepted_nano FROM t_tianshu_run WHERE run_id>? ORDER BY run_id LIMIT 128")) {
                 statement.setBytes(1, after);
                 try (var rows = statement.executeQuery()) {
                     while (rows.next()) {
@@ -117,6 +152,11 @@ final class EmbeddedStoreMigration {
                         boolean sameApplication = Arrays.equals(rows.getBytes("application"), JdbcFacts.identity(run.jobKey().application()));
                         boolean sameJob = Arrays.equals(rows.getBytes("job_name"), JdbcFacts.identity(run.jobKey().name()));
                         requireSource(sameRun && sameApplication && sameJob, "运行快照身份与关系事实不一致");
+                        if (!backfill) {
+                            boolean sameSecond = rows.getLong("accepted_second") == run.acceptedAt().getEpochSecond();
+                            boolean sameNano = rows.getInt("accepted_nano") == run.acceptedAt().getNano();
+                            requireSource(sameSecond && sameNano, "运行快照受理时间与关系事实不一致");
+                        }
                         batch.add(new AcceptedTime(runId, run.acceptedAt()));
                     }
                 }
@@ -124,12 +164,14 @@ final class EmbeddedStoreMigration {
             if (batch.isEmpty()) {
                 return;
             }
-            try (var update = connection.prepareStatement("UPDATE t_tianshu_run SET accepted_second=?,accepted_nano=? WHERE run_id=?")) {
-                for (AcceptedTime value : batch) {
-                    update.setLong(1, value.time().getEpochSecond());
-                    update.setInt(2, value.time().getNano());
-                    update.setBytes(3, value.runId());
-                    requireSource(update.executeUpdate() == 1, "受理时间回填目标不存在");
+            if (backfill) {
+                try (var update = connection.prepareStatement("UPDATE t_tianshu_run SET accepted_second=?,accepted_nano=? WHERE run_id=?")) {
+                    for (AcceptedTime value : batch) {
+                        update.setLong(1, value.time().getEpochSecond());
+                        update.setInt(2, value.time().getNano());
+                        update.setBytes(3, value.runId());
+                        requireSource(update.executeUpdate() == 1, "受理时间回填目标不存在");
+                    }
                 }
             }
             after = batch.getLast().runId();

@@ -26,6 +26,7 @@ import java.time.Instant;
  * @param handlerCapability 受理时冻结的处理器声明；null 表示旧定义
  * @param schedule 受理时冻结的计划配置，手动触发也可携带当时配置；旧数据为 null
  * @param trigger 受理来源和合并原因；旧正式运行缺字段映射为 MANUAL，不转换测试候选历史
+ * @param sourceRunId 历史重跑的直接来源运行；普通运行及旧数据为 null
  *
  * @author wuxp
  * @since 2026-10-13
@@ -33,7 +34,8 @@ import java.time.Instant;
 @NullMarked
 public record JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
                      String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version,
-                     @Nullable Sharding sharding, @Nullable HandlerCapability handlerCapability, @Nullable JobSchedule schedule, @Nullable RunTriggerType trigger) {
+                     @Nullable Sharding sharding, @Nullable HandlerCapability handlerCapability, @Nullable JobSchedule schedule,
+                     @Nullable RunTriggerType trigger, @Nullable String sourceRunId) {
 
     public JobRun {
         if (trigger == null) {
@@ -43,9 +45,17 @@ public record JobRun(String runId, JobKey jobKey, long definitionVersion, String
 
     public JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
                   String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version,
+                  @Nullable Sharding sharding, @Nullable HandlerCapability handlerCapability, @Nullable JobSchedule schedule,
+                  @Nullable RunTriggerType trigger) {
+        this(runId, jobKey, definitionVersion, handlerKey, parameters, executionPolicy, triggerId, scheduledAt, acceptedAt, state,
+                cancelRequestedAt, version, sharding, handlerCapability, schedule, trigger, null);
+    }
+
+    public JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
+                  String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version,
                   @Nullable Sharding sharding, @Nullable HandlerCapability handlerCapability) {
         this(runId, jobKey, definitionVersion, handlerKey, parameters, executionPolicy, triggerId, scheduledAt, acceptedAt, state,
-                cancelRequestedAt, version, sharding, handlerCapability, null, RunTriggerType.MANUAL);
+                cancelRequestedAt, version, sharding, handlerCapability, null, RunTriggerType.MANUAL, null);
     }
     public JobRun(String runId, JobKey jobKey, long definitionVersion, String handlerKey, String parameters, ExecutionPolicy executionPolicy, String triggerId, Instant scheduledAt, Instant acceptedAt, JobRunState state, @Nullable Instant cancelRequestedAt, long version) {
         this(runId, jobKey, definitionVersion, handlerKey, parameters, executionPolicy, triggerId, scheduledAt, acceptedAt, state, cancelRequestedAt, version, null, null);

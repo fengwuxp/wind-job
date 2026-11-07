@@ -90,7 +90,7 @@ final class EmbeddedDatabase implements AutoCloseable {
             }
             try (var statement = connection.createStatement();
                  var rows = statement.executeQuery("SELECT schema_version FROM t_tianshu_schema WHERE id = 1")) {
-                if (!rows.next() || rows.getInt(1) != 2) {
+                if (!rows.next() || rows.getInt(1) != 3) {
                     throw new SQLException("存储版本不受支持");
                 }
             }
