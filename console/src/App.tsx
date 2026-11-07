@@ -2,13 +2,14 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert, Button, Input, Tabs } from 'antd';
 import JobEditor from './JobEditor';
+import RerunEditor from './RerunEditor';
 import WorkerPanel from './WorkerPanel';
-import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, ResolutionAction, ResolutionRecord, Run, RunPage, Shard } from './types';
+import type { Attempt, AuditRecord, CancellationRecord, Command, EditorTarget, Job, JobState, ResolutionAction, ResolutionRecord, RerunRecord, Run, RunPage, Shard } from './types';
 import { api, ApiError, clearPending, commandEndpoint, errorMessage, jobPath, ownedJob, ownedRun, ownedShard, PAGE_SIZE, pageQuery, readPending, requireOwner, rootPath, safeVersion, savePending, segment, shardPath } from './api';
 
 type Tab = 'overview' | 'runs' | 'audit';
 type ListName = 'jobs' | 'runs' | 'shards' | 'attempts' | 'audit' | 'cancellations' | 'resolutions';
-type QueryName = ListName | 'job' | 'run' | 'shard';
+type QueryName = ListName | 'job' | 'run' | 'shard' | 'rerun';
 interface RunFilter { state: string; acceptedFrom: string; acceptedUntil: string }
 interface RunFilterDraft { state: string; fromLocal: string; untilLocal: string }
 const emptyRunFilter = (): RunFilter => ({ state: '', acceptedFrom: '', acceptedUntil: '' });
@@ -24,6 +25,7 @@ interface View {
   runRetryAppend: boolean;
   run: Run | null;
   requestedRunId: string | null;
+  rerun: RerunRecord | null;
   shards: Shard[];
   shard: Shard | null;
   requestedShardId: string | null;
@@ -36,7 +38,7 @@ interface View {
   loading: Partial<Record<QueryName, boolean>>;
   errors: Partial<Record<QueryName, string>>;
 }
-const initialView = (): View => ({ application: '', jobs: [], job: null, tab: 'overview', runs: [], run: null, requestedRunId: null,
+const initialView = (): View => ({ application: '', jobs: [], job: null, tab: 'overview', runs: [], run: null, requestedRunId: null, rerun: null,
   runFilter: emptyRunFilter(), runCursor: null, runRetryAppend: false, shards: [], shard: null, requestedShardId: null,
   resolutions: null, attempts: [], audit: [], cancellations: null, auditType: 'configuration-changes', more: {}, loading: {}, errors: {} });
 const labels: Record<string, [string, string]> = {
@@ -98,6 +100,8 @@ export default function App() {
   const [storage, setStorage] = useState(readPending);
   const [writing, setWriting] = useState(false);
   const [editor, setEditor] = useState<EditorTarget | null>(null);
+  const editorIntent = useRef(0);
+  const [rerunConflictDraft, setRerunConflictDraft] = useState<Command | null>(null);
   const [notice, setNotice] = useState<{ message: string; type: 'success' | 'warning' | 'error' } | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const detail = useRef<HTMLElement>(null);
@@ -226,11 +230,33 @@ export default function App() {
     await loadList<CancellationRecord>('cancellations', `${jobPath(application, job.key.name)}/runs/${segment(run.runId)}/cancellations${pageQuery(undefined, undefined, 100)}`,
       item => ownedRun(item?.before, application, job.key.name, run.runId) && ownedRun(item?.after, application, job.key.name, run.runId), rows => ({ cancellations: rows }), 100);
   }
+  async function loadRerun() {
+    const { application, job, run } = current.current;
+    if (!job || !run || (!run.sourceRunId && run.trigger !== 'RERUN')) return;
+    const isCurrent = beginQuery('rerun');
+    try {
+      const record = await api<RerunRecord>(`${jobPath(application, job.key.name)}/runs/${segment(run.runId)}/rerun`);
+      if (!isCurrent()) return;
+      requireOwner(ownedRun(record?.run, application, job.key.name, run.runId));
+      requireOwner(record?.request?.jobKey?.application === application && record.request.jobKey.name === job.key.name);
+      requireOwner(Boolean(run.sourceRunId) && record.request.sourceRunId === run.sourceRunId && record.run.sourceRunId === run.sourceRunId);
+      update({ rerun: record });
+    } catch (failure) {
+      if (isCurrent()) {
+        const message = failure instanceof ApiError && failure.status === 404
+          ? '此运行声明了重跑来源，但未查到来源受理审计；不能视为普通运行，请核对服务端记录。' : errorMessage(failure);
+        update({ errors: { ...current.current.errors, rerun: message } });
+      }
+    } finally {
+      if (isCurrent()) update({ loading: { ...current.current.loading, rerun: false } });
+    }
+  }
   async function selectJob(name: string, refresh = false) {
     invalidate();
     if (!refresh) {
+      setEditor(null);
       setRunDraft(emptyRunDraft()); setRunFilterError('');
-      update({ job: null, run: null, requestedRunId: null, shard: null, requestedShardId: null, resolutions: null, runs: [],
+      update({ job: null, run: null, requestedRunId: null, rerun: null, shard: null, requestedShardId: null, resolutions: null, runs: [],
         runFilter: emptyRunFilter(), runCursor: null, runRetryAppend: false, shards: [], attempts: [], audit: [], cancellations: null, more: {}, tab: 'overview' });
     }
     const application = current.current.application;
@@ -252,14 +278,15 @@ export default function App() {
     const { application, job } = current.current;
     if (!job) return;
     invalidate();
-    update({ run: null, requestedRunId: id, shard: null, requestedShardId: null, resolutions: null, shards: [], attempts: [], cancellations: null, more: { ...current.current.more, shards: false, attempts: false, resolutions: false } });
+    setEditor(null);
+    update({ run: null, rerun: null, requestedRunId: id, shard: null, requestedShardId: null, resolutions: null, shards: [], attempts: [], cancellations: null, more: { ...current.current.more, shards: false, attempts: false, resolutions: false } });
     const isCurrent = beginQuery('run');
     try {
       const run = await api<Run>(`${jobPath(application, job.key.name)}/runs/${segment(id)}`);
       if (!isCurrent()) return;
       requireOwner(ownedRun(run, application, job.key.name, id));
       update({ run, runs: current.current.runs.map(item => item.runId === id ? run : item) });
-      await loadShards();
+      await Promise.all([loadShards(), loadRerun()]);
       if (isCurrent()) return epoch.current;
     } catch (failure) {
       if (isCurrent()) { update({ errors: { ...current.current.errors, run: errorMessage(failure) } }); showFailure(failure); }
@@ -288,6 +315,7 @@ export default function App() {
   }
   function closeEditor() {
     if (inFlight.current) return;
+    editorIntent.current++;
     setEditor(null);
     requestAnimationFrame(() => { if (opener.current?.isConnected) opener.current.focus(); });
   }
@@ -298,11 +326,29 @@ export default function App() {
     try {
       if (kind === 'edit' || kind === 'state') safeVersion(job!.version);
       if (kind === 'cancel') { if (!run) return; safeVersion(run.version); }
+      if (kind === 'rerun') { if (!run || !run.sharding || run.state === 'OPEN') return; safeVersion(job!.version); }
       if (kind === 'resolve') { if (!run || !shard) return; safeVersion(shard.version); }
       if (kind === 'edit' && !job?.sharding) throw new Error('旧协议任务不能在此转换分片，请使用原管理入口。');
+      editorIntent.current++;
       opener.current = document.activeElement as HTMLElement;
       setEditor({ kind, application, job, run, nextState, shard: shard ?? undefined, resolutionAction });
     } catch (failure) { showFailure(failure); }
+  }
+
+  async function reopenRerunDraft(command: Command) {
+    if (blocked) return;
+    const scope = invalidate();
+    const intent = ++editorIntent.current;
+    const isCurrent = () => scope === epoch.current && intent === editorIntent.current;
+    const base = jobPath(command.application, command.name);
+    try {
+      const [job, run] = await Promise.all([api<Job>(base), api<Run>(`${base}/runs/${segment(command.runId!)}`)]);
+      if (!isCurrent()) return;
+      requireOwner(ownedJob(job, command.application, command.name));
+      requireOwner(ownedRun(run, command.application, command.name, command.runId!));
+      opener.current = document.activeElement as HTMLElement;
+      setEditor({ kind: 'rerun', application: command.application, job, run, rerunDraft: command });
+    } catch (failure) { if (isCurrent()) showFailure(failure); }
   }
 
   async function send(command: Command) {
@@ -318,8 +364,9 @@ export default function App() {
       result = await api<Job | Run | Shard>(commandEndpoint(command), command.kind === 'edit' ? 'PUT' : 'POST', command.body);
       let belongs: boolean;
       if (command.kind === 'resolve') belongs = ownedShard(result as Shard, command.runId!, command.workItemId!);
-      else if (command.kind === 'trigger' || command.kind === 'cancel') {
+      else if (command.kind === 'trigger' || command.kind === 'cancel' || command.kind === 'rerun') {
         belongs = ownedRun(result as Run, command.application, command.name, command.kind === 'cancel' ? command.runId! : undefined);
+        if (command.kind === 'rerun') belongs = belongs && (result as Run).sourceRunId === command.runId;
       } else belongs = ownedJob(result as Job, command.application, command.name);
       if (!belongs) throw new ApiError('操作响应与原目标不一致。', undefined, undefined, true);
       try { clearPending(); }
@@ -331,13 +378,16 @@ export default function App() {
         catch { setStorage({ pending: command, invalid: false }); }
       }
       const uncertain = failure instanceof ApiError && failure.uncertain;
+      if (command.kind === 'rerun' && failure instanceof ApiError && failure.status === 409) setRerunConflictDraft(command);
       setNotice({ message: errorMessage(failure) + (uncertain ? ' 操作可能已经提交，请重试原请求确认结果。' : ''), type: uncertain ? 'warning' : 'error' });
       inFlight.current = false; setWriting(false);
       throw failure;
     }
     inFlight.current = false; setWriting(false); setEditor(null);
+    if (command.kind === 'rerun') setRerunConflictDraft(null);
     let message = '操作已受理。当前事实以刷新后的查询结果为准。';
     if (command.kind === 'trigger') message = `已受理运行 ${(result as Run).runId}，请查看并刷新执行结果。`;
+    else if (command.kind === 'rerun') message = `历史重跑已受理，新运行 ${(result as Run).runId}；业务结果请查看当前运行状态，来源审计另行查询。`;
     else if (command.kind === 'cancel') message = '取消请求已受理，业务仍需协作退出；请刷新本轮结果。';
     else if (command.kind === 'resolve') message = '处置已记录，请核对刷新后的调度状态、执行风险和核实历史；受理不代表新的执行已经完成。';
     setNotice({ type: 'success', message });
@@ -351,10 +401,10 @@ export default function App() {
       if (epoch.current !== writeScope) return;
       const selectedEpoch = await selectJob(command.name);
       if (selectedEpoch === undefined || epoch.current !== selectedEpoch) return;
-      if (command.kind === 'trigger' || command.kind === 'cancel' || command.kind === 'resolve') {
+      if (command.kind === 'trigger' || command.kind === 'cancel' || command.kind === 'resolve' || command.kind === 'rerun') {
         update({ tab: 'runs' }); await loadRuns();
         if (epoch.current !== selectedEpoch) return;
-        const runEpoch = await selectRun(command.kind === 'trigger' ? (result as Run).runId : command.runId!);
+        const runEpoch = await selectRun(command.kind === 'trigger' || command.kind === 'rerun' ? (result as Run).runId : command.runId!);
         if (command.kind === 'resolve' && runEpoch !== undefined && epoch.current === runEpoch) await selectShard(command.workItemId!);
       }
     } catch (failure) { if (current.current.application === command.application) showFailure(failure); }
@@ -387,7 +437,7 @@ export default function App() {
       <header className="page-header"><div><h1>任务工作台</h1><p>查看运行结果，管理任务配置与执行。</p></div><span className="environment">内网管理</span></header>
       <form className="scope-bar" id="scope-form" onSubmit={event => {
         event.preventDefault(); if (blocked) return;
-        invoke(async () => { const application = applicationInput.trim(); if (!application) return; segment(application); invalidate(); update({ ...initialView(), application }); setNotice(null); await loadJobs(); });
+        invoke(async () => { const application = applicationInput.trim(); if (!application) return; segment(application); invalidate(); setEditor(null); update({ ...initialView(), application }); setNotice(null); await loadJobs(); });
       }}>
         <label htmlFor="application">应用标识</label><Input id="application" name="application" value={applicationInput} onChange={event => setApplicationInput(event.target.value)} disabled={blocked} autoComplete="off" maxLength={256} placeholder="输入应用声明的标识" required />
         <Button type="primary" htmlType="submit" id="load-application" disabled={blocked}>加载任务</Button><span className="scope-hint">与业务应用声明保持一致</span>
@@ -395,7 +445,12 @@ export default function App() {
       {notice && <Alert id="notice" type={notice.type} showIcon description={notice.message} role="status" />}
       {(storage.pending || storage.invalid) && <section id="pending-panel" className="pending-panel" aria-labelledby="pending-title">
         {storage.invalid ? <><h2 id="pending-title">保留的请求无法读取</h2><p>未自动发送该记录。请先在管理端核对之前的操作结果；清除本地记录不会撤销服务端操作。</p><Button data-action="clear-invalid" onClick={() => invoke(() => { clearPending(); setStorage({ pending: null, invalid: false }); })}>已核对，清除无效本地记录</Button></>
-          : <><h2 id="pending-title">{writing ? '正在提交' : '操作结果待确认'}</h2><p>{storage.pending!.label} · {storage.pending!.application} / {storage.pending!.name}</p><p className="mono">{storage.pending!.kind === 'resolve' && <>运行：{storage.pending!.runId}<br />分片：{storage.pending!.workItemId}<br /></>}请求标识：{String(storage.pending!.body.requestId ?? `任务名 ${storage.pending!.name}`)}</p><p>结果未知时不会发起新操作。重试会发送原目标、原参数和原请求身份；保留内容仅存于当前浏览器标签页会话。</p><Button type="primary" data-action="retry-pending" disabled={writing} onClick={() => { void send(storage.pending!).catch(() => {}); }}>{writing ? '提交中…' : '重试原请求'}</Button></>}
+          : <><h2 id="pending-title">{writing ? '正在提交' : '操作结果待确认'}</h2><p>{storage.pending!.label} · {storage.pending!.application} / {storage.pending!.name}</p><p className="mono">{storage.pending!.kind === 'rerun' && <>来源运行：{storage.pending!.runId}<br />所选片：{Object.keys(storage.pending!.body.sourceShardVersions as Record<string, number>).join('、')}<br /></>}{storage.pending!.kind === 'resolve' && <>运行：{storage.pending!.runId}<br />分片：{storage.pending!.workItemId}<br /></>}请求标识：{String(storage.pending!.body.requestId ?? `任务名 ${storage.pending!.name}`)}</p><p>结果未知时不会发起新操作。重试会发送原目标、原参数和原请求身份；保留内容仅存于当前浏览器标签页会话。</p><Button type="primary" data-action="retry-pending" disabled={writing} onClick={() => { void send(storage.pending!).catch(() => {}); }}>{writing ? '提交中…' : '重试原请求'}</Button></>}
+      </section>}
+      {rerunConflictDraft && !storage.pending && editor?.kind !== 'rerun' && <section className="pending-panel" id="rerun-conflict-draft" aria-label="保留的重跑冲突草稿">
+        <h2>重跑请求被拒绝，输入已保留</h2><p>{rerunConflictDraft.application} / {rerunConflictDraft.name} · 来源 {rerunConflictDraft.runId}</p>
+        <p>重读原目标与所选片后确认新请求。此草稿保留在当前页面，刷新页面前请先核对。</p>
+        <Button data-action="reopen-rerun-draft" disabled={blocked} onClick={() => invoke(() => reopenRerunDraft(rerunConflictDraft))}>打开原重跑草稿并核对</Button>
       </section>}
       <section className="section" aria-labelledby="jobs-title">
         <div className="section-heading"><div><h2 id="jobs-title">任务列表</h2><p id="scope-label">{view.application ? `应用：${view.application} · 按任务名称分页` : '请选择应用范围'}</p></div>
@@ -440,12 +495,24 @@ export default function App() {
             {feedback('runs', () => loadRuns(view.runRetryAppend))}{feedback('run', () => { if (view.requestedRunId) return selectRun(view.requestedRunId); })}
             {view.runs.length ? <Grid headers={['运行标识', '调度状态', '受理时间', '来源']}>{view.runs.map(item => <tr key={item.runId} className={run?.runId === item.runId ? 'selected' : undefined}><td><Button type="link" className="link mono" data-action="select-run" data-id={item.runId} onClick={() => invoke(() => selectRun(item.runId))}>{item.runId}</Button></td><td><Status value={item.state} />{item.cancelRequestedAt && <span className="cell-note">已请求取消，等待实际收尾</span>}</td><td>{date(item.acceptedAt)}</td><td>{item.trigger}</td></tr>)}</Grid> : <p className="muted">{view.loading.runs ? '正在读取符合条件的运行。' : view.errors.runs ? '运行查询失败，请重试；当前没有可显示的结果。' : '本次查询未返回符合条件的运行。'}</p>}
             {more('runs', () => loadRuns(true))}
-            {run && <div className="subsection"><div className="subheading"><h3>本次运行 <span className="mono">{run.runId}</span></h3><div className="actions"><Button data-action="refresh-run" onClick={() => invoke(() => selectRun(run.runId))}>刷新本轮</Button>{run.state === 'OPEN' && <Button data-action="cancel-run" danger disabled={blocked} onClick={() => openEditor('cancel')}>请求取消本轮</Button>}</div></div>
+            {run && <div className="subsection"><div className="subheading"><h3>本次运行 <span className="mono">{run.runId}</span></h3><div className="actions"><Button data-action="refresh-run" onClick={() => invoke(() => selectRun(run.runId))}>刷新本轮</Button>{run.state !== 'OPEN' && run.sharding && <Button data-action="rerun-run" danger disabled={blocked} onClick={() => openEditor('rerun')}>历史重跑</Button>}{run.state === 'OPEN' && <Button data-action="cancel-run" danger disabled={blocked} onClick={() => openEditor('cancel')}>请求取消本轮</Button>}</div></div>
               <p className="help">下方为独立打开的运行详情，列表筛选不会隐藏它；当前运行不一定属于上方筛选结果。</p>
               <Facts entries={[
                 ['当前结果', <Status value={run.state} />], ['冻结配置版本', number(run.definitionVersion)], ['受理时间', date(run.acceptedAt)], ['计划时间', date(run.scheduledAt)],
+                ['来源运行', run.sourceRunId ? <Button type="link" className="link mono" data-action="select-source-run" onClick={() => invoke(() => selectRun(run.sourceRunId!))}>{run.sourceRunId}</Button> : '无历史重跑来源'],
                 ['取消请求', date(run.cancelRequestedAt)], ['逻辑分片', run.sharding?.count ?? '旧协议'], ['本轮参数', <pre>{run.parameters}</pre>, true],
               ]} />
+              {(run.sourceRunId || run.trigger === 'RERUN') ? <section id="rerun-audit" className="subsection" aria-labelledby="rerun-audit-title">
+                <div className="subheading"><h3 id="rerun-audit-title">来源受理审计</h3><Button data-action="refresh-rerun-audit" disabled={view.loading.rerun} onClick={() => invoke(loadRerun)}>刷新来源审计</Button></div>
+                {feedback('rerun', loadRerun)}
+                {view.rerun ? <><Facts entries={[
+                  ['操作者声明', view.rerun.request.operatorId], ['重跑原因', view.rerun.request.reason], ['存储受理时间', date(view.rerun.recordedAt)],
+                  ['请求标识', view.rerun.request.requestId], ['受理时核对的当前定义版本', number(view.rerun.request.expectedDefinitionVersion)],
+                  ['所选来源片 / 工作版本', <pre>{JSON.stringify(view.rerun.request.sourceShardVersions, null, 2)}</pre>, true],
+                ]} /><p className="help">这是首次受理记录，不替代上方运行当前状态。操作者是内网声明身份。</p>
+                <details><summary>首次受理的运行快照</summary><pre>{JSON.stringify(view.rerun.run, null, 2)}</pre></details></>
+                  : <p className="help">来源审计尚未读取成功。</p>}
+              </section> : <p className="help">普通运行没有历史重跑受理审计。</p>}
               <div className="subsection"><div className="subheading"><h3>分片明细</h3><Button data-action="refresh-shards" onClick={() => invoke(() => loadShards())}>刷新分片</Button></div>{feedback('shards', () => loadShards())}
                 {view.shards.length ? <Grid headers={['逻辑片', '分片标识', '状态', '未确认执行']}>{view.shards.map(item => <tr key={item.workItemId} className={shard?.workItemId === item.workItemId ? 'selected' : undefined}><td>{item.shard?.index ?? '旧协议'}</td><td><Button type="link" className="link mono" data-action="select-shard" data-id={item.workItemId} onClick={() => invoke(() => selectShard(item.workItemId))}>{item.workItemId}</Button></td><td><Status value={item.state} /></td><td>{item.unresolvedExecution ? '有待核实事实' : '无'}</td></tr>)}</Grid> : <p className="muted">当前没有已加载的分片。</p>}
                 {more('shards', () => loadShards(true))}
@@ -493,6 +560,6 @@ export default function App() {
       </section>}
       <footer className="page-footer">任务与运行状态来自调度服务。结果摘要不等于完整业务日志。</footer>
     </main>
-    {editor && <JobEditor target={editor} pending={storage.pending} writing={writing} onSubmit={send} onClose={closeEditor} />}
+    {editor?.kind === 'rerun' ? <RerunEditor key={`${editor.application}/${editor.job!.key.name}/${editor.run!.runId}`} target={editor} pending={storage.pending} writing={writing} onSubmit={send} onClose={closeEditor} /> : editor && <JobEditor target={editor} pending={storage.pending} writing={writing} onSubmit={send} onClose={closeEditor} />}
   </>;
 }

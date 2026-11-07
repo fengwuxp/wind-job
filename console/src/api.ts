@@ -91,6 +91,7 @@ export function commandEndpoint(command: Command): string {
   if (command.kind === 'create') return rootPath(command.application);
   if (command.kind === 'edit') return `${base}/configuration`;
   if (command.kind === 'trigger') return `${base}/runs`;
+  if (command.kind === 'rerun') return `${base}/runs/${segment(command.runId!)}/reruns`;
   if (command.kind === 'state') return `${base}/state-changes`;
   if (command.kind === 'resolve') return `${shardPath(command.application, command.name, command.runId!, command.workItemId!)}/resolutions`;
   return `${base}/runs/${segment(command.runId!)}/cancellations`;
@@ -98,10 +99,10 @@ export function commandEndpoint(command: Command): string {
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const identity = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 256 && value !== '.' && value !== '..';
 export function validPending(value: unknown): value is Command {
-  if (!object(value) || value.schema !== 1 || !['create', 'edit', 'trigger', 'state', 'cancel', 'resolve'].includes(String(value.kind))) return false;
+  if (!object(value) || value.schema !== 1 || !['create', 'edit', 'trigger', 'state', 'cancel', 'resolve', 'rerun'].includes(String(value.kind))) return false;
   if (![value.application, value.name, value.label].every(identity) || !object(value.body)) return false;
   const body = value.body;
-  if (['cancel', 'resolve'].includes(String(value.kind)) && !identity(value.runId)) return false;
+  if (['cancel', 'resolve', 'rerun'].includes(String(value.kind)) && !identity(value.runId)) return false;
   if (value.kind !== 'create' && !identity(body.requestId)) return false;
   if (['edit', 'state', 'cancel', 'resolve'].includes(String(value.kind))) {
     if (!Number.isSafeInteger(body.expectedVersion) || Number(body.expectedVersion) < 1) return false;
@@ -113,6 +114,20 @@ export function validPending(value: unknown): value is Command {
     if (typeof body.evidence !== 'string' || !body.evidence.trim()) return false;
     const fields = ['expectedVersion', 'requestId', 'action', 'reason', 'evidence', 'operatorId'];
     if (Object.keys(body).length !== fields.length || !fields.every(field => Object.hasOwn(body, field))) return false;
+  }
+  if (value.kind === 'rerun') {
+    if (!Number.isSafeInteger(body.expectedDefinitionVersion) || Number(body.expectedDefinitionVersion) < 1) return false;
+    if (!identity(body.operatorId) || typeof body.reason !== 'string' || !body.reason.trim()) return false;
+    if (!object(body.sourceShardVersions)) return false;
+    const shards = Object.entries(body.sourceShardVersions);
+    if (shards.length < 1 || shards.length > 1024) return false;
+    for (const [index, version] of shards) {
+      if (!/^(0|[1-9]\d*)$/.test(index) || Number(index) > 2147483647) return false;
+      if (!Number.isSafeInteger(version) || Number(version) < 1) return false;
+    }
+    const fields = ['expectedDefinitionVersion', 'sourceShardVersions', 'requestId', 'operatorId', 'reason'];
+    if (Object.keys(body).length !== fields.length || !fields.every(field => Object.hasOwn(body, field))) return false;
+    if (new TextEncoder().encode(JSON.stringify(body)).length > 1024 * 1024) return false;
   }
   if (value.kind === 'trigger' && body.parameters !== null && typeof body.parameters !== 'string') return false;
   if (value.kind === 'state' && !['ENABLED', 'PAUSED', 'RETIRED'].includes(String(body.nextState))) return false;

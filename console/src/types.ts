@@ -46,6 +46,7 @@ export interface Run extends Omit<JobSpec, 'sharding'> {
   version: number;
   state: string;
   trigger: string;
+  sourceRunId: string | null;
   acceptedAt: string;
   scheduledAt: string;
   cancelRequestedAt: string | null;
@@ -94,7 +95,18 @@ export interface ResolutionRecord {
   result: Shard;
   resolvedAt: string;
 }
-export type CommandKind = 'create' | 'edit' | 'trigger' | 'state' | 'cancel' | 'resolve';
+export interface RerunRequest {
+  jobKey: JobKey;
+  sourceRunId: string;
+  expectedDefinitionVersion: number;
+  sourceShardVersions: Record<string, number>;
+  requestId: string;
+  operatorId: string;
+  reason: string;
+}
+/** 来源受理审计中的 run 是首次回执，不代表运行当前状态。 */
+export interface RerunRecord { request: RerunRequest; run: Run; recordedAt: string }
+export type CommandKind = 'create' | 'edit' | 'trigger' | 'state' | 'cancel' | 'resolve' | 'rerun';
 /** 沿用旧页面schema1载荷，未知操作迁移后仍能重放原请求。 */
 export interface Command {
   schema: 1;
@@ -114,4 +126,5 @@ export interface EditorTarget {
   nextState?: JobState;
   shard?: Shard;
   resolutionAction?: ResolutionAction;
+  rerunDraft?: Command;
 }

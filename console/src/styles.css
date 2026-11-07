@@ -141,3 +141,10 @@ fieldset:disabled input,fieldset:disabled textarea,fieldset:disabled select { ba
 #resolution-consequence { margin:12px 0; }
 #resolution-confirm { margin-top:16px; }
 @media(max-width:600px) { .resolution-panel { padding:14px 12px; }.resolution-panel .actions { width:100%; } }
+
+.rerun-editor .subheading { margin-top:18px; }
+.rerun-shards { max-height:320px; overflow:auto; margin-top:12px; }
+.rerun-shards table { min-width:650px; }
+.rerun-shards th { position:sticky; top:0; z-index:1; }
+#rerun-confirm { margin-top:16px; }
+.rerun-editor .form-grid { margin-bottom:18px; }

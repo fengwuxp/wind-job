@@ -22,6 +22,7 @@ import com.wind.tianshu.server.ScanObservation;
 import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.ChangeJobStateRequest;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -54,7 +55,7 @@ import java.util.function.Supplier;
 /**
  * 可信内网的管理 HTTP v1，提供任务治理、持久明细和 Worker 最近上报查询，默认不鉴权。
  * 应用路径是声明范围；复核 Run/工作归属不构成身份认证。所有调度语义交给 WindJobScheduler。
- * 列表使用排他游标，默认 50、最多 100 条；HTTP 创建最多 1024 片，请求与响应各不超过 1 MiB。
+ * 列表使用排他游标，默认 50、最多 100 条；HTTP 创建及重跑选择最多 1024 片，请求与响应各不超过 1 MiB。
  * 标识限 256 个 UTF-16 单元，Worker 归属游标限 512，均须为合法 Unicode；业务参数原文保留。
  *
  * @author wuxp
@@ -182,6 +183,15 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
             return cancellations(exchange, key, identity(path[4]), query);
         }
         String runId = identity(path[4]);
+        if (path.length == 6 && path[5].equals("reruns")) {
+            return rerun(exchange, key, runId, query);
+        }
+        if (path.length == 6 && path[5].equals("rerun")) {
+            method(exchange, "GET");
+            queryFields(query);
+            run(key, runId);
+            return new Result(200, required(scheduler.findRunRerun(runId)));
+        }
         if (path.length == 8 && path[7].equals("resolutions")) {
             return resolutions(exchange, key, runId, identity(path[6]), query);
         }
@@ -348,6 +358,38 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         return new Result(200, scheduler.queryWorkItemResolutions(workItemId, after, count));
     }
 
+    private Result rerun(HttpExchange exchange, JobKey key, String sourceRunId, Map<String, String> query) throws IOException {
+        method(exchange, "POST");
+        queryFields(query);
+        JsonNode body = body(exchange);
+        fields(body, "expectedDefinitionVersion", "sourceShardVersions", "requestId", "operatorId", "reason");
+        RerunJobRequest request = new RerunJobRequest(key, sourceRunId, longNumber(body, "expectedDefinitionVersion"),
+                sourceShardVersions(body.required("sourceShardVersions")), identity(string(body, "requestId")),
+                identity(string(body, "operatorId")), string(body, "reason"));
+        // 来源归属不可变；治理/工作版本、安全条件及原请求回放由 Store 原子复核。
+        run(key, sourceRunId);
+        return new Result(202, scheduler.rerun(request));
+    }
+
+    private static Map<Integer, Long> sourceShardVersions(JsonNode node) {
+        if (!node.isObject() || node.isEmpty() || node.size() > MAX_SHARD_COUNT) {
+            throw new IllegalArgumentException("重跑须明确选择 1 至 1024 个来源片");
+        }
+        Map<Integer, Long> versions = new HashMap<>();
+        for (String key : node.propertyNames()) {
+            int index = Integer.parseInt(key);
+            if (index < 0 || !Integer.toString(index).equals(key)) {
+                throw new IllegalArgumentException("来源片号必须为规范非负十进制整数");
+            }
+            long version = longNumber(node, key);
+            if (version < 1) {
+                throw new IllegalArgumentException("来源片版本必须为正整数");
+            }
+            versions.put(index, version);
+        }
+        return versions;
+    }
+
     private JobRun run(JobKey key, String runId) {
         JobRun run = required(scheduler.findRun(runId));
         if (!run.jobKey().equals(key)) {
@@ -456,8 +498,9 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         }
         boolean jobControl = parts.length == 4
                 && Set.of("configuration", "configuration-changes", "state-changes").contains(parts[3]);
-        boolean cancellation = parts.length == 6 && parts[3].equals("runs") && parts[5].equals("cancellations");
-        if (jobControl || cancellation) {
+        boolean runControl = parts.length == 6 && parts[3].equals("runs")
+                && Set.of("cancellations", "reruns", "rerun").contains(parts[5]);
+        if (jobControl || runControl) {
             return parts;
         }
         boolean runs = parts.length < 4 || parts[3].equals("runs");

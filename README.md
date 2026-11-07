@@ -6,7 +6,7 @@
 
 ## 当前可以验证什么
 
-已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store 入口；MySQL适配、网页日志及网页重跑仍待实现，容器运行尚未验证。
+已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store、管理 HTTP 与网页入口；MySQL适配和网页日志仍待实现，容器运行尚未验证。
 
 从项目根目录使用 JDK 25 和已配置 Maven 运行：
 
@@ -128,7 +128,7 @@ startedAt/finishedAt/lastSucceededAt来自Server观察时钟，不是Store授权
 
 SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP与本地线程，最后关闭文件Store。超时返回或记录未退出，不提前释放仍在使用的存储；远端Handler不由Server强杀。设备IO不能被此预算强制中断，部署终止宽限应留出余量。
 
-当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；分片核实及处置历史也已接入；历史重跑的 HTTP/网页入口与自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
+当前宿主提供Worker接口、最小管理HTTP与健康探针。创建/查询/触发、配置更新、暂停/恢复/退役、运行取消和对应历史可通过下方HTTP使用；分片核实及处置历史也已接入；历史重跑及来源审计已接入，自动导入尚未交付，Console已提供下述最小管理网页，既有Java管理能力继续可用。
 
 ## 控制台
 
@@ -136,7 +136,7 @@ SIGTERM触发关闭：先停止接单并撤销就绪，停止扫描，排空HTTP
 
 Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能力，不引入MobX、路由或查询框架。从仓库根目录先运行 `npm --prefix console ci`，再运行 `TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev`，访问 `http://127.0.0.1:8090`。`npm --prefix console run build` 执行类型检查并产出dist静态资源；独立Nginx镜像配方、接入方式及限制见 [Console说明](console/README.md)。该前端工程不加入Maven reactor。
 
-当前尚无网页日志和历史重跑入口，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
+当前已有历史重跑入口，尚无网页日志，结果摘要不冒充业务日志。本机以正式Server/HTTP Worker/H2业务表完成浏览器流程验证，实际容器和持久卷验收仍未完成。
 
 ## 管理 HTTP v1
 
@@ -159,6 +159,8 @@ Console采用React + TypeScript + Vite + Ant Design，状态使用React自带能
 | GET /{name}/configuration-changes | 配置变更历史 | afterVersion、limit |
 | POST /{name}/state-changes | 暂停、恢复或退役，200 | 无 |
 | GET /{name}/state-changes | 状态操作接受历史 | afterSequence、limit |
+| POST /{name}/runs/{sourceRunId}/reruns | 按来源快照重跑明确片集合，202 | 无 |
+| GET /{name}/runs/{newRunId}/rerun | 本次重跑来源受理审计，200；普通运行404 | 无 |
 | POST /{name}/runs/{runId}/cancellations | 取消请求接受，202 | 无 |
 | GET /{name}/runs/{runId}/cancellations | 取消操作接受历史 | afterSequence、limit |
 
@@ -248,7 +250,7 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 
 正式UNKNOWN分片可通过Java管理入口 `resolveWorkItem` 后验确认成功或失败。提交当前工作版本、稳定请求身份、原因、依据引用和操作者；结果保存在 `queryWorkItemResolutions` 返回的 `request.action`，原工作仍为UNKNOWN，原Run/Attempt及风险标记不变。需要更改已确认结论时用新请求、当前版本和新的可追溯依据引用追加更正，历史全部保留；同一原请求重放返回原快照，不会覆盖最新结论。读取当前核实结果应按结果版本取最后一条成功/失败确认，不能把最后一条风险解除记录或 `result.state` 当作业务结论。
 
-`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前核实能力可通过Java、管理HTTP和网页使用；核实后可通过下方 Java 重跑入口明确受理，HTTP/网页重跑尚未提供。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
+`CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前核实能力可通过Java、管理HTTP和网页使用；核实后可通过下方 Java、管理 HTTP 或网页重跑入口明确受理。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
 
 **3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。Spring应用可使用上方Starter装配参数和生命周期，非Spring应用继续显式管理。
 
@@ -287,7 +289,17 @@ JobRunRerun receipt = scheduler.findRunRerun(accepted.runId());
 
 所有所选片的旧执行风险必须先解除，UNKNOWN 还须先完成业务结果核实；原恢复档位不能替代这些条件。确认成功的片也可以被明确再次执行，业务仍负责重复副作用。重跑一个重跑时，只选择直接来源实际拥有的片；“全部”必须分页查完该集合，不能把首屏当全部或按原总片数补出不存在的片。
 
-可执行用例见 [EmbeddedRerunTests](tests/src/test/java/com/wind/tianshu/EmbeddedRerunTests.java)：真实 Worker 写原日期结果、稀疏片执行、旧历史不变、并发重放、文件重开及回执写失败回滚。当前只有 Java/Store 入口，HTTP/Console 重跑属于下一切片；Worker v2 协议保持。
+可执行用例见 [EmbeddedRerunTests](tests/src/test/java/com/wind/tianshu/EmbeddedRerunTests.java)：真实 Worker 写原日期结果、稀疏片执行、旧历史不变、并发重放、文件重开及回执写失败回滚。Java/Store、HTTP 与 Console 使用同一重跑规则；Worker v2 协议保持。
+
+管理 HTTP 使用 POST `/{name}/runs/{sourceRunId}/reruns`，请求体只包含以下五个字段；版本取自本次查询结果：
+
+```json
+{"expectedDefinitionVersion":2,"sourceShardVersions":{"1":3,"3":3},"requestId":"rerun-20261107-1","operatorId":"operator","reason":"重新核算原日期两片"}
+```
+
+目标应用/任务/来源只在路径出现，额外或缺失字段均拒绝。选片键须为规范非负 int 十进制，版本为正 long 整数，单次选择1—1024片，请求不超过1MiB。202及原请求重放都返回首次受理快照；GET `/{name}/runs/{newRunId}/rerun` 返回 `JobRunRerun(request,run,recordedAt)`，无审计404，错误沿用400/409/503，方法不支持405。不提供参数覆盖或安全绕过字段。
+
+网页在已结束运行下打开“历史重跑”，可明确勾选或“读取全部并选择”，再填写操作者/原因并确认重复执行影响。全选读完直接来源实际集合才生效，分页失败不提交部分集合；409保留输入并重读当前定义与所选片，确认后产生新请求。提交结果未知时刷新页面仍只重放原目标/完整请求。来源审计、直接来源跳转与当前运行结果分别展示。可执行接口用例见 [HistoricalRerunHttpTests](tests/src/test/java/com/wind/tianshu/HistoricalRerunHttpTests.java)，网页验证边界见 [Console说明](console/README.md#验证范围)。
 
 ## 配置修改与周期计划
 
@@ -299,7 +311,7 @@ JobRunRerun receipt = scheduler.findRunRerun(accepted.runId());
 
 旧记录仍可读取。旧超限分片在领取前记录一次未发权的 REJECTED；没有旧未知时工作结束为 FAILED，存在旧未知则以 UNKNOWN 结束本轮，正常工作仍可领取。旧已发批次超出预算时不缩减重放、不改历史，等待原授权按既有规则回收。旧超限任务配置不生成运行，Server 记录可定位的配置拒绝并继续其它计划；管理员应修正配置，不能只重试同一坏输入。
 
-未声明 Handler 的周期任务按阻挡处理 SKIP/FIRE_ONCE，不创建空能力运行；声明后按原漏触发规则继续。更新后已有 Run 保留原参数、分片、能力和计划快照；新计划从存储生效时刻之后计算。暂停会清除待补偿意图，恢复从恢复时刻之后开始，不补暂停期间的周期。SKIP 跳过已错过时点，FIRE_ONCE 将多个时点合并为最后一个计划时点；当前只错过一个时点且尚未到下一个时点时，视为正常扫描延迟。若被未收尾运行、授权或旧任意工作风险阻挡，则按漏触发策略处理。Run.trigger 可区分 MANUAL、SCHEDULED、MISFIRE_DELAY、MISFIRE_BLOCKED；延迟不等于已经确认进程停机。
+未声明 Handler 的周期任务按阻挡处理 SKIP/FIRE_ONCE，不创建空能力运行；声明后按原漏触发规则继续。更新后已有 Run 保留原参数、分片、能力和计划快照；新计划从存储生效时刻之后计算。暂停会清除待补偿意图，恢复从恢复时刻之后开始，不补暂停期间的周期。SKIP 跳过已错过时点，FIRE_ONCE 将多个时点合并为最后一个计划时点；当前只错过一个时点且尚未到下一个时点时，视为正常扫描延迟。若被未收尾运行、授权或旧任意工作风险阻挡，则按漏触发策略处理。Run.trigger 可区分 MANUAL、RERUN、SCHEDULED、MISFIRE_DELAY、MISFIRE_BLOCKED；延迟不等于已经确认进程停机。
 
 Server 宿主显式调用 `startScheduling(interval, pageSize)` 启动计划扫描；恢复驱动仍通过 `startReconciliation` 启动。关闭时分别调用 `shutdownScheduling`、`shutdownReconciliation` 并等待各自退出。多个 Server 使用相同 Store，去重及时间资格在存储原子边界完成，不依赖某一实例的本地时钟或选主。扫描间隔需满足实际计划精度；间隔过长时 SKIP 可能持续跳过，不能把轮询配置当作准确触发的保证。
 

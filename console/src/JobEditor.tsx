@@ -101,7 +101,7 @@ export default function JobEditor({ target, pending, writing, onSubmit, onClose 
   if (kind === 'cancel') originalVersion = run?.version;
   if (kind === 'resolve') originalVersion = shard?.version;
   const [expectedVersion, setExpectedVersion] = useState(originalVersion);
-  const titles = { create: '创建任务', edit: '编辑任务配置', trigger: '手动触发', state: nextState === 'RETIRED' ? '退役任务' : nextState === 'PAUSED' ? '暂停任务' : '恢复任务', cancel: '请求取消本轮', resolve: target.resolutionAction === 'CONFIRM_EXECUTION_SAFE' ? '解除旧执行风险' : '核实业务结果 / 处置' };
+  const titles = { create: '创建任务', edit: '编辑任务配置', trigger: '手动触发', rerun: '历史重跑', state: nextState === 'RETIRED' ? '退役任务' : nextState === 'PAUSED' ? '暂停任务' : '恢复任务', cancel: '请求取消本轮', resolve: target.resolutionAction === 'CONFIRM_EXECUTION_SAFE' ? '解除旧执行风险' : '核实业务结果 / 处置' };
   const title = titles[kind];
   const danger = kind === 'cancel' || kind === 'resolve' || nextState === 'RETIRED';
   const locked = Boolean(pending || writing);
