@@ -6,7 +6,7 @@
 
 ## 当前可以验证什么
 
-已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store、管理 HTTP 与网页入口；MySQL适配和网页日志仍待实现，容器运行尚未验证。
+已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store、管理 HTTP 与网页入口；网页日志首版已提供 Java/HTTP/Starter/Console 链路，MySQL适配和容器运行仍待验证。
 
 从项目根目录使用 JDK 25 和已配置 Maven 运行：
 
@@ -326,7 +326,7 @@ Server 宿主显式调用 `startScheduling(interval, pageSize)` 启动计划扫�
 
 当前按可信内网缺省不鉴权，不需要配置 Token、调用登录或登记接口。应用与每次启动的新进程 ID 只是声明身份；Server 按二者组合校验执行归属，不将其称为已经认证。完整流程及迁移边界见核心设计第 4.3—4.4、5.5、6.5 节。
 
-首个远程适配已采用 HTTP + JSON、连接池复用和有限请求超时。Worker 当前按固定间隔轮询，退避/抖动尚未实现。实例心跳用于在线观察，Attempt 续租用于确认执行权；SSE 可作为后续通知优化，不作为领取与恢复的必要条件。长轮询须先验证现有租约计时，详细取舍及未实现边界见[核心设计第 6.5 节](docs/core顶层设计.md#65-clientserver-通信心跳与通知)。
+首个远程适配已采用 HTTP + JSON、连接池复用和有限请求超时。Worker 空载轮询已采用有界退避门控；业务完成释放容量会立即补位，通信不可用不当作空领取；随机抖动尚未实现。实例心跳用于在线观察，Attempt 续租用于确认执行权；SSE 可作为后续通知优化，不作为领取与恢复的必要条件。长轮询须先验证现有租约计时，详细取舍及未实现边界见[核心设计第 6.5 节](docs/core顶层设计.md#65-clientserver-通信心跳与通知)。
 
 远程接入使用 [HttpSchedulerClient](client/src/main/java/com/wind/tianshu/client/http/HttpSchedulerClient.java)：构造参数为 `/worker/v2/` 服务地址、应用标识和请求超时。构造时生成进程 ID，直接用 `workerId()` 组装 `WindJobWorker`，无需 `connect()`；同一运行时内复用 Client 保持进程身份，新的运行时使用新实例。原来的 Handler 和能力绑定无需改动。先关闭并等待 Worker，再关闭 HTTP Client。HTTP 适配不代理管理接口，创建/查询任务仍由 Server 的管理用例承担。
 

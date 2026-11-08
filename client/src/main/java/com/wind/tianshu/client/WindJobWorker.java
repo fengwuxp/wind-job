@@ -73,6 +73,9 @@ public final class WindJobWorker {
     private final Semaphore slots;
     private final int capacity;
     private final long pollNanos;
+    private final long maxEmptyPollDelay;
+    private volatile long nextEmptyPollAt;
+    private long emptyPollDelay;
     private final long renewNanos;
     private final long marginNanos;
     private final ExecutorService executionPool;
@@ -169,6 +172,8 @@ public final class WindJobWorker {
         this.slots = new Semaphore(capacity);
         this.capacity = capacity;
         this.pollNanos = pollInterval.toNanos();
+        this.emptyPollDelay = pollNanos;
+        this.maxEmptyPollDelay = Math.max(pollNanos, TimeUnit.SECONDS.toNanos(30));
         this.renewNanos = renewInterval.toNanos();
         this.marginNanos = safetyMargin.toNanos();
         if (statusInterval.isNegative() || statusInterval.isZero()) {
@@ -208,7 +213,7 @@ public final class WindJobWorker {
                     throw new IllegalStateException("执行器已关闭");
                 }
                 observing = true;
-                pollingTask = controlPool.scheduleWithFixedDelay(this::poll, 0, pollNanos, TimeUnit.NANOSECONDS);
+                pollingTask = controlPool.scheduleWithFixedDelay(this::pollWhenDue, 0, pollNanos, TimeUnit.NANOSECONDS);
                 statusTask = observationPool.scheduleWithFixedDelay(this::requestStatus, 0, statusIntervalNanos, TimeUnit.NANOSECONDS);
             }
         } catch (RuntimeException failure) {
@@ -343,6 +348,14 @@ public final class WindJobWorker {
         }
     }
 
+    /** 周期驱动只跳过已确认空领取的等待；执行完成的即时补位仍直接调用 poll。 */
+    private void pollWhenDue() {
+        long due = nextEmptyPollAt;
+        if (due == 0 || System.nanoTime() - due >= 0) {
+            poll();
+        }
+    }
+
     private void poll() {
         if (closing.get() || claimingStopped.get() || !polling.compareAndSet(false, true)) {
             return;
@@ -392,9 +405,16 @@ public final class WindJobWorker {
                 pending = null;
             }
             if (assignments.isEmpty()) {
+                nextEmptyPollAt = received + emptyPollDelay;
+                if (emptyPollDelay >= maxEmptyPollDelay / 2) {
+                    emptyPollDelay = maxEmptyPollDelay;
+                } else {
+                    emptyPollDelay *= 2;
+                }
                 slots.release();
                 return false;
             }
+            resetEmptyPollDelay();
             if (assignments.size() != 1) {
                 slots.release();
                 throw new IllegalStateException("领取数量超出预留容量");
@@ -440,6 +460,7 @@ public final class WindJobWorker {
             }
             return true;
         } catch (SchedulerException failure) {
+            resetEmptyPollDelay();
             if (failure.getError() != SchedulerError.UNAVAILABLE) {
                 discardPending();
                 LOGGER.log(System.Logger.Level.WARNING, "领取被拒绝: " + failure.getError());
@@ -449,9 +470,16 @@ public final class WindJobWorker {
             }
             return false;
         } catch (RuntimeException failure) {
+            resetEmptyPollDelay();
             LOGGER.log(System.Logger.Level.WARNING, "领取结果无法确认");
             return false;
         }
+    }
+
+    /** 只有轮询线程更新退避；不可用或得到授权时回到配置的检查周期。 */
+    private void resetEmptyPollDelay() {
+        emptyPollDelay = pollNanos;
+        nextEmptyPollAt = 0;
     }
 
     /** 仅过滤新的领取请求；尚未确认的 pending 必须保持原能力及身份。调用方持有 lock。 */
