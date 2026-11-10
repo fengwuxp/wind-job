@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 跨进程故障验收的真实 Worker；只经 HTTP 使用调度服务，JDBC 仅连接测试业务库。
- * hold 模式在业务提交后等待父测试终止进程，complete 模式正常回报。
+ * hold 模式在业务提交后等待父测试终止进程，complete 模式正常回报，gated 模式等待显式放行。
  *
  * @author wuxp
  * @since 2026-11-09
@@ -30,18 +30,23 @@ public final class WorkerRecoveryProcess {
     }
 
     /**
-     * @param args hold/complete 模式、Worker HTTP 地址、测试业务库 JDBC 地址
+     * @param args hold/complete/gated 模式、Worker HTTP 地址、测试业务库 JDBC 地址
      * @throws Exception 初始化、测试业务或资源退出失败
      */
     public static void main(String[] args) throws Exception {
         String mode = args[0];
-        if (!mode.equals("hold") && !mode.equals("complete")) {
+        if (!mode.equals("hold") && !mode.equals("complete") && !mode.equals("gated")) {
             throw new IllegalArgumentException("未知进程验收模式");
         }
+        CountDownLatch ready = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
         try (HttpSchedulerClient client = new HttpSchedulerClient(URI.create(args[1]), "billing", Duration.ofSeconds(2))) {
             HandlerBinding<String> binding = new HandlerBinding<>("recover-process",
                     new HandlerCapability("process-v1", RecoveryMode.INCLUDING_UNCONFIRMED), value -> value,
                     (businessDate, execution) -> {
+                        if (!ready.await(10, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("测试进程未完成就绪握手");
+                        }
                         execution.checkActive();
                         JobContext context = execution.context();
                         commitBusiness(args[2], client.workerId(), businessDate, context);
@@ -50,6 +55,8 @@ public final class WorkerRecoveryProcess {
                             if (!new CountDownLatch(1).await(60, TimeUnit.SECONDS)) {
                                 throw new IllegalStateException("父测试未及时终止 hold 进程");
                             }
+                        } else if (mode.equals("gated") && !release.await(60, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("父测试未及时放行业务");
                         }
                     });
             WindJobWorker worker = new WindJobWorker(client, "billing", client.workerId(), List.of(binding), 1,
@@ -57,12 +64,26 @@ public final class WorkerRecoveryProcess {
             try {
                 worker.start();
                 signal("READY " + client.workerId());
+                ready.countDown();
                 BufferedReader commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-                String command = commands.readLine();
-                if (!"STOP".equals(command)) {
-                    throw new IllegalStateException("未收到测试停止指令");
+                while (true) {
+                    String command = commands.readLine();
+                    if ("STOP".equals(command)) {
+                        break;
+                    }
+                    if (mode.equals("gated") && "DRAIN".equals(command)) {
+                        worker.shutdown(Duration.ofSeconds(30));
+                        signal("DRAINING");
+                    } else if (mode.equals("gated") && "RELEASE".equals(command)) {
+                        release.countDown();
+                        signal("RELEASED");
+                    } else {
+                        throw new IllegalStateException("未收到合法测试指令");
+                    }
                 }
             } finally {
+                ready.countDown();
+                release.countDown();
                 worker.shutdown(Duration.ofSeconds(3));
                 if (!worker.awaitTermination(Duration.ofSeconds(5))) {
                     throw new IllegalStateException("测试 Worker 尚未退出");
