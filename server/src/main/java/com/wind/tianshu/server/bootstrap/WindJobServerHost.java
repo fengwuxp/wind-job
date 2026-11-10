@@ -6,11 +6,13 @@ import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
 import com.wind.tianshu.server.WindJobServer;
+import com.wind.tianshu.server.bootstrap.WindJobServerOptions.LogOptions;
 import com.wind.tianshu.server.http.WindJobHttpHandler;
 import com.wind.tianshu.server.http.WindJobManagementHttpHandler;
 import com.wind.tianshu.server.http.WindJobLogHttpHandler;
 import com.wind.tianshu.server.logging.AttemptLogArchive;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
+import com.wind.tianshu.spi.SchedulerStore;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.json.JsonMapper;
@@ -27,7 +29,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 单活动 Server 的监听、扫描、健康采样及资源生命周期宿主；只恢复已有文件存储。
+ * Server 的独立监听、扫描、健康采样及资源生命周期宿主；支持借入存储或恢复自有内嵌文件存储。
  * Worker 与管理协议默认不鉴权，宿主面向可信内网。健康状态不代表业务任务已执行或旧 Handler 已退出。
  * HTTP 固定线程池与队列有界，饱和时 JDK 关闭新连接；调用者按原请求身份处理结果未确认。
  * 直接 Java 装配需在首次 HttpServer 初始化前设置进程级请求/响应超时与连接上限；独立 main 已配置默认值。
@@ -46,7 +48,9 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private static final int PAGE_SIZE = 128;
 
-    private final EmbeddedSchedulerStore store;
+    private final SchedulerStore store;
+
+    private final Runnable releaseStore;
 
     private final WindJobServer scheduler;
 
@@ -72,19 +76,45 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private boolean closed;
 
-    private WindJobServerHost(EmbeddedSchedulerStore store, HttpServer listener, WindJobServerOptions options) {
+    private WindJobServerHost(SchedulerStore store, HttpServer listener, int httpThreads, Duration shutdownTimeout,
+                              @Nullable LogOptions logOptions, Runnable releaseStore) {
         this.store = store;
+        this.releaseStore = releaseStore;
         this.listener = listener;
-        this.shutdownTimeout = options.shutdownTimeout();
+        this.shutdownTimeout = shutdownTimeout;
         this.scheduler = new WindJobServer(store, Clock.systemDefaultZone(), LEASE_DURATION);
-        this.httpExecutor = new ThreadPoolExecutor(options.httpThreads(), options.httpThreads(), 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(options.httpThreads() * 4), Thread.ofPlatform().name("tianshu-http-", 0).factory(),
+        this.httpExecutor = new ThreadPoolExecutor(httpThreads, httpThreads, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(httpThreads * 4), Thread.ofPlatform().name("tianshu-http-", 0).factory(),
                 new ThreadPoolExecutor.AbortPolicy());
         this.healthExecutor = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("tianshu-health").factory());
-        var logOptions = options.logs();
-        this.logs = logOptions == null ? null : new WindJobLogHttpHandler(new AttemptLogArchive(logOptions.directory(),
-                logOptions.retention(), logOptions.maxAttemptBytes(), logOptions.maxTotalBytes(), store,
-                Clock.systemDefaultZone(), JsonMapper.builder().build()));
+        try {
+            this.logs = createLogs(store, logOptions);
+        } catch (RuntimeException | Error failure) {
+            // 日志初始化尚未启动请求或扫描；回收已创建的执行器，存储和监听由启动边界回收。
+            httpExecutor.shutdown();
+            healthExecutor.shutdown();
+            scheduler.shutdownScheduling();
+            scheduler.shutdownReconciliation();
+            throw failure;
+        }
+    }
+
+    private static @Nullable WindJobLogHttpHandler createLogs(SchedulerStore store, @Nullable LogOptions options) {
+        if (options == null) {
+            return null;
+        }
+        AttemptLogArchive archive = new AttemptLogArchive(options.directory(), options.retention(), options.maxAttemptBytes(),
+                options.maxTotalBytes(), store, Clock.systemDefaultZone(), JsonMapper.builder().build());
+        try {
+            return new WindJobLogHttpHandler(archive);
+        } catch (RuntimeException | Error failure) {
+            try {
+                archive.close();
+            } catch (RuntimeException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -97,19 +127,50 @@ public final class WindJobServerHost implements AutoCloseable {
     public static WindJobServerHost start(WindJobServerOptions options) {
         EmbeddedSchedulerStore store = EmbeddedSchedulerStore.open(options.dataDirectory(), JsonMapper.builder().build(),
                 new SpringCronScheduleCalculator());
+        return start(store, new InetSocketAddress(options.bindAddress(), options.port()), options.httpThreads(),
+                options.shutdownTimeout(), options.logs(), store::close);
+    }
+
+    /**
+     * 使用调用方提供的存储启动独立监听、扫描和健康采样，不打开本地数据库或日志目录。
+     * 存储及其连接池由调用方持有；启动失败或关闭宿主均不关闭存储。
+     * 调用方须在宿主真实退出后才释放存储；此入口本身不保证存储具备跨节点原子性。
+     *
+     * @param borrowedStore 已初始化且可用的共享存储适配
+     * @param address 本实例监听地址，端口 0 由系统分配
+     * @param httpThreads HTTP 固定线程数，1 至 256
+     * @param shutdownTimeout 等待宿主任务退出的正数预算，不强制终止设备调用
+     * @return 已启动的宿主，调用方负责关闭
+     * @throws SchedulerException 存储、监听或启动失败
+     */
+    public static WindJobServerHost start(SchedulerStore borrowedStore, InetSocketAddress address, int httpThreads,
+                                         Duration shutdownTimeout) {
+        if (httpThreads < 1 || httpThreads > 256) {
+            throw new IllegalArgumentException("HTTP 线程数必须在 1 至 256 之间");
+        }
+        if (shutdownTimeout.isNegative() || shutdownTimeout.isZero()) {
+            throw new IllegalArgumentException("关闭等待预算必须为正数");
+        }
+        shutdownTimeout.toNanos();
+        return start(borrowedStore, address, httpThreads, shutdownTimeout, null, () -> { });
+    }
+
+    private static WindJobServerHost start(SchedulerStore store, InetSocketAddress address, int httpThreads,
+                                           Duration shutdownTimeout, @Nullable LogOptions logOptions,
+                                           Runnable releaseStore) {
         HttpServer listener;
         try {
-            listener = HttpServer.create(new InetSocketAddress(options.bindAddress(), options.port()), 128);
+            listener = HttpServer.create(address, 128);
         } catch (IOException | RuntimeException | Error failure) {
-            closeStoreOnFailure(store, failure);
+            releaseStoreOnFailure(releaseStore, failure);
             throw new SchedulerException(SchedulerError.UNAVAILABLE, "Server 监听启动失败", failure);
         }
         WindJobServerHost host;
         try {
-            host = new WindJobServerHost(store, listener, options);
+            host = new WindJobServerHost(store, listener, httpThreads, shutdownTimeout, logOptions, releaseStore);
         } catch (RuntimeException | Error failure) {
             listener.stop(0);
-            closeStoreOnFailure(store, failure);
+            releaseStoreOnFailure(releaseStore, failure);
             throw failure;
         }
         try {
@@ -224,7 +285,8 @@ public final class WindJobServerHost implements AutoCloseable {
     }
 
     /**
-     * 先停接单和扫描，再等待本地 HTTP/健康/扫描任务退出，最后关闭存储；不取消远端业务任务。
+     * 先停接单和扫描，再等待本地 HTTP/健康/扫描任务退出，最后释放自有存储；借入存储保持由调用方持有。
+     * 不取消远端业务任务；关闭超时后调用方不得提前释放仍在使用的借入存储。
      * 等待超时或宿主等待捕获到中断时报告 UNAVAILABLE，仍在使用的存储保持占用，可再次 close 收敛。
      * JDK HttpServer.stop 内部可能消耗中断，本方法不承诺观察到关闭期间的所有中断。
      * 预算约束线程等待，不承诺强制中断原生磁盘 I/O；存储最终关闭可能等待设备。
@@ -269,7 +331,7 @@ public final class WindJobServerHost implements AutoCloseable {
         if (logs != null) {
             logs.close();
         }
-        store.close();
+        releaseStore.run();
         closed = true;
     }
 
@@ -278,9 +340,9 @@ public final class WindJobServerHost implements AutoCloseable {
         return Duration.ofNanos(Math.max(0L, budget - elapsed));
     }
 
-    private static void closeStoreOnFailure(EmbeddedSchedulerStore store, Throwable failure) {
+    private static void releaseStoreOnFailure(Runnable releaseStore, Throwable failure) {
         try {
-            store.close();
+            releaseStore.run();
         } catch (RuntimeException closeFailure) {
             failure.addSuppressed(closeFailure);
         }

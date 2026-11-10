@@ -4,6 +4,8 @@
 
 项目目标见[项目宗旨](docs/项目宗旨.md)，概念与边界见[核心设计](docs/core顶层设计.md)，实现状态见[任务计划](docs/任务计划.md)。
 
+主场景是多 Server 调度集群高可用；单活动 Server 内嵌文件模式保留为轻量选项。当前已完成能力及集群实现边界见下文，不以多个 Worker 代替调度 Server 高可用。
+
 ## 当前可以验证什么
 
 已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store、管理 HTTP 与网页入口；网页日志首版已提供 Java/HTTP/Starter/Console 链路，MySQL适配和容器运行仍待验证。
@@ -82,6 +84,16 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 样例见 [WorkerYieldTests](tests/src/test/java/com/wind/tianshu/WorkerYieldTests.java)：业务 H2 表按处理状态续做，两个 Spring 上下文通过真实 HTTP 接同一文件 Store。关闭请求、停止检查或宽限到期都不证明已经退出；未在宽限内退出/回报仍走既有未知恢复。Spring phase 预算应覆盖业务安全边界和回报，无法强制保证不合作的长任务安全交接。
 
 旧构造器与旧 JSON 缺字段均按 false；旧 Run 不自动升级安全声明。启用新能力应先升级 Server，再以新的 handlerKey/contractId 配置新任务或迁移定义，避免同名混合能力相互冲突。写入 YIELDED 历史后旧二进制不能保证可读取；升级前须保留一致备份，不能直接降级打开已写入新状态的文件。此能力不提供管理端远程迁移命令，也不提供业务检查点存储或跨系统恰好一次。
+
+## 多 Server 集群方向
+
+主要部署目标是多个调度 Server 共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型，H2 用于验证，当前正式 MySQL Store 和集群命令行/镜像组装尚未完成。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
+
+Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
+
+Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其他环境可使用负载均衡入口。重连不得重建Worker身份或更换未确认请求的ID，入口不能盲目重试非幂等写入。两节点测试代理只验证协议切换，不代表生产负载均衡摘流已验证。新借入Store入口不装配本地日志，日志查询/上传明确404；日志跨节点可用将另行接入共享归档或外部日志能力，不能以本地副本冒充日志HA。
+
+完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单Server说明是现有轻量部署选项。
 
 ## 启动单 Server
 
@@ -340,7 +352,7 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 旧 `/worker/v1/` 路径不再提供，v2 拒绝旧版本消息；旧认证实现及认证 Store 方法已移除，但没有自动删除旧身份、运行或回执数据。仓库内调用方已迁移，外部旧 Client 需在排空或核实在途运行后协调升级，不自动混用两种接入语义。
 
-当前轻量模式使用一个活动 Server、H2 内嵌文件存储和多个 Worker，无需独立数据库服务。正式适配为 `wind-tianshu-jdbc` 的 `EmbeddedSchedulerStore`，共享 MySQL 的多 Server 模式继续保留。核心接口和业务 Handler 不因部署模式改变。Java适配、独立启动与镜像配方已落地，镜像构建/运行和实际持久卷验收尚未完成，原测试 H2SchedulerStore 不进入生产路径。
+轻量部署选项使用一个活动 Server、H2 内嵌文件存储和多个 Worker，无需独立数据库服务。正式适配为 `wind-tianshu-jdbc` 的 `EmbeddedSchedulerStore`，共享 MySQL 的多 Server 模式继续保留。核心接口和业务 Handler 不因部署模式改变。Java适配、独立启动与镜像配方已落地，镜像构建/运行和实际持久卷验收尚未完成，原测试 H2SchedulerStore 不进入生产路径。
 
 宿主首次初始化使用 `EmbeddedSchedulerStore.create(dataDirectory, mapper, calculator)`，后续重启使用 `open(...)`；恢复缺库会拒绝启动。`calculator` 可由现有 `SpringCronScheduleCalculator` 提供，mapper 为 Jackson 3 `JsonMapper`。将结果作为 `SchedulerStore` 传入 `WindJobServer`；Client 无需调整。完整可编译的双 Worker 使用路径见 [EmbeddedSchedulerStoreTests](tests/src/test/java/com/wind/tianshu/EmbeddedSchedulerStoreTests.java)。停机时先停止接入与计划/恢复扫描，等待本地在途请求结束，再关闭 Store；关闭不删除数据。
 
