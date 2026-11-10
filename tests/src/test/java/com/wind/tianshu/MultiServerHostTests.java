@@ -23,12 +23,12 @@ import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
-import com.wind.tianshu.support.H2SchedulerStore;
+import com.wind.tianshu.jdbc.JdbcSchedulerStore;
+import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import tools.jackson.databind.JsonNode;
@@ -44,7 +44,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -72,9 +71,9 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 /**
- * 两个正式宿主经稳定测试转发入口接入独立 H2 Store、DataSource 和事务管理器。
- * 模拟 Store 使用数据库全局行锁和 Java 时钟，只验证跨节点协议与宿主资源边界，
- * 不证明 MySQL 任务级并发、数据库权威时间、数据库高可用或生产负载均衡。
+ * 两个正式宿主经稳定测试转发入口接入独立共享 JDBC Store 和 DataSource。
+ * 使用正式共享适配与 H2 MySQL 模式验证跨节点协议、事务及宿主资源边界；
+ * 不证明真实 MySQL、数据库高可用或生产负载均衡。
  *
  * @author wuxp
  * @since 2026-11-10
@@ -285,7 +284,7 @@ class MultiServerHostTests {
         }
     }
 
-    /** 将真实 H2 Store 作为外部端口，只有资源关闭和明确故障点使用替身。 */
+    /** 将真实共享 JDBC Store 作为外部端口，只有资源关闭和明确故障点使用替身。 */
     private static CloseableStore closeable(Database data) throws Exception {
         CloseableStore borrowed = mock(CloseableStore.class, delegatesTo(data.first));
         doAnswer(invocation -> {
@@ -347,20 +346,19 @@ class MultiServerHostTests {
     private static final class Database implements AutoCloseable {
         private final Connection keeper;
         private final JdbcTemplate jdbc;
-        private final H2SchedulerStore first;
-        private final H2SchedulerStore second;
+        private final JdbcSchedulerStore first;
+        private final JdbcSchedulerStore second;
 
         private Database() throws Exception {
             String url = "jdbc:h2:mem:ha_" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000";
             keeper = DriverManager.getConnection(url, "sa", "");
             try {
-                ScriptUtils.executeSqlScript(keeper, new ClassPathResource("jdbc-schema.sql"));
-                ScriptUtils.executeSqlScript(keeper, new ClassPathResource("jdbc-data.sql"));
+                ScriptUtils.executeSqlScript(keeper, new ClassPathResource("com/wind/tianshu/jdbc/shared-schema.sql"));
                 var sourceA = new DriverManagerDataSource(url, "sa", "");
                 var sourceB = new DriverManagerDataSource(url, "sa", "");
                 jdbc = new JdbcTemplate(sourceA);
-                first = new H2SchedulerStore(jdbc, new DataSourceTransactionManager(sourceA), MAPPER, Clock.systemUTC());
-                second = new H2SchedulerStore(new JdbcTemplate(sourceB), new DataSourceTransactionManager(sourceB), MAPPER, Clock.systemUTC());
+                first = JdbcSchedulerStore.open(sourceA, MAPPER, new SpringCronScheduleCalculator());
+                second = JdbcSchedulerStore.open(sourceB, MAPPER, new SpringCronScheduleCalculator());
             } catch (Exception | Error failure) {
                 keeper.close();
                 throw failure;
@@ -373,6 +371,8 @@ class MultiServerHostTests {
 
         @Override
         public void close() throws Exception {
+            first.close();
+            second.close();
             keeper.close();
         }
     }

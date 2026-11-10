@@ -769,9 +769,9 @@ Console沿用React本地状态与schema1待确认命令，新增RerunEditor负�
 
 首先分离运行时与内嵌存储：新增 `WindJobServerHost.start(SchedulerStore borrowedStore, InetSocketAddress address, int httpThreads, Duration shutdownTimeout)`。该入口只拥有本节点监听、线程、扫描和健康采样，既不打开本地库，也不关闭调用方的 Store；正常关闭、启动失败与超时遵守同一所有权边界。调用方须等待 Host 真正退出后再释放 Store。原 `start(options)` 继续拥有并关闭其内嵌 Store，已有文件/日志及初始化语义保持。
 
-本轮以两个独立 H2SchedulerStore、DataSource、事务管理器和两个真实 Host 验证跨节点重放。测试转发入口模拟稳定路由，Client 身份及请求原文保持；节点 A 已提交但响应未交付时移除 A，节点 B 应重放同一事实并继续执行协议。该 H2 模拟仍使用全局数据库行锁和测试时钟，只证明双节点运行时/协议边界，不证明生产 MySQL 的任务级并发、锁后取时、网络隔离或数据库故障切换。
+首个Host切片当时以两个独立 H2SchedulerStore、DataSource、事务管理器和两个真实 Host 验证跨节点重放；本轮已将相同双Host用例迁为正式JdbcSchedulerStore，见第7.2.3.1节。测试转发入口模拟稳定路由，Client 身份及请求原文保持；节点 A 已提交但响应未交付时移除 A，节点 B 应重放同一事实并继续执行协议。原 H2 模拟使用全局数据库行锁和系统Clock，仅证明当时双节点运行时/协议边界，不证明生产 MySQL 的任务级并发、锁后取时、网络隔离或数据库故障切换。
 
-生产共享存储后续必须完整实现 SchedulerStore：保留现有 core 规则，按 Job→Run→Work→Attempt 的必要锁顺序保护受理、领取、开始、续租、回报、过期及人工处置；锁后采样一次数据库时间，提交不明沿原请求核对。复用已通过的“锁住任务 A 不阻塞 B”探针，不能将模拟全局锁变成正式集群策略。EmbeddedDatabase 的目录锁、单连接和 CHECKPOINT SYNC 不可直接用于集群。
+正式共享存储已由第7.2.3.1节JdbcSchedulerStore实现：保留现有core规则，以Job聚合锁覆盖受理、领取、开始、续租、回报、过期及人工处置；Run/Work/Attempt先定位不可变所属Job，锁后重读并采样一次数据库时间，提交不明沿原请求核对。复用已通过的“锁住任务 A 不阻塞 B”探针，不能将模拟全局锁变成正式集群策略。EmbeddedDatabase 的目录锁、单连接和 CHECKPOINT SYNC 不可直接用于集群。
 
 现有 embedded schema 也不能直接宣称 MySQL 兼容：CLOB、时间类型和同步指令需适配，4096字节请求键主键超出常见 InnoDB 的3072字节索引预算；具体行格式和页大小需按目标版本核验。[MySQL 索引限制](https://dev.mysql.com/doc/refman/8.0/en/create-index.html)。新 schema 与既有内嵌文件各自显式初始化/迁移，不自动破坏原数据。
 
@@ -799,7 +799,7 @@ Console沿用React本地状态与schema1待确认命令，新增RerunEditor负�
 
 ### 7.2 存储归属与访问边界
 
-为兑现已确认的执行历史、重试、恢复和管理诉求，需要跨进程重启保存调度事实。2026-11-01用户确认MySQL共享存储方向，当时以H2模拟；当前已增加正式H2文件模式，见第7.2.4节。core 仍只依赖 SchedulerStore，不依赖 SQL、ORM 或厂商对象。MySQL 服务端版本及上线配置尚未确认；本节以 MySQL 8.4 官方文档校准设计，不把驱动版本或 H2 的兼容模式当作实际 MySQL 版本与运行证据。
+为兑现已确认的执行历史、重试、恢复和管理诉求，需要跨进程重启保存调度事实。2026-11-01用户确认MySQL共享存储方向，当时以H2模拟；当前已提供共享JdbcSchedulerStore（第7.2.3.1节）与正式H2文件模式（第7.2.4节）。core 仍只依赖 SchedulerStore，不依赖 SQL、ORM 或厂商对象。MySQL 服务端版本及上线配置尚未确认；本节以 MySQL 8.4 官方文档校准设计，不把驱动版本或 H2 的兼容模式当作实际 MySQL 版本与运行证据。
 
 | 逻辑数据 | 主要内容 | 权威与位置 |
 | --- | --- | --- |
@@ -877,6 +877,18 @@ MySQL目标模块依赖为 jdbc → core，由 Server 组合；复用 Spring Jdb
 该切片不覆盖完整能力登记/旧历史风险/claim批次、执行恢复、管理审计、生产身份编码或真实MySQL。现有H2SchedulerStore及原有行为继续保留；探针不成为第二套正式调度规则。原定下一步完整JdbcSchedulerStore实施暂缓，先验证第7.2.4节轻量模式。正式适配仍需完整覆盖契约并验证手动分片纵向链路、旧签名兼容、计划、观察与管理查询；不得以UnsupportedOperationException拼出可供Server使用的生产适配器。
 
 H2当前用于快速反馈；非ASCII转义会放大快照文本，正式MySQL必须按现有输入预算选择足够容量的文本列并验证最坏编码，不能照搬实验TEXT而认为可容纳128KiB输入。实际MySQL的DDL、索引执行计划、锁/死锁、连接时区、事务传播、连接池、重启/断连及提交结果未知仍需后续环境复验。数据库高可用切换不丢已确认授权的部署前提继续适用，当前不安装数据库或引入容器测试依赖。
+
+#### 7.2.3.1 正式共享 JDBC 适配
+
+`JdbcSchedulerStore.open(DataSource, JsonMapper, ScheduleCalculator)` 消费显式初始化的共享格式v1，不初始化或迁移数据库。公开Embedded工厂/签名保持，二者共同使用包内JdbcSchedulerStoreSupport的关系操作；JdbcStoreDatabase只隔离模块内部的事务、取时和生命周期，未进入core或应用扩展SPI。Embedded仍用目录独占、单连接和CHECKPOINT SYNC；共享实现使用已有Spring事务管理器及REQUIRES_NEW/READ_COMMITTED，不借助进程锁串行化所有任务。
+
+共享写入口以Job为聚合锁：配置/状态/受理/重跑直接锁Job；Run、Work、Attempt操作先定位不可变归属，再锁Job并重新读取状态。Worker观察仅锁自身行；Handler声明不可变，创建缺行及声明/观察的插入竞争由完整唯一约束处理。唯一键竞争必须先整笔回滚，至多一次新事务重读；一般不可用、提交或回滚异常保留原原因并报UNAVAILABLE，不自动重新执行业务。
+
+claim锁前分页查适用候选，跨过不匹配handler/能力的前页，至多保留128个工作及其Job集合；锁按application/name稳定排序取得后再取时，只在锁住的候选范围写授权。同请求的原回执须锁齐全部原Job，再复核原授权/期限/归属；预选后发现别人已提交回执，释放旧锁集合重开事务定位，不在已写授权后扩锁。新回执唯一键冲突也回滚败方整批；不能把部分授权拼成成功。
+
+SharedJdbcDatabase以ThreadLocal记录本次内部嵌套与时间样本，内部find复用当前事务；外部调用挂起宿主事务/同步，避免吞掉业务回滚或复用已关闭连接。已知TransactionAwareDataSourceProxy只解包到其真实目标，不剥离任意数据源包装。MySQL单独SELECT UTC_TIMESTAMP(6)按UTC解释，H2 MySQL模式使用CURRENT_TIMESTAMP(6)的语句时钟；候选发现时间不当最终授权时间。close只等待本实例在途调用并禁止后续调用，外部DataSource由调用方管理。提交或回滚本身失败时，适配内部事务管理器只在该失败清理路径终止连接、解绑并保留原原因，跳过autoCommit/隔离级别恢复，避免半事务因清理被隐式提交；正常路径仍调用Spring原流程。此边界以真实第二片SQL约束失败加rollback响应故障先复现、后修复，提交已成功但响应丢失的原回执行为另行保持。
+
+共享DDL使用LONGTEXT、完整二进制身份及秒/纳秒列；独立t_tianshu_shared_schema完成标记最后写入。最长合法claim键为application256＋worker512＋request256＋三个长度前缀共1036 UTF-16单元，即2072字节，无需摘要或截断；共享request表采用内部自增主键和完整(operation,request_key)唯一键，避免长主键扩散。原内嵌schema3不变。H2可执行同一共享SQL资源，但不能据此声称MySQL物理索引、DDL失败恢复、数据库自身高可用已验证。
 
 #### 7.2.4 轻量模式：单活动 Server 与内嵌文件存储
 
@@ -1231,7 +1243,7 @@ H2 执行用例保留停止、业务失败及控制失效分类，验证调度�
 
 兼容与回滚：C06 前核对真实消费者和当前工作区，保留可恢复基线。没有已发布消费者时可同批迁移契约与已知测试，不增加无用途的过渡包装；存在消费者则明确兼容窗口。文档修改不等于代码重构、发布或生产数据迁移，也不授予 Git 提交或部署权限。
 
-当前仍待验证：实际业务采用、真实持久卷/断电/时钟回拨及容量、部署升级与备份恢复、完整管理审计/权限及远程实例治理。正式Cron/DST、版本/漏触发、执行期限/回报与部分人工核实已有局部证据，不能与未完成项混称全部待定或全部完成。轻量模式已有H2内嵌适配和初始schema，共享存储模式保留MySQL选型但尚未实现；日志副本首版已完成 Java/HTTP/Starter 行为验证，浏览器日志主路径已有本机验收，真实持久卷仍待验收；通用日志平台不在首版目标。JDBC 是适配方向，不是 core 的技术绑定。
+当前仍待验证：实际业务采用、真实持久卷/断电/时钟回拨及容量、部署升级与备份恢复、完整管理审计/权限及远程实例治理。正式Cron/DST、版本/漏触发、执行期限/回报与部分人工核实已有局部证据，不能与未完成项混称全部待定或全部完成。轻量模式已有H2内嵌适配和初始schema，共享JdbcSchedulerStore已按MySQL方向实现并由H2验证，实际MySQL/数据库HA仍待验；日志副本首版已完成 Java/HTTP/Starter 行为验证，浏览器日志主路径已有本机验收，真实持久卷仍待验收；通用日志平台不在首版目标。JDBC 是适配方向，不是 core 的技术绑定。
 
 本轮进展和未完成项以第 8.15 节及任务计划为准。C05/C06 尚未全量完成；生产接入不能直接以 H2 通过作为准出。
 

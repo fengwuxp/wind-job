@@ -9,7 +9,7 @@
     </parent>
     <artifactId>wind-tianshu-jdbc</artifactId>
     <name>Wind Tianshu JDBC</name>
-    <description>天枢单活动 Server 的内嵌文件存储</description>
+    <description>天枢共享 JDBC 与单活动 Server 内嵌文件存储</description>
     <dependencies>
         <dependency>
             <groupId>com.wind.tianshu</groupId>

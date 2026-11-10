@@ -1,0 +1,787 @@
+package com.wind.tianshu;
+
+import com.wind.tianshu.enums.ExecutionAttemptState;
+import com.wind.tianshu.enums.JobDefinitionState;
+import com.wind.tianshu.enums.JobRunState;
+import com.wind.tianshu.enums.JobWorkItemState;
+import com.wind.tianshu.enums.RecoveryMode;
+import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.enums.WorkItemResolutionAction;
+import com.wind.tianshu.exception.SchedulerException;
+import com.wind.tianshu.jdbc.JdbcSchedulerStore;
+import com.wind.tianshu.model.ExecutionPolicy;
+import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.JobDefinition;
+import com.wind.tianshu.model.JobKey;
+import com.wind.tianshu.model.JobSpec;
+import com.wind.tianshu.model.Sharding;
+import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.RerunJobRequest;
+import com.wind.tianshu.model.request.UpdateJobRequest;
+import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
+import com.wind.tianshu.spi.enums.ExecutionOutcome;
+import com.wind.tianshu.spi.model.ClaimWorkRequest;
+import com.wind.tianshu.spi.model.ReportExecutionRequest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.AbstractDataSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.jdbc.datasource.init.ScriptUtils;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.json.JsonMapper;
+
+import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 共享 JDBC 的正式提供者行为；独立 Store 和连接访问同一 H2，数据库实际承担事务、行锁和唯一约束。
+ * H2 MODE=MySQL 不证明 MySQL 驱动、索引页预算或数据库故障切换，不能替代真实部署验收。
+ *
+ * @author wuxp
+ * @since 2026-11-10
+ */
+@Timeout(30)
+class JdbcSchedulerStoreTests {
+
+    private static final JsonMapper MAPPER = JsonMapper.builder().build();
+
+    private static final SpringCronScheduleCalculator CALCULATOR = new SpringCronScheduleCalculator();
+
+    private static final String SHARED_SCHEMA = "com/wind/tianshu/jdbc/shared-schema.sql";
+
+    private static final HandlerCapability CAPABILITY = new HandlerCapability("shared-v1", RecoveryMode.NONE);
+
+    private static final ExecutionPolicy POLICY = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofMinutes(1), null);
+
+    private static final Duration LEASE = Duration.ofSeconds(10);
+
+    private static final JobKey KEY = new JobKey("billing", "shared");
+
+    /** 不同连接竞争同请求，跨实例读取同一完整运行和授权回执；续租与成功回报仍保持原尝试。 */
+    @Test
+    void testIndependentInstancesReplayConcurrentTriggerAndClaim() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source());
+             var pool = Executors.newFixedThreadPool(2)) {
+            create(first, KEY, 2);
+            CountDownLatch start = new CountDownLatch(1);
+            var left = pool.submit(() -> { start.await(); return first.acceptShardRun(KEY, 1, "trigger", Instant.EPOCH, null); });
+            var right = pool.submit(() -> { start.await(); return second.acceptShardRun(KEY, 1, "trigger", Instant.EPOCH, null); });
+            start.countDown();
+            var run = left.get(5, TimeUnit.SECONDS);
+            assertEquals(run, right.get(5, TimeUnit.SECONDS));
+            assertEquals(1, database.count("t_tianshu_run"));
+            assertEquals(2, database.count("t_tianshu_work"));
+
+            ClaimWorkRequest request = claim(KEY.application(), "worker", "same-claim", 2);
+            CountDownLatch claimStart = new CountDownLatch(1);
+            var a = pool.submit(() -> { claimStart.await(); return first.claimShards(request, LEASE); });
+            var b = pool.submit(() -> { claimStart.await(); return second.claimShards(request, LEASE); });
+            claimStart.countDown();
+            var granted = a.get(5, TimeUnit.SECONDS);
+            var replayed = b.get(5, TimeUnit.SECONDS);
+            assertEquals(2, granted.size());
+            assertEquals(granted.size(), replayed.size());
+            for (int index = 0; index < granted.size(); index++) {
+                var original = granted.get(index);
+                var replay = replayed.get(index);
+                assertEquals(original.context(), replay.context());
+                assertEquals(original.leaseExpiresAt(), replay.leaseExpiresAt());
+                assertEquals(original.deadlineAt(), replay.deadlineAt());
+                String attempt = original.context().attemptId();
+                second.startAttempt(attempt, "worker", "start-" + index);
+                assertNotNull(first.renew(attempt, "worker", LEASE));
+                var report = new ReportExecutionRequest(attempt, "worker", ExecutionOutcome.SUCCEEDED, "完成");
+                second.reportAttempt(report);
+                first.reportAttempt(report);
+                assertEquals(ExecutionAttemptState.SUCCEEDED, first.findAttempt(attempt).state());
+            }
+            assertTrue(second.closeRun(run.runId(), second.findRun(run.runId()).version()));
+            assertEquals(JobRunState.SUCCEEDED, first.findRun(run.runId()).state());
+            assertEquals(2, database.count("t_tianshu_attempt"));
+        }
+    }
+
+    /** A 的数据库行锁只阻挡 A，另一任务 B 可以提交，不能退回应用级或全库互斥。 */
+    @Test
+    void testLockedJobDoesNotBlockAnotherJob() throws Exception {
+        JobKey other = new JobKey(KEY.application(), "other");
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source());
+             var pool = Executors.newFixedThreadPool(2); Connection blocker = database.source().getConnection()) {
+            create(first, KEY, 1);
+            create(first, other, 1);
+            lockJob(blocker, KEY);
+            var blocked = pool.submit(() -> first.acceptShardRun(KEY, 1, "blocked", Instant.EPOCH, null));
+            try {
+                database.awaitBlockedBy(blocker);
+                var independent = pool.submit(() -> second.acceptShardRun(other, 1, "independent", Instant.EPOCH, null));
+                assertEquals(other, independent.get(2, TimeUnit.SECONDS).jobKey());
+                assertFalse(blocked.isDone(), "A 仍由外部连接持有行锁");
+            } finally {
+                blocker.rollback();
+            }
+            assertEquals(KEY, blocked.get(5, TimeUnit.SECONDS).jobKey());
+            assertEquals(2, database.count("t_tianshu_run"));
+        }
+    }
+
+    /** 真正等待必要行锁后才取数据库时间；以阻塞会话证据建立顺序，不猜测线程执行毫秒。 */
+    @Test
+    void testAdmissionSamplesDatabaseTimeAfterJobLockWait() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source());
+             var pool = Executors.newSingleThreadExecutor(); Connection blocker = database.source().getConnection()) {
+            create(store, KEY, 1);
+            lockJob(blocker, KEY);
+            var pending = pool.submit(() -> store.acceptShardRun(KEY, 1, "after-lock", Instant.EPOCH, null));
+            Instant releasedAfter;
+            try {
+                database.awaitBlockedBy(blocker);
+                releasedAfter = database.now();
+            } finally {
+                blocker.rollback();
+            }
+            var accepted = pending.get(5, TimeUnit.SECONDS);
+            assertFalse(accepted.acceptedAt().isBefore(releasedAfter), "受理时间不得使用行锁等待前的样本");
+            assertFalse(accepted.acceptedAt().isAfter(database.now()));
+        }
+    }
+
+    /** Store 的内部嵌套查询看见自己的写入，但返回前已独立提交，宿主外层回滚不能撤销授权。 */
+    @Test
+    void testOuterTransactionRollbackDoesNotUndoStoreCommit() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA)) {
+            DataSource source = database.source();
+            try (JdbcSchedulerStore first = open(source); JdbcSchedulerStore second = open(database.source())) {
+                TransactionTemplate outer = new TransactionTemplate(new DataSourceTransactionManager(source));
+                AtomicReference<String> runId = new AtomicReference<>();
+                outer.executeWithoutResult(status -> {
+                    create(first, KEY, 2);
+                    var run = first.acceptShardRun(KEY, 1, "outer", Instant.EPOCH, null);
+                    runId.set(run.runId());
+                    assertEquals(2, second.queryWorkItems(run.runId(), null, 10).size());
+                    assertEquals(run, second.findRun(run.runId()));
+                    var grants = first.claimShards(claim(KEY.application(), "outer-worker", "grant", 2), LEASE);
+                    assertEquals(2, grants.size());
+                    for (var grant : grants) {
+                        assertEquals(ExecutionAttemptState.GRANTED, second.findAttempt(grant.context().attemptId()).state());
+                    }
+                    status.setRollbackOnly();
+                });
+                assertNotNull(second.findJob(KEY));
+                assertEquals(JobRunState.OPEN, second.findRun(runId.get()).state());
+                assertEquals(2, second.queryWorkItems(runId.get(), null, 10).size());
+                assertEquals(2, database.count("t_tianshu_attempt"));
+            }
+        }
+    }
+
+    /** 第二片的数据库约束拒绝受理时，运行、首片和回执一起回滚；解除约束后同请求可成功提交。 */
+    @Test
+    void testSecondShardFailureRollsBackCompleteAdmission() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            create(first, KEY, 2);
+            database.jdbc.execute("ALTER TABLE t_tianshu_work ADD CONSTRAINT reject_second CHECK (shard_index <> 1)");
+            try {
+                assertError(SchedulerError.UNAVAILABLE, () -> first.acceptShardRun(KEY, 1, "same-after-failure", Instant.EPOCH, null));
+                assertEquals(0, database.count("t_tianshu_run"));
+                assertEquals(0, database.count("t_tianshu_work"));
+                assertEquals(0, database.count("t_tianshu_request"));
+            } finally {
+                database.jdbc.execute("ALTER TABLE t_tianshu_work DROP CONSTRAINT reject_second");
+            }
+            var run = second.acceptShardRun(KEY, 1, "same-after-failure", Instant.EPOCH, null);
+            assertEquals(2, first.queryWorkItems(run.runId(), null, 10).size());
+            assertEquals(run, first.acceptShardRun(KEY, 1, "same-after-failure", Instant.EPOCH, null));
+        }
+    }
+
+    /** 第二片被拒且回滚请求失败时，连接清理不得将未完成的运行与首片提交。 */
+    @Test
+    void testRollbackFailureDoesNotCommitPartialAdmissionDuringConnectionCleanup() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA)) {
+            RollbackFailureDataSource source = new RollbackFailureDataSource(database.source());
+            try (JdbcSchedulerStore first = open(source); JdbcSchedulerStore second = open(database.source())) {
+                create(first, KEY, 2);
+                database.jdbc.execute("ALTER TABLE t_tianshu_work ADD CONSTRAINT reject_second CHECK (shard_index <> 1)");
+                try {
+                    source.failRollback.set(true);
+                    assertError(SchedulerError.UNAVAILABLE,
+                            () -> first.acceptShardRun(KEY, 1, "rollback-failure", Instant.EPOCH, null));
+                    assertEquals(List.of(), second.queryRuns(KEY, null, 10), "回滚响应失败不能使连接清理提交半个运行");
+                    assertEquals(0, database.count("t_tianshu_work"), "第二片失败时首片也必须撤销");
+                    assertEquals(0, database.count("t_tianshu_request"), "失败受理不能留下成功回执");
+                } finally {
+                    database.jdbc.execute("ALTER TABLE t_tianshu_work DROP CONSTRAINT reject_second");
+                }
+                var run = second.acceptShardRun(KEY, 1, "rollback-failure", Instant.EPOCH, null);
+                assertEquals(2, second.queryWorkItems(run.runId(), null, 10).size());
+                assertEquals(run, second.acceptShardRun(KEY, 1, "rollback-failure", Instant.EPOCH, null));
+                assertEquals(1, second.queryRuns(KEY, null, 10).size());
+            }
+        }
+    }
+
+    /** 最长合法请求键完整进入唯一索引，只有末尾不同的请求独立授权，特殊字符参数原样往返。 */
+    @Test
+    void testMaximumClaimIdentityAndParameterTextRemainExact() throws Exception {
+        String application = "a".repeat(255) + "\uD800";
+        String worker = "w".repeat(512);
+        String firstId = "r".repeat(255) + "a";
+        String secondId = "r".repeat(255) + "b";
+        String input = "日期\u0000\uD800\uDC00\uD800\\\"";
+        JobKey key = new JobKey(application, "exact-key");
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            first.declareHandler(application, "scan", CAPABILITY);
+            first.createJob(key, "scan", input, POLICY, JobDefinitionState.ENABLED, new Sharding(2, Map.of(1, "片\uD800")));
+            var run = first.acceptShardRun(key, 1, "trigger", Instant.EPOCH, null);
+            var firstRequest = claim(application, worker, firstId, 1);
+            var left = first.claimShards(firstRequest, LEASE).getFirst();
+            var right = second.claimShards(claim(application, worker, secondId, 1), LEASE).getFirst();
+            assertNotEquals(left.context().attemptId(), right.context().attemptId());
+            assertEquals(left.context(), second.claimShards(firstRequest, LEASE).getFirst().context());
+            assertEquals(input, left.parameters());
+            assertEquals(input, right.parameters());
+            assertEquals(input, second.findRun(run.runId()).parameters());
+            assertEquals(2072, database.jdbc.queryForObject("SELECT MAX(OCTET_LENGTH(request_key)) FROM t_tianshu_request WHERE operation='claim'", Integer.class));
+            assertEquals(2, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='claim'", Integer.class));
+            assertEquals(2, database.count("t_tianshu_attempt"));
+            assertError(SchedulerError.REQUEST_CONFLICT, () -> second.acceptShardRun(key, 1, "trigger", Instant.EPOCH, input));
+        }
+    }
+
+    /** 普通 open 不创建或升级表：空库、内嵌 schema3 以及不兼容共享版本均明确拒绝并保留现场。 */
+    @Test
+    void testOpenRejectsAbsentEmbeddedAndUnsupportedSharedSchema() throws Exception {
+        try (Database empty = new Database(null)) {
+            assertError(SchedulerError.UNAVAILABLE, () -> JdbcSchedulerStore.open(empty.source(), MAPPER, CALCULATOR));
+            assertEquals(0, empty.jdbc.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='PUBLIC'", Integer.class));
+        }
+        try (Database embedded = new Database("com/wind/tianshu/jdbc/embedded-schema.sql")) {
+            assertError(SchedulerError.UNAVAILABLE, () -> JdbcSchedulerStore.open(embedded.source(), MAPPER, CALCULATOR));
+            assertEquals(3, embedded.jdbc.queryForObject("SELECT schema_version FROM t_tianshu_schema WHERE id=1", Integer.class));
+        }
+        try (Database unfinished = new Database(SHARED_SCHEMA)) {
+            unfinished.jdbc.update("DELETE FROM t_tianshu_shared_schema");
+            assertError(SchedulerError.UNAVAILABLE, () -> JdbcSchedulerStore.open(unfinished.source(), MAPPER, CALCULATOR));
+            assertEquals(0, unfinished.count("t_tianshu_shared_schema"));
+            assertEquals(0, unfinished.count("t_tianshu_job"));
+        }
+        try (Database incompatible = new Database(SHARED_SCHEMA)) {
+            incompatible.jdbc.update("UPDATE t_tianshu_shared_schema SET schema_version=999 WHERE id=1");
+            assertError(SchedulerError.UNAVAILABLE, () -> JdbcSchedulerStore.open(incompatible.source(), MAPPER, CALCULATOR));
+            assertEquals(999, incompatible.jdbc.queryForObject("SELECT schema_version FROM t_tianshu_shared_schema WHERE id=1", Integer.class));
+        }
+    }
+
+    /** 单实例关闭拒绝其后续操作，外部 DataSource 和另一个 Store 仍可消费同一持久事实。 */
+    @Test
+    void testCloseDoesNotCloseExternalDataSourceOrPeerStore() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            JobDefinition definition = create(first, KEY, 1);
+            first.close();
+            assertError(SchedulerError.UNAVAILABLE, () -> first.findJob(KEY));
+            assertEquals(definition, second.findJob(KEY));
+            var run = second.acceptShardRun(KEY, 1, "peer-after-close", Instant.EPOCH, null);
+            assertEquals(1, second.queryWorkItems(run.runId(), null, 10).size());
+            assertEquals(1, database.count("t_tianshu_run"));
+        }
+    }
+
+    /** 前128个READY工作均不匹配能力时仍能检查后页，不能让有能力的后页任务永久饥饿。 */
+    @Test
+    void testClaimFindsMatchingHandlerBeyondFirstCandidatePage() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            Map<String, String> orderedWorkHandlers = new TreeMap<>();
+            for (int index = 0; index < 129; index++) {
+                String handler = "page-handler-" + index;
+                JobKey key = new JobKey(KEY.application(), "page-job-" + index);
+                first.declareHandler(key.application(), handler, CAPABILITY);
+                first.createJob(key, handler, "page-input-" + index, POLICY, JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
+                var run = first.acceptShardRun(key, 1, "trigger", Instant.EPOCH, null);
+                var work = first.queryWorkItems(run.runId(), null, 1).getFirst();
+                orderedWorkHandlers.put(work.workItemId(), handler);
+            }
+            String lastWork = orderedWorkHandlers.keySet().stream().toList().getLast();
+            String lastHandler = orderedWorkHandlers.get(lastWork);
+            var request = new ClaimWorkRequest(KEY.application(), "late-page-worker", "late-page-claim", Map.of(lastHandler, CAPABILITY), 1, true);
+            var grants = second.claimShards(request, LEASE);
+            assertEquals(1, grants.size(), "匹配的READY工作不能因前页能力不匹配而不可领取");
+            assertEquals(lastWork, grants.getFirst().context().shardRunId());
+            assertEquals(lastHandler, grants.getFirst().handlerKey());
+            assertEquals(1, database.count("t_tianshu_attempt"));
+            assertEquals(128, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_work WHERE state='READY'", Integer.class));
+            assertEquals(grants.getFirst().context(), first.claimShards(request, LEASE).getFirst().context());
+        }
+    }
+
+    /** 同领取请求可以覆盖不同任务，两实例竞争不能提交两份授权或丢失部分回执。 */
+    @Test
+    void testConcurrentClaimAcrossJobsCommitsOneCompleteBatch() throws Exception {
+        JobKey other = new JobKey(KEY.application(), "second-job");
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source());
+             var pool = Executors.newFixedThreadPool(2)) {
+            create(first, KEY, 1);
+            create(first, other, 1);
+            var leftRun = first.acceptShardRun(KEY, 1, "first-run", Instant.EPOCH, null);
+            var rightRun = first.acceptShardRun(other, 1, "second-run", Instant.EPOCH, null);
+            ClaimWorkRequest request = claim(KEY.application(), "batch-worker", "same-two-jobs", 2);
+            CountDownLatch gate = new CountDownLatch(1);
+            var left = pool.submit(() -> { gate.await(); return first.claimShards(request, LEASE); });
+            var right = pool.submit(() -> { gate.await(); return second.claimShards(request, LEASE); });
+            gate.countDown();
+            var granted = left.get(5, TimeUnit.SECONDS);
+            var replay = right.get(5, TimeUnit.SECONDS);
+            assertEquals(2, granted.size());
+            assertEquals(List.of(leftRun.runId(), rightRun.runId()).stream().sorted().toList(),
+                    granted.stream().map(value -> value.context().runId()).sorted().toList());
+            assertEquals(granted.stream().map(value -> value.context()).toList(), replay.stream().map(value -> value.context()).toList());
+            assertEquals(granted.stream().map(value -> value.leaseExpiresAt()).toList(), replay.stream().map(value -> value.leaseExpiresAt()).toList());
+            assertEquals(2, database.count("t_tianshu_attempt"));
+            assertEquals(1, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='claim'", Integer.class));
+            for (var assignment : granted) {
+                assertEquals(1, second.queryAttempts(assignment.context().shardRunId(), 0, 10).size());
+            }
+        }
+    }
+
+    /** 同请求预选不同Job时，以回执唯一约束决定胜者，败方已经写入的授权必须整体回滚。 */
+    @Test
+    void testClaimReceiptCollisionRollsBackLosingJobBeforeReplayingWinner() throws Exception {
+        JobKey other = new JobKey(KEY.application(), "collision-job");
+        try (Database database = new Database(SHARED_SCHEMA)) {
+            PausingDataSource beforeFirstJobLock = new PausingDataSource(database.source(), "SELECT version FROM t_tianshu_job", false);
+            PausingDataSource beforeClaimReceipt = new PausingDataSource(database.source(), "INSERT INTO t_tianshu_request", true);
+            try (JdbcSchedulerStore observer = open(database.source());
+                 JdbcSchedulerStore first = open(beforeFirstJobLock); JdbcSchedulerStore second = open(beforeClaimReceipt);
+                 var pool = Executors.newFixedThreadPool(2)) {
+                create(observer, KEY, 1);
+                var firstRun = observer.acceptShardRun(KEY, 1, "first-run", Instant.EPOCH, null);
+                ClaimWorkRequest request = claim(KEY.application(), "same-worker", "same-claim", 1);
+                var winner = pool.submit(() -> first.claimShards(request, LEASE));
+                try {
+                    assertTrue(beforeFirstJobLock.paused.await(5, TimeUnit.SECONDS), "第一个实例应在预选A后、取得Job锁前暂停");
+                    var temporary = observer.claimShards(claim(KEY.application(), "temporary-worker", "temporary-claim", 1), LEASE).getFirst();
+                    assertEquals(firstRun.runId(), temporary.context().runId());
+                    create(observer, other, 1);
+                    var secondRun = observer.acceptShardRun(other, 1, "second-run", Instant.EPOCH, null);
+                    var loser = pool.submit(() -> second.claimShards(request, LEASE));
+                    assertTrue(beforeClaimReceipt.paused.await(5, TimeUnit.SECONDS), "第二个实例应在写入B授权后、插入回执前暂停");
+
+                    observer.releaseNotStarted(temporary.context().attemptId(), "temporary-worker", "release", "归还尚未开始的授权");
+                    beforeFirstJobLock.release.countDown();
+                    var granted = winner.get(5, TimeUnit.SECONDS);
+                    assertEquals(1, granted.size());
+                    assertEquals(firstRun.runId(), granted.getFirst().context().runId());
+                    beforeClaimReceipt.release.countDown();
+                    var replay = loser.get(5, TimeUnit.SECONDS);
+                    assertEquals(1, replay.size());
+                    assertEquals(granted.getFirst().context(), replay.getFirst().context());
+                    assertEquals(granted.getFirst().leaseExpiresAt(), replay.getFirst().leaseExpiresAt());
+                    assertEquals(granted.getFirst().deadlineAt(), replay.getFirst().deadlineAt());
+
+                    var untouched = observer.queryWorkItems(secondRun.runId(), null, 10).getFirst();
+                    assertEquals(JobWorkItemState.READY, untouched.state());
+                    assertNull(untouched.currentAttemptId(), "败方B不能留下未收到回执的授权");
+                    assertTrue(observer.queryAttempts(untouched.workItemId(), 0, 10).isEmpty());
+                    var attempts = observer.queryAttempts(temporary.context().shardRunId(), 0, 10);
+                    assertEquals(List.of(ExecutionAttemptState.REJECTED, ExecutionAttemptState.GRANTED),
+                            attempts.stream().map(value -> value.state()).toList());
+                    assertEquals(temporary.context().attemptId(), attempts.getFirst().attemptId());
+                    assertEquals(granted.getFirst().context().attemptId(), attempts.getLast().attemptId());
+                    assertEquals(2, database.count("t_tianshu_attempt"));
+                    var receipts = database.jdbc.queryForList("SELECT receipt FROM t_tianshu_request WHERE operation='claim'", String.class);
+                    assertEquals(2, receipts.size(), "临时领取和竞争胜方各保留一条完整回执");
+                    var requests = receipts.stream().map(value -> MAPPER.treeToValue(MAPPER.readTree(value).get("request"), ClaimWorkRequest.class)).toList();
+                    assertTrue(requests.contains(request), "竞争回放不得改写胜方原请求内容");
+                    assertEquals(granted.getFirst().context(), observer.claimShards(request, LEASE).getFirst().context());
+                } finally {
+                    beforeFirstJobLock.release.countDown();
+                    beforeClaimReceipt.release.countDown();
+                }
+            }
+        }
+    }
+
+    /** 回报与回收都等待真实Job锁跨过租约期限；迟到成功必须拒绝，原未知事实不能被覆盖。 */
+    @Test
+    void testReportAndExpiryRecheckLeaseAfterLockWait() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source());
+             var pool = Executors.newFixedThreadPool(2); Connection blocker = database.source().getConnection()) {
+            create(first, KEY, 1);
+            var run = first.acceptShardRun(KEY, 1, "expiry-race", Instant.EPOCH, null);
+            var assignment = first.claimShards(claim(KEY.application(), "expiring-worker", "claim", 1), Duration.ofSeconds(1)).getFirst();
+            String attempt = assignment.context().attemptId();
+            first.startAttempt(attempt, "expiring-worker", "start");
+            lockJob(blocker, KEY);
+            var reporting = pool.submit(() -> {
+                try {
+                    first.reportAttempt(new ReportExecutionRequest(attempt, "expiring-worker", ExecutionOutcome.SUCCEEDED, "late-success"));
+                    return null;
+                } catch (SchedulerException failure) {
+                    return failure.getError();
+                }
+            });
+            var expiring = pool.submit(() -> second.expireAttempt(attempt, "expiring-worker"));
+            try {
+                database.awaitBlockedBy(blocker);
+                await(() -> !database.now().isBefore(assignment.leaseExpiresAt()));
+            } finally {
+                blocker.rollback();
+            }
+            assertEquals(SchedulerError.EXECUTION_EXPIRED, reporting.get(5, TimeUnit.SECONDS));
+            assertTrue(expiring.get(5, TimeUnit.SECONDS));
+            assertEquals(ExecutionAttemptState.EXPIRED, first.findAttempt(attempt).state());
+            assertEquals(JobWorkItemState.UNKNOWN, first.findWorkItem(assignment.context().shardRunId()).state());
+            assertTrue(first.findWorkItem(assignment.context().shardRunId()).unresolvedExecution());
+            assertTrue(first.closeRun(run.runId(), first.findRun(run.runId()).version()));
+            assertEquals(JobRunState.UNKNOWN, second.findRun(run.runId()).state());
+            assertEquals(0, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='report'", Integer.class));
+        }
+    }
+
+    /** UNKNOWN核实、风险解除和重跑跨Store保留审计，当前新配置不能替换历史重跑的原输入与片范围。 */
+    @Test
+    void testResolutionAndHistoricalRerunKeepOriginalFactsAcrossStores() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            JobDefinition definition = create(first, KEY, 1);
+            var original = first.acceptShardRun(KEY, 1, "original", Instant.EPOCH, null);
+            var assignment = first.claimShards(claim(KEY.application(), "worker", "original-claim", 1), LEASE).getFirst();
+            first.startAttempt(assignment.context().attemptId(), "worker", "start");
+            first.reportAttempt(new ReportExecutionRequest(assignment.context().attemptId(), "worker", ExecutionOutcome.UNCONFIRMED, "待核实"));
+            assertTrue(second.closeRun(original.runId(), second.findRun(original.runId()).version()));
+            var work = second.findWorkItem(assignment.context().shardRunId());
+            var confirmation = new ResolveWorkItemRequest(work.workItemId(), work.version(), "confirm-business",
+                    WorkItemResolutionAction.CONFIRM_SUCCEEDED, "人工核对已完成", "business-record-1", "operator");
+            var confirmed = second.resolveWorkItem(confirmation);
+            assertEquals(confirmed, first.resolveWorkItem(confirmation));
+            var isolation = new ResolveWorkItemRequest(work.workItemId(), confirmed.version(), "confirm-safe",
+                    WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE, "原进程已隔离", "isolation-record-1", "operator");
+            var safe = first.resolveWorkItem(isolation);
+            assertEquals(safe, second.resolveWorkItem(isolation));
+            assertEquals(JobWorkItemState.UNKNOWN, safe.state());
+            assertFalse(safe.unresolvedExecution());
+            assertEquals(2, second.queryWorkItemResolutions(work.workItemId(), 0, 10).size());
+
+            var updated = second.updateJob(new UpdateJobRequest(KEY, definition.version(), "new-configuration",
+                    new JobSpec("scan", "new-input", POLICY, new Sharding(4, Map.of()), null), "operator", "调整后续业务"));
+            var request = new RerunJobRequest(KEY, original.runId(), updated.version(), Map.of(0, safe.version()),
+                    "historical-rerun", "operator", "按原快照重跑");
+            var rerun = first.acceptRerun(request);
+            assertEquals(rerun, second.acceptRerun(request));
+            assertEquals(original.parameters(), rerun.parameters());
+            assertEquals(original.sharding(), rerun.sharding());
+            assertEquals(original.runId(), rerun.sourceRunId());
+            assertEquals(request, second.findRunRerun(rerun.runId()).request());
+            assertEquals(1, second.queryWorkItems(rerun.runId(), null, 10).size());
+            assertEquals(updated, first.findJob(KEY));
+            assertEquals(1, first.queryJobChanges(KEY, 0, 10).size());
+            assertEquals(JobRunState.UNKNOWN, first.findRun(original.runId()).state());
+            assertEquals(ExecutionAttemptState.UNCONFIRMED, second.findAttempt(assignment.context().attemptId()).state());
+        }
+    }
+
+    /** 提交实际成功但驱动返回异常时，另一个实例按原请求查回完整事实，不重新创建运行或分片。 */
+    @Test
+    void testCommitResponseLostCanBeReplayedFromIndependentStore() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA)) {
+            CommitFailureDataSource source = new CommitFailureDataSource(database.source());
+            try (JdbcSchedulerStore first = open(source); JdbcSchedulerStore second = open(database.source())) {
+                create(first, KEY, 2);
+                source.failCommit.set(true);
+                assertError(SchedulerError.UNAVAILABLE,
+                        () -> first.acceptShardRun(KEY, 1, "commit-unknown", Instant.EPOCH, null));
+                var committed = second.queryRuns(KEY, null, 10);
+                assertEquals(1, committed.size(), "响应异常不能被误认为事务一定没有提交");
+                assertEquals(2, second.queryWorkItems(committed.getFirst().runId(), null, 10).size());
+                var replay = second.acceptShardRun(KEY, 1, "commit-unknown", Instant.EPOCH, null);
+                assertEquals(committed.getFirst(), replay);
+                assertEquals(1, database.count("t_tianshu_run"));
+                assertEquals(2, database.count("t_tianshu_work"));
+                assertEquals(1, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='trigger'", Integer.class));
+            }
+        }
+    }
+
+    /** Spring事务感知代理不能让Store提交顺带提交宿主业务，也不能让宿主回滚撤销已经返回的调度受理。 */
+    @Test
+    void testTransactionAwareDataSourceKeepsCallerAndStoreCommitsIndependent() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA)) {
+            DataSource source = database.source();
+            JdbcTemplate business = new JdbcTemplate(source);
+            business.execute("CREATE TABLE caller_business(id INT PRIMARY KEY)");
+            try (JdbcSchedulerStore first = open(new TransactionAwareDataSourceProxy(source));
+                 JdbcSchedulerStore second = open(database.source())) {
+                create(first, KEY, 1);
+                TransactionTemplate outer = new TransactionTemplate(new DataSourceTransactionManager(source));
+                AtomicReference<String> acceptedId = new AtomicReference<>();
+                outer.executeWithoutResult(status -> {
+                    business.update("INSERT INTO caller_business VALUES(1)");
+                    var run = first.acceptShardRun(KEY, 1, "proxy-caller", Instant.EPOCH, null);
+                    acceptedId.set(run.runId());
+                    assertEquals(run, second.findRun(run.runId()), "Store返回之前必须已有独立提交");
+                    status.setRollbackOnly();
+                });
+                assertEquals(0, business.queryForObject("SELECT COUNT(*) FROM caller_business", Integer.class),
+                        "调度提交不得顺带提交调用方的业务事务");
+                assertNotNull(second.findRun(acceptedId.get()));
+                assertEquals(1, second.queryWorkItems(acceptedId.get(), null, 10).size());
+            }
+        }
+    }
+
+    private static JobDefinition create(JdbcSchedulerStore store, JobKey key, int shards) {
+        store.declareHandler(key.application(), "scan", CAPABILITY);
+        return store.createJob(key, "scan", "input", POLICY, JobDefinitionState.ENABLED, new Sharding(shards, Map.of()));
+    }
+
+    private static ClaimWorkRequest claim(String application, String worker, String request, int capacity) {
+        return new ClaimWorkRequest(application, worker, request, Map.of("scan", CAPABILITY), capacity, true);
+    }
+
+    private static JdbcSchedulerStore open(DataSource source) {
+        return assertDoesNotThrow(() -> JdbcSchedulerStore.open(source, MAPPER, CALCULATOR));
+    }
+
+    private static void lockJob(Connection connection, JobKey key) throws Exception {
+        connection.setAutoCommit(false);
+        try (var statement = connection.prepareStatement("SELECT version FROM t_tianshu_job WHERE application=? AND job_name=? FOR UPDATE")) {
+            statement.setBytes(1, key.application().getBytes(StandardCharsets.UTF_16BE));
+            statement.setBytes(2, key.name().getBytes(StandardCharsets.UTF_16BE));
+            try (var rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+            }
+        }
+    }
+
+    private static void assertError(SchedulerError expected, Runnable action) {
+        assertEquals(expected, assertThrows(SchedulerException.class, action::run).getError());
+    }
+
+    private static void await(BooleanSupplier condition) throws InterruptedException {
+        long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < end, "等待数据库可观察条件超时");
+            TimeUnit.MILLISECONDS.sleep(10);
+        }
+    }
+
+    /** 只装饰公开 JDBC 提交边界；真实连接先完成commit，再注入一次响应未知，不替换存储规则。 */
+    private static final class CommitFailureDataSource extends AbstractDataSource {
+        private final DataSource target;
+        private final AtomicBoolean failCommit = new AtomicBoolean();
+
+        private CommitFailureDataSource(DataSource target) {
+            this.target = target;
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            return decorate(target.getConnection());
+        }
+
+        @Override
+        public Connection getConnection(String username, String password) throws SQLException {
+            return decorate(target.getConnection(username, password));
+        }
+
+        private Connection decorate(Connection connection) {
+            return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                    (proxy, method, arguments) -> {
+                        try {
+                            Object result = method.invoke(connection, arguments);
+                            if (method.getName().equals("commit") && failCommit.compareAndSet(true, false)) {
+                                throw new SQLException("测试提交已完成但响应丢失");
+                            }
+                            return result;
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+        }
+    }
+
+    /** 在一次真实rollback调用前模拟驱动失败，连接仍可用；后续清理操作全部由真实连接执行。 */
+    private static final class RollbackFailureDataSource extends AbstractDataSource {
+        private final DataSource target;
+        private final AtomicBoolean failRollback = new AtomicBoolean();
+
+        private RollbackFailureDataSource(DataSource target) {
+            this.target = target;
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            return decorate(target.getConnection());
+        }
+
+        @Override
+        public Connection getConnection(String username, String password) throws SQLException {
+            return decorate(target.getConnection(username, password));
+        }
+
+        private Connection decorate(Connection connection) {
+            return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                    (proxy, method, arguments) -> {
+                        if (method.getName().equals("rollback") && failRollback.compareAndSet(true, false)) {
+                            throw new SQLException("测试回滚请求未执行，连接仍打开");
+                        }
+                        try {
+                            return method.invoke(connection, arguments);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+        }
+    }
+
+    /** 只在公开JDBC语句执行前暂停一次；实际SQL、返回值和事务结果始终由数据库执行。 */
+    private static final class PausingDataSource extends AbstractDataSource {
+        private final DataSource target;
+        private final String sqlPrefix;
+        private final boolean claimOnly;
+        private final AtomicBoolean pauseNext = new AtomicBoolean(true);
+        private final CountDownLatch paused = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private PausingDataSource(DataSource target, String sqlPrefix, boolean claimOnly) {
+            this.target = target;
+            this.sqlPrefix = sqlPrefix;
+            this.claimOnly = claimOnly;
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            return decorate(target.getConnection());
+        }
+
+        @Override
+        public Connection getConnection(String username, String password) throws SQLException {
+            return decorate(target.getConnection(username, password));
+        }
+
+        private Connection decorate(Connection connection) {
+            return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                    (proxy, method, arguments) -> {
+                        try {
+                            Object result = method.invoke(connection, arguments);
+                            if (method.getName().equals("prepareStatement") && ((String) arguments[0]).startsWith(sqlPrefix)) {
+                                return decorate((PreparedStatement) result);
+                            }
+                            return result;
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+        }
+
+        private PreparedStatement decorate(PreparedStatement statement) {
+            AtomicReference<Object> firstParameter = new AtomicReference<>();
+            return (PreparedStatement) Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(), new Class<?>[]{PreparedStatement.class},
+                    (proxy, method, arguments) -> {
+                        try {
+                            if (method.getName().startsWith("set") && arguments != null && arguments.length >= 2 && Integer.valueOf(1).equals(arguments[0])) {
+                                firstParameter.set(arguments[1]);
+                            }
+                            if (method.getName().startsWith("execute") && (!claimOnly || "claim".equals(firstParameter.get()))
+                                    && pauseNext.compareAndSet(true, false)) {
+                                paused.countDown();
+                                if (!release.await(10, TimeUnit.SECONDS)) {
+                                    throw new SQLException("等待测试语句放行超时");
+                                }
+                            }
+                            return method.invoke(statement, arguments);
+                        } catch (InterruptedException failure) {
+                            Thread.currentThread().interrupt();
+                            throw new SQLException("等待测试语句放行被中断", failure);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+        }
+    }
+
+    private static final class Database implements AutoCloseable {
+        private final String url = "jdbc:h2:mem:shared_" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000";
+        private final Connection keeper;
+        private final JdbcTemplate jdbc;
+
+        private Database(String schema) throws Exception {
+            keeper = DriverManager.getConnection(url, "sa", "");
+            try {
+                jdbc = new JdbcTemplate(source());
+                if (schema != null) {
+                    ScriptUtils.executeSqlScript(keeper, new ClassPathResource(schema));
+                }
+            } catch (Exception | Error failure) {
+                keeper.close();
+                throw failure;
+            }
+        }
+
+        private DataSource source() {
+            return new DriverManagerDataSource(url, "sa", "");
+        }
+
+        private int count(String table) {
+            return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
+        }
+
+        private Instant now() {
+            return jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", OffsetDateTime.class).toInstant();
+        }
+
+        private void awaitBlockedBy(Connection blocker) throws Exception {
+            int session;
+            try (var query = blocker.createStatement(); var rows = query.executeQuery("SELECT SESSION_ID()")) {
+                assertTrue(rows.next());
+                session = rows.getInt(1);
+            }
+            await(() -> jdbc.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID=?", Integer.class, session) > 0);
+        }
+
+        @Override
+        public void close() throws Exception {
+            keeper.close();
+        }
+    }
+}

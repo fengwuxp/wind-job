@@ -87,11 +87,17 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 
 ## 多 Server 集群方向
 
-主要部署目标是多个调度 Server 共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型，H2 用于验证，当前正式 MySQL Store 和集群命令行/镜像组装尚未完成。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
+主要部署目标是多个调度 Server 共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型；`JdbcSchedulerStore` 提供共享事务适配，H2 MySQL 模式用于行为验证，真实 MySQL、数据库HA及集群命令行/镜像组装仍待验。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
 
 Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
 
 Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其他环境可使用负载均衡入口。重连不得重建Worker身份或更换未确认请求的ID，入口不能盲目重试非幂等写入。两节点测试代理只验证协议切换，不代表生产负载均衡摘流已验证。新借入Store入口不装配本地日志，日志查询/上传明确404；日志跨节点可用将另行接入共享归档或外部日志能力，不能以本地副本冒充日志HA。
+
+共享适配由调用方提供调度专用 `DataSource`：先在新的专用数据库显式执行 [shared-schema.sql](jdbc/src/main/resources/com/wind/tianshu/jdbc/shared-schema.sql)，再调用 `JdbcSchedulerStore.open(dataSource, mapper, calculator)`。目标 MySQL 使用 InnoDB/DYNAMIC/16KB页；测试H2必须配置MODE=MySQL，以匹配语句取时。open只核对共享格式标记，不建表、不清理、不自动升级；DDL部分失败保留现场，不能补造完成标记强行打开。原内嵌schema3和数据目录不自动迁入共享库。
+
+共享Store复用现有调度规则，公共调用以独立 READ_COMMITTED 事务提交；支持Spring外层事务和已知TransactionAwareDataSourceProxy，调度提交不提交业务事务，业务回滚不撤销已返回的授权。任务状态写入先锁任务，再重新读取与取数据库时间；不同任务不共用全局锁。claim预选至多128个适用工作，按稳定任务顺序锁齐后复核；capacity是领取上限，返回批次可以较小。原批请求始终返回原集合或明确失效，不因预选上限缩减已授予回执。
+
+连接池、连接获取超时及JDBC网络超时由组合根提供；共享Store不创建全局池也不关闭外部DataSource。先关闭Host并确认其实际退出，再关闭Store，最后由调用方释放连接池。提交响应不明返回UNAVAILABLE，按原请求核对；不自动换身份重试业务。共享回执保留完整二进制键，合法最大2072字节不截断；JSON参数沿原非ASCII转义文本方式保真。
 
 完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单Server说明是现有轻量部署选项。
 
@@ -414,6 +420,6 @@ PY
 
 [EmbeddedStorageLifecycleTests](tests/src/test/java/com/wind/tianshu/EmbeddedStorageLifecycleTests.java)已验证7个真实子JVM场景：正常重开、提交前/后异常退出、空闲独占、缺库拒绝和原授权恢复。可用上方Maven命令替换测试名运行。该实验复用测试Store与固定Clock，确认文件进程行为，不代表生产时钟、设备断电或实际持久卷验收。
 
-此前 MySQL 受理探针与DDL仅位于 tests，验证完整分片/计划变化的原子性，并已验证精确身份、秒/纳秒时间映射及参数文本往返。已确认首版JDBC的普通索引标识最多256个Java UTF-16单元，Worker归属最多512；超限拒绝、不截断，业务参数预算及旧数据不自动改变。关系表、锁后取时、文件独占和恢复边界见[存储设计](docs/core顶层设计.md#72-存储归属与访问边界)。完整 MySQL JdbcSchedulerStore 尚未提供，实验探针不能作为可部署适配器。
+此前 MySQL 受理探针与DDL仅位于 tests，验证完整分片/计划变化的原子性，并已验证精确身份、秒/纳秒时间映射及参数文本往返。已确认首版JDBC的普通索引标识最多256个Java UTF-16单元，Worker归属最多512；超限拒绝、不截断，业务参数预算及旧数据不自动改变。关系表、锁后取时、文件独占和恢复边界见[存储设计](docs/core顶层设计.md#72-存储归属与访问边界)。正式 `JdbcSchedulerStore` 已复用统一关系操作并按任务事务实现；上述旧探针继续作为设计证据。生产MySQL实际执行、索引/锁/驱动配置及数据库故障切换仍需目标环境验收。
 
 K8s 环境通过 Service DNS 接入 Server，其他环境使用配置地址或已有发现适配；core 不引入注册中心 SDK。Server已有独立入口和镜像配方，Console已有独立静态模块及镜像配方；业务应用可依赖Client或Starter。当前只验证本机Java运行，K8s部署仍需实际卷与发布验证。

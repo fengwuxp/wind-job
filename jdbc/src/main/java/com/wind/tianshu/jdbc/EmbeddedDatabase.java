@@ -26,7 +26,7 @@ import java.util.function.Supplier;
 
 /** 单进程文件所有权、独立事务与同步确认；所有访问都必须经过同一个原子边界。 */
 @NullMarked
-final class EmbeddedDatabase implements AutoCloseable {
+final class EmbeddedDatabase implements JdbcStoreDatabase {
 
     private final Connection connection;
     private final FileChannel lockChannel;
@@ -114,7 +114,8 @@ final class EmbeddedDatabase implements AutoCloseable {
         }
     }
 
-    synchronized <T> T atomic(Supplier<T> action) {
+    @Override
+    public synchronized <T> T atomic(Supplier<T> action) {
         if (closed || failed) {
             throw new SchedulerException(SchedulerError.UNAVAILABLE, "内嵌存储已关闭或需重新打开");
         }
@@ -152,8 +153,14 @@ final class EmbeddedDatabase implements AutoCloseable {
         }
     }
 
-    Instant now() {
+    @Override
+    public Instant now() {
         return sampledAt;
+    }
+
+    @Override
+    public JdbcTemplate jdbc() {
+        return jdbc;
     }
 
     private boolean tryRollback(Throwable original) {
