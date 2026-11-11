@@ -613,7 +613,7 @@ WorkerSessions、registerWorker/authenticateWorker、Client connect/身份刷新
 
 ### 6.6 单 Server 宿主与部署入口
 
-消费者是单活动Server的Java进程、容器部署及平台探针。宿主位于server/bootstrap，组合既有WindJobServer、WindJobHttpHandler和EmbeddedSchedulerStore；不增加Spring Boot模块或新调度引擎。core与Client不依赖宿主，jdbc仍不依赖server。主入口WindJobServerApplication只支持init与serve（缺省serve）：init显式创建空库后退出；serve只open已有库，路径错误或缺库明确失败。它不自动导入任务；任务可通过第6.7节最小管理HTTP创建/查询/触发，配置更新/状态/取消经第6.8节治理HTTP承接，人工核实等其余能力保留Java入口。
+本节描述内嵌轻量模式的Java进程、容器部署及平台探针；多Server独立入口的shared组装见第6.18节。宿主位于server/bootstrap，组合既有WindJobServer、WindJobHttpHandler和EmbeddedSchedulerStore；不增加Spring Boot模块或新调度引擎。core与Client不依赖宿主，jdbc仍不依赖server。主入口WindJobServerApplication缺省使用embedded模式，支持init与serve（缺省serve）：init显式创建空库后退出；serve只open已有库，路径错误或缺库明确失败。upgrade仅执行第6.15节显式文件副本升级。它不自动导入任务；任务管理与人工处置复用既有管理HTTP和Java能力。
 
 WindJobServerOptions表达目录、绑定地址、端口、HTTP线程数和关闭等待预算；环境变量及默认值见README。WindJobServerHost.start(options)拥有存储、HTTP、有限执行器、计划/恢复驱动与健康采样器，address()返回真实监听地址，支持端口0的动态分配。启动顺序是校验配置、取得存储、绑定HTTP、完成必要检查并启动扫描/健康，最后接收请求；任一步失败按反向释放已申请资源，不留下可服务的半启动实例。
 
@@ -769,13 +769,19 @@ Console沿用React本地状态与schema1待确认命令，新增RerunEditor负�
 
 首先分离运行时与内嵌存储：新增 `WindJobServerHost.start(SchedulerStore borrowedStore, InetSocketAddress address, int httpThreads, Duration shutdownTimeout)`。该入口只拥有本节点监听、线程、扫描和健康采样，既不打开本地库，也不关闭调用方的 Store；正常关闭、启动失败与超时遵守同一所有权边界。调用方须等待 Host 真正退出后再释放 Store。原 `start(options)` 继续拥有并关闭其内嵌 Store，已有文件/日志及初始化语义保持。
 
+独立进程组合根现增加 `TIANSHU_STORAGE_MODE=shared` 与必填的 `TIANSHU_DATASOURCE_PROVIDER`。Provider是server/bootstrap外围的 `WindJobDataSourceProvider`，只负责按环境创建和释放调度专用DataSource，不承接调度规则，不进入core或HTTP。实现类须提供公开无参构造器，其jar及驱动/连接池依赖加入发行lib或classpath；生产驱动、连接池、凭据和有界连接获取/网络超时由部署方实现负责。每个Server进程分别建立Provider、DataSource、Store与本地线程资源。当前没有内置默认MySQL Provider、驱动及连接池发行，不宣称现有镜像已可直接连接MySQL集群。
+
+shared的init与serve分离：init在新的专用数据库显式执行发行内shared-schema.sql，拒绝已有任意t_tianshu_表、非autoCommit连接、不支持的数据库及H2默认模式；DDL部分失败保留现场，不自动补表、清库或伪造完成标记。serve只通过JdbcSchedulerStore.open核对并打开已有格式，不建表、不打开内嵌文件库。组合根在Store可用后启动Host，将自有Store/Provider的释放交给宿主已有生命周期：Host实际退出后先关闭Store，再调用Provider.close；启动失败按已取得资源清理，关闭超时不提前释放。公开borrowedStore入口仍不接管调用方资源，未改变其兼容语义。
+
+默认storage mode仍为embedded，原文件初始化、恢复与显式upgrade副本流程保持。shared serve不装配本地日志，显式启用日志配置时拒绝启动；日志上传与查询资源404，不能静默返回空成功。该bootstrap切片已通过8个独立进程行为用例：A正常退出后B受理新的周期运行并驱动真实Worker完成，配置拒绝及提供者资源释放另验；不代表进程崩溃、负载均衡摘流、真实MySQL、镜像、连接池或部署验收。测试和剩余证据按任务计划记录。
+
 首个Host切片当时以两个独立 H2SchedulerStore、DataSource、事务管理器和两个真实 Host 验证跨节点重放；本轮已将相同双Host用例迁为正式JdbcSchedulerStore，见第7.2.3.1节。测试转发入口模拟稳定路由，Client 身份及请求原文保持；节点 A 已提交但响应未交付时移除 A，节点 B 应重放同一事实并继续执行协议。原 H2 模拟使用全局数据库行锁和系统Clock，仅证明当时双节点运行时/协议边界，不证明生产 MySQL 的任务级并发、锁后取时、网络隔离或数据库故障切换。
 
 正式共享存储已由第7.2.3.1节JdbcSchedulerStore实现：保留现有core规则，以Job聚合锁覆盖受理、领取、开始、续租、回报、过期及人工处置；Run/Work/Attempt先定位不可变所属Job，锁后重读并采样一次数据库时间，提交不明沿原请求核对。复用已通过的“锁住任务 A 不阻塞 B”探针，不能将模拟全局锁变成正式集群策略。EmbeddedDatabase 的目录锁、单连接和 CHECKPOINT SYNC 不可直接用于集群。
 
 现有 embedded schema 也不能直接宣称 MySQL 兼容：CLOB、时间类型和同步指令需适配，4096字节请求键主键超出常见 InnoDB 的3072字节索引预算；具体行格式和页大小需按目标版本核验。[MySQL 索引限制](https://dev.mysql.com/doc/refman/8.0/en/create-index.html)。新 schema 与既有内嵌文件各自显式初始化/迁移，不自动破坏原数据。
 
-四项验收分别完成：Server 节点退出后继续服务；共享数据库可用及已确认写入保留；稳定入口真正摘除坏节点并恢复通信；日志跨节点可写可查。当前本地 AttemptLogArchive 的独占目录不是集群日志后端，新借入 Store 入口暂不装配本地日志，日志资源明确404，不返回虚构空成功。日志HA保留为已确认需求，需共享归档或外部日志适配，不能靠会话亲和或共同挂载独占目录冒充完成。数据库整体不可用时不授权新执行；Worker许可/重放与业务幂等边界保持。
+高可用须分别验收四项结果：Server 节点退出后继续服务；共享数据库可用及已确认写入保留；稳定入口真正摘除坏节点并恢复通信；日志跨节点可写可查。当前本地 AttemptLogArchive 的独占目录不是集群日志后端，新借入 Store 入口暂不装配本地日志，日志资源明确404，不返回虚构空成功。日志HA保留为已确认需求，需共享归档或外部日志适配，不能靠会话亲和或共同挂载独占目录冒充完成。数据库整体不可用时不授权新执行；Worker许可/重放与业务幂等边界保持。
 
 ## 7. 管理、数据与扩展
 
@@ -881,6 +887,8 @@ H2当前用于快速反馈；非ASCII转义会放大快照文本，正式MySQL�
 #### 7.2.3.1 正式共享 JDBC 适配
 
 `JdbcSchedulerStore.open(DataSource, JsonMapper, ScheduleCalculator)` 消费显式初始化的共享格式v1，不初始化或迁移数据库。公开Embedded工厂/签名保持，二者共同使用包内JdbcSchedulerStoreSupport的关系操作；JdbcStoreDatabase只隔离模块内部的事务、取时和生命周期，未进入core或应用扩展SPI。Embedded仍用目录独占、单连接和CHECKPOINT SYNC；共享实现使用已有Spring事务管理器及REQUIRES_NEW/READ_COMMITTED，不借助进程锁串行化所有任务。
+
+共享schema可由部署方显式执行SQL，也可由第6.18节独立入口的shared init创建；两者都不改变Store只open已有格式的职责。shared init拒绝已有天枢表和非autoCommit连接，完成标记最后写入；MySQL DDL可能独立提交，失败不保证整份schema回滚，后续serve不得自动修补。
 
 共享写入口以Job为聚合锁：配置/状态/受理/重跑直接锁Job；Run、Work、Attempt操作先定位不可变归属，再锁Job并重新读取状态。Worker观察仅锁自身行；Handler声明不可变，创建缺行及声明/观察的插入竞争由完整唯一约束处理。唯一键竞争必须先整笔回滚，至多一次新事务重读；一般不可用、提交或回滚异常保留原原因并报UNAVAILABLE，不自动重新执行业务。
 

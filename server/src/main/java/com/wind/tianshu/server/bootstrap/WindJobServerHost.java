@@ -155,7 +155,8 @@ public final class WindJobServerHost implements AutoCloseable {
         return start(borrowedStore, address, httpThreads, shutdownTimeout, null, () -> { });
     }
 
-    private static WindJobServerHost start(SchedulerStore store, InetSocketAddress address, int httpThreads,
+    // 包内组合根可移交自有存储；只有宿主本地任务实际退出后才调用释放动作。
+    static WindJobServerHost start(SchedulerStore store, InetSocketAddress address, int httpThreads,
                                            Duration shutdownTimeout, @Nullable LogOptions logOptions,
                                            Runnable releaseStore) {
         HttpServer listener;

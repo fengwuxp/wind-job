@@ -1,14 +1,27 @@
 package com.wind.tianshu.server.bootstrap;
 
+import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
+import com.wind.tianshu.jdbc.JdbcSchedulerStore;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import org.jspecify.annotations.NullMarked;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.datasource.init.ScriptUtils;
 import tools.jackson.databind.json.JsonMapper;
 
+import javax.sql.DataSource;
+import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 /**
- * 单活动 Server 进程入口。init 初始化新库，serve 恢复已有库；upgrade 显式升级关闭的旧库副本。
+ * Server 进程入口。默认使用单活动内嵌库；shared 模式通过显式 DataSource provider 接入共享关系库。
+ * init 初始化新库，serve 恢复已有库；upgrade 显式升级关闭的旧库副本。
  * 提供 Worker 与最小管理 HTTP，不启用认证或自动任务导入，进程外访问范围由部署环境保证。
  *
  * @author wuxp
@@ -18,6 +31,12 @@ import java.nio.file.Path;
 public final class WindJobServerApplication {
 
     private static final System.Logger LOGGER = System.getLogger(WindJobServerApplication.class.getName());
+
+    private static final String STORAGE_MODE = "TIANSHU_STORAGE_MODE";
+
+    private static final String SHARED_MODE = "shared";
+
+    private static final String DATASOURCE_PROVIDER = "TIANSHU_DATASOURCE_PROVIDER";
 
     private WindJobServerApplication() {
     }
@@ -42,16 +61,31 @@ public final class WindJobServerApplication {
         if (!command.equals("init") && !command.equals("serve")) {
             throw new IllegalArgumentException("只接受 init 或 serve 命令");
         }
-        WindJobServerOptions options = WindJobServerOptions.fromEnvironment(System.getenv());
+        Map<String, String> environment = System.getenv();
+        WindJobServerOptions options = WindJobServerOptions.fromEnvironment(environment);
+        String storageMode = environment.getOrDefault(STORAGE_MODE, "embedded");
+        if (!storageMode.equals("embedded") && !storageMode.equals(SHARED_MODE)) {
+            throw new IllegalArgumentException(STORAGE_MODE + " 只支持 embedded 或 shared");
+        }
         if (command.equals("init")) {
-            try (var store = EmbeddedSchedulerStore.create(options.dataDirectory(), JsonMapper.builder().build(), new SpringCronScheduleCalculator())) {
-                store.queryOpenRuns(null, 1);
+            if (storageMode.equals(SHARED_MODE)) {
+                initializeShared(environment);
+                System.out.println("TIANSHU_SHARED_DATABASE_INITIALIZED");
+            } else {
+                try (var store = EmbeddedSchedulerStore.create(options.dataDirectory(), JsonMapper.builder().build(), new SpringCronScheduleCalculator())) {
+                    store.queryOpenRuns(null, 1);
+                }
+                System.out.println("TIANSHU_DATABASE_INITIALIZED");
             }
-            System.out.println("TIANSHU_DATABASE_INITIALIZED");
             return;
         }
         configureHttpDefaults();
-        WindJobServerHost host = WindJobServerHost.start(options);
+        WindJobServerHost host;
+        if (storageMode.equals(SHARED_MODE)) {
+            host = startShared(environment, options);
+        } else {
+            host = WindJobServerHost.start(options);
+        }
         try {
             Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().name("tianshu-shutdown").unstarted(() -> {
                 try {
@@ -69,6 +103,103 @@ public final class WindJobServerApplication {
                 failure.addSuppressed(closeFailure);
             }
             throw failure;
+        }
+    }
+
+    private static void initializeShared(Map<String, String> environment) throws Exception {
+        WindJobDataSourceProvider provider = loadProvider(environment);
+        DataSource dataSource = Objects.requireNonNull(provider.open(environment), "DataSource provider 返回了 null");
+        try {
+            try (Connection connection = dataSource.getConnection()) {
+                validateSharedInitialization(connection);
+                ScriptUtils.executeSqlScript(connection,
+                        new ClassPathResource("com/wind/tianshu/jdbc/shared-schema.sql"));
+            }
+            try (JdbcSchedulerStore ignored = JdbcSchedulerStore.open(dataSource, JsonMapper.builder().build(),
+                    new SpringCronScheduleCalculator())) {
+                // open 只确认完整格式标记，确保 init 成功后 serve 可以读取。
+            }
+        } catch (Exception | Error failure) {
+            closeProvider(provider, dataSource, failure);
+            throw failure;
+        }
+        provider.close(dataSource);
+    }
+
+    private static WindJobServerHost startShared(Map<String, String> environment, WindJobServerOptions options) throws Exception {
+        if (options.logs() != null) {
+            throw new IllegalArgumentException("shared 模式尚未装配日志归档，不能启用本地日志副本");
+        }
+        WindJobDataSourceProvider provider = loadProvider(environment);
+        DataSource dataSource = Objects.requireNonNull(provider.open(environment), "DataSource provider 返回了 null");
+        JdbcSchedulerStore store;
+        try {
+            store = JdbcSchedulerStore.open(dataSource, JsonMapper.builder().build(), new SpringCronScheduleCalculator());
+        } catch (RuntimeException | Error failure) {
+            closeProvider(provider, dataSource, failure);
+            throw failure;
+        }
+        // 所有权移交给 Host：启动失败、正常关闭和超时均沿已有生命周期，不在外层再次无条件清理。
+        return WindJobServerHost.start(store, new InetSocketAddress(options.bindAddress(), options.port()),
+                options.httpThreads(), options.shutdownTimeout(), null, () -> {
+                    store.close();
+                    try {
+                        provider.close(dataSource);
+                    } catch (Exception failure) {
+                        throw new SchedulerException(SchedulerError.UNAVAILABLE, "共享数据源关闭未完成", failure);
+                    }
+                });
+    }
+
+    private static void validateSharedInitialization(Connection connection) throws SQLException {
+        if (!connection.getAutoCommit()) {
+            throw new IllegalArgumentException("共享初始化需要新的 autoCommit 连接，不能接管已有事务");
+        }
+        String product = connection.getMetaData().getDatabaseProductName();
+        boolean h2 = "H2".equals(product);
+        if (!h2 && !"MySQL".equals(product)) {
+            throw new IllegalArgumentException("共享初始化仅支持 MySQL 或 H2 MySQL 模式");
+        }
+        if (h2) {
+            try (var statement = connection.createStatement();
+                 var rows = statement.executeQuery("SELECT SETTING_VALUE FROM INFORMATION_SCHEMA.SETTINGS WHERE SETTING_NAME='MODE'")) {
+                if (!rows.next() || !"MySQL".equals(rows.getString(1))) {
+                    throw new IllegalArgumentException("共享初始化需要 H2 MySQL 模式");
+                }
+            }
+        }
+        // 部分 DDL 也可能已提交；不补造完成标记或在旧库上继续拼接初始化。
+        try (var tables = connection.getMetaData().getTables(connection.getCatalog(),
+                h2 ? connection.getSchema() : null, "%", new String[]{"TABLE"})) {
+            while (tables.next()) {
+                if (tables.getString("TABLE_NAME").toLowerCase(Locale.ROOT).startsWith("t_tianshu_")) {
+                    throw new IllegalArgumentException("目标已有天枢表，不能重复初始化或自动修补");
+                }
+            }
+        }
+    }
+
+    private static WindJobDataSourceProvider loadProvider(Map<String, String> environment) {
+        String className = environment.get(DATASOURCE_PROVIDER);
+        if (className == null || className.isBlank()) {
+            throw new IllegalArgumentException("shared 模式必须配置 " + DATASOURCE_PROVIDER);
+        }
+        try {
+            Object provider = Class.forName(className).getDeclaredConstructor().newInstance();
+            if (!(provider instanceof WindJobDataSourceProvider dataSourceProvider)) {
+                throw new IllegalArgumentException("DataSource provider 未实现 " + WindJobDataSourceProvider.class.getName());
+            }
+            return dataSourceProvider;
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalArgumentException("无法创建 DataSource provider: " + className, failure);
+        }
+    }
+
+    private static void closeProvider(WindJobDataSourceProvider provider, DataSource dataSource, Throwable original) {
+        try {
+            provider.close(dataSource);
+        } catch (Exception closeFailure) {
+            original.addSuppressed(closeFailure);
         }
     }
 

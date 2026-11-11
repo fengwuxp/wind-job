@@ -85,9 +85,9 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 
 旧构造器与旧 JSON 缺字段均按 false；旧 Run 不自动升级安全声明。启用新能力应先升级 Server，再以新的 handlerKey/contractId 配置新任务或迁移定义，避免同名混合能力相互冲突。写入 YIELDED 历史后旧二进制不能保证可读取；升级前须保留一致备份，不能直接降级打开已写入新状态的文件。此能力不提供管理端远程迁移命令，也不提供业务检查点存储或跨系统恰好一次。
 
-## 多 Server 集群方向
+## 多 Server 集群接入
 
-主要部署目标是多个调度 Server 共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型；`JdbcSchedulerStore` 提供共享事务适配，H2 MySQL 模式用于行为验证，真实 MySQL、数据库HA及集群命令行/镜像组装仍待验。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
+主要部署目标是多个调度 Server 共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型；`JdbcSchedulerStore` 提供共享事务适配，H2 MySQL 模式用于行为验证。独立入口已增加 shared 组装，并通过本机两个独立 Server JVM 的 H2 TCP 行为验证；真实 MySQL、数据库 HA 与镜像运行仍待验。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
 
 Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
 
@@ -99,7 +99,24 @@ Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其
 
 连接池、连接获取超时及JDBC网络超时由组合根提供；共享Store不创建全局池也不关闭外部DataSource。先关闭Host并确认其实际退出，再关闭Store，最后由调用方释放连接池。提交响应不明返回UNAVAILABLE，按原请求核对；不自动换身份重试业务。共享回执保留完整二进制键，合法最大2072字节不截断；JSON参数沿原非ASCII转义文本方式保真。
 
-完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单Server说明是现有轻量部署选项。
+### 独立进程的共享模式
+
+独立入口通过 `TIANSHU_STORAGE_MODE=shared` 显式启用共享存储，并要求 `TIANSHU_DATASOURCE_PROVIDER` 指定 [WindJobDataSourceProvider](server/src/main/java/com/wind/tianshu/server/bootstrap/WindJobDataSourceProvider.java) 实现类。该类须提供公开无参构造器；实现 jar 及其生产驱动、连接池依赖加入发行 `lib/` 或 Java classpath。Provider 的 `open(environment)` 读取部署配置并提供调度专用 DataSource，负责驱动、连接池、凭据及有界连接获取/网络超时；`close(dataSource)` 回收它创建的资源，open 失败时也由实现自行清理部分资源。当前没有内置默认 MySQL Provider、驱动或连接池发行，不能只配置数据库 URL 就把现有镜像当作可直接使用的 MySQL 集群版。
+
+准备好 Provider 及其配置后，在新的专用数据库上只执行一次 `init`，再在各 Server 副本执行 `serve`。下面的类名是部署方实现的占位示例，数据库地址和凭据的变量由该实现定义：
+
+```sh
+export TIANSHU_STORAGE_MODE=shared
+export TIANSHU_DATASOURCE_PROVIDER=com.example.MySqlDataSourceProvider
+java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication init
+java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication serve
+```
+
+shared `init` 显式执行发行内的 `shared-schema.sql`，要求新的 autoCommit 连接；目标已有任何 `t_tianshu_` 表、连接处于已有事务、数据库类型不支持，或 H2 未配置 MySQL 模式时均拒绝。它不清理或修补部分初始化；DDL 可能独立提交，失败现场须先核对，不能手工补造格式完成标记。shared `serve` 只打开已初始化的格式，不建表，不使用本地文件库。每个 Server 进程分别打开自己的 Provider、DataSource、Store 与线程资源，生命周期按 Host 实际退出 → Store 关闭 → Provider 释放数据源收敛；关闭超时不得提前释放在途调用仍使用的资源。
+
+shared `serve` 不装配本地日志归档，启用 `TIANSHU_LOG_ENABLED=true` 会拒绝启动，日志上传和查询资源明确返回 404。内嵌日志副本不因切换 shared 而具备集群可用性；共享归档或外部日志接入仍是后续工作。未配置 `TIANSHU_STORAGE_MODE` 时保持 `embedded`，`upgrade` 仍只执行显式文件副本升级，不是共享库迁移命令。
+
+完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单 Server 说明是现有轻量部署选项；从 shared 示例切回时须取消共享环境配置或显式设置 `TIANSHU_STORAGE_MODE=embedded`。
 
 ## 启动单 Server
 
@@ -130,12 +147,14 @@ java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.ti
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| TIANSHU_DATA_DIR | ./data | 专属持久目录，serve要求已经初始化 |
+| TIANSHU_STORAGE_MODE | embedded | embedded 使用内嵌文件库；shared 使用显式 Provider 提供的共享库 |
+| TIANSHU_DATASOURCE_PROVIDER | 无（shared 必填） | 提供公开无参构造器的 WindJobDataSourceProvider 实现类全名 |
+| TIANSHU_DATA_DIR | ./data | embedded 模式的专属持久目录，serve要求已经初始化 |
 | TIANSHU_BIND_ADDRESS | 0.0.0.0 | HTTP绑定地址 |
 | TIANSHU_PORT | 8080 | HTTP端口，0表示由系统分配并在启动输出实际端口 |
 | TIANSHU_HTTP_THREADS | 16 | 固定HTTP线程数，等待队列有界 |
 | TIANSHU_SHUTDOWN_SECONDS | 30 | 等待本地HTTP、健康和扫描退出的预算 |
-| TIANSHU_LOG_ENABLED | false | 是否启用独立日志副本；true时必须同时提供下列三个预算变量 |
+| TIANSHU_LOG_ENABLED | false | embedded 是否启用独立日志副本；true时必须同时提供下列三个预算变量，shared serve拒绝启用 |
 | TIANSHU_LOG_DIR | `${TIANSHU_DATA_DIR}/logs` | 独立日志目录，不与调度库目录混用 |
 | TIANSHU_LOG_RETENTION_DAYS | 无（启用时必填） | 从 Attempt 创建时间计算的固定保留天数 |
 | TIANSHU_LOG_MAX_ATTEMPT_BYTES | 无（启用时必填） | 单 Attempt 日志预算，至少 4096 字节 |
