@@ -4,11 +4,11 @@
 
 项目目标见[项目宗旨](docs/项目宗旨.md)，概念与边界见[核心设计](docs/core顶层设计.md)，实现状态见[任务计划](docs/任务计划.md)。
 
-主场景是多 Server 调度集群高可用；单活动 Server 内嵌文件模式保留为轻量选项。当前已完成能力及集群实现边界见下文，不以多个 Worker 代替调度 Server 高可用。
+生产默认使用H2内嵌文件，单活动Server＋多Worker；多Server高可用是核心能力，配置共享数据库后启用。当前已完成能力及集群实现边界见下文，不以多个 Worker 代替调度 Server 高可用。
 
 ## 当前可以验证什么
 
-已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store、管理 HTTP 与网页入口；网页日志首版已提供 Java/HTTP/Starter/Console 链路，MySQL适配和容器运行仍待验证。
+已有 `core`、`client`、`spring-boot-starter`、`server`、`jdbc` 和 `tests`。`jdbc` 提供单活动 Server 的 H2 内嵌文件适配；正式 Java Worker/Server 已可消费它。原 H2 模拟测试继续保留，HTTP v2 有真实回环网络用例，配置更新和 Cron 已接入同一执行规则。已有单Server监听与扫描宿主及镜像配方；已有最小管理HTTP；Spring Boot Starter已提供条件装配；Console已提供最小管理网页，历史重跑已提供 Java/Store、管理 HTTP 与网页入口；网页日志首版已提供 Java/HTTP/Starter/Console 链路，共享JDBC已有H2验证，真实MySQL和容器运行仍待验证。
 
 从项目根目录使用 JDK 25 和已配置 Maven 运行：
 
@@ -85,9 +85,21 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 
 旧构造器与旧 JSON 缺字段均按 false；旧 Run 不自动升级安全声明。启用新能力应先升级 Server，再以新的 handlerKey/contractId 配置新任务或迁移定义，避免同名混合能力相互冲突。写入 YIELDED 历史后旧二进制不能保证可读取；升级前须保留一致备份，不能直接降级打开已写入新状态的文件。此能力不提供管理端远程迁移命令，也不提供业务检查点存储或跨系统恰好一次。
 
+## 存储与部署选择
+
+开发验证默认使用 H2 内存模式；生产默认使用 H2 内嵌文件模式，无需额外安装数据库，配置外部数据库后可运行多 Server。三种使用方式共享业务 Handler、执行协议和核心规则：
+
+| 场景 | 存储方式 | 运行边界 |
+| --- | --- | --- |
+| 开发与普通行为测试 | H2 内存库 | 当前由 tests 装配；多 Server 进程测试经 H2 TCP 访问同一内存库，进程关闭后不保留数据 |
+| 默认生产部署 | H2 内嵌文件库 | 一个活动 Server＋多个 Worker，持久目录必须保留；Server 重启期间调度暂停 |
+| 自定义数据库与集群 | 外部共享数据库 | 多个 Server 使用同一原子存储；数据库自身可用性单独保障 |
+
+正式文件持久化、恢复和迁移测试仍使用临时文件，不改成内存测试。独立 main 目前始终默认文件模式，没有自动识别开发环境并切换内存库的逻辑。外部接入当前通过 DataSource Provider 配置，后续简化为常用 JDBC URL、账号、密码等配置；该简化尚未实现，也不代表任意 JDBC 数据库均已兼容。H2 的 MySQL 兼容模式仍是 H2。
+
 ## 多 Server 集群接入
 
-主要部署目标是多个调度 Server 共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型；`JdbcSchedulerStore` 提供共享事务适配，H2 MySQL 模式用于行为验证。独立入口已增加 shared 组装，并通过本机两个独立 Server JVM 的 H2 TCP 行为验证；真实 MySQL、数据库 HA 与镜像运行仍待验。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
+选择多Server部署时，多个调度Server共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型；`JdbcSchedulerStore` 提供共享事务适配，H2 MySQL 模式用于行为验证。独立入口已增加 shared 组装，并通过本机两个独立 Server JVM 的 H2 TCP 行为验证；真实 MySQL、数据库 HA 与镜像运行仍待验。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
 
 Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
 
@@ -116,7 +128,7 @@ shared `init` 显式执行发行内的 `shared-schema.sql`，要求新的 autoCo
 
 shared `serve` 不装配本地日志归档，启用 `TIANSHU_LOG_ENABLED=true` 会拒绝启动，日志上传和查询资源明确返回 404。内嵌日志副本不因切换 shared 而具备集群可用性；共享归档或外部日志接入仍是后续工作。未配置 `TIANSHU_STORAGE_MODE` 时保持 `embedded`，`upgrade` 仍只执行显式文件副本升级，不是共享库迁移命令。
 
-完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单 Server 说明是现有轻量部署选项；从 shared 示例切回时须取消共享环境配置或显式设置 `TIANSHU_STORAGE_MODE=embedded`。
+完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单 Server 说明是默认生产部署方式；从 shared 示例切回时须取消共享环境配置或显式设置 `TIANSHU_STORAGE_MODE=embedded`。
 
 ## 启动单 Server
 
