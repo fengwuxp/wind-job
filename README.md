@@ -95,7 +95,7 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 | 默认生产部署 | H2 内嵌文件库 | 一个活动 Server＋多个 Worker，持久目录必须保留；Server 重启期间调度暂停 |
 | 自定义数据库与集群 | 外部共享数据库 | 多个 Server 使用同一原子存储；数据库自身可用性单独保障 |
 
-正式文件持久化、恢复和迁移测试仍使用临时文件，不改成内存测试。独立 main 目前始终默认文件模式，没有自动识别开发环境并切换内存库的逻辑。外部接入当前通过 DataSource Provider 配置，后续简化为常用 JDBC URL、账号、密码等配置；该简化尚未实现，也不代表任意 JDBC 数据库均已兼容。H2 的 MySQL 兼容模式仍是 H2。
+正式文件持久化、恢复和迁移测试仍使用临时文件，不改成内存测试。独立 main 目前始终默认文件模式，没有自动识别开发环境并切换内存库的逻辑。外部接入可直接配置 JDBC URL、账号和密码，特殊环境仍可提供 DataSource Provider；连接配置不代表任意 JDBC 数据库均已兼容。H2 的 MySQL 兼容模式仍是 H2。
 
 ## 多 Server 集群接入
 
@@ -113,22 +113,41 @@ Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其
 
 ### 独立进程的共享模式
 
-独立入口通过 `TIANSHU_STORAGE_MODE=shared` 显式启用共享存储，并要求 `TIANSHU_DATASOURCE_PROVIDER` 指定 [WindJobDataSourceProvider](server/src/main/java/com/wind/tianshu/server/bootstrap/WindJobDataSourceProvider.java) 实现类。该类须提供公开无参构造器；实现 jar 及其生产驱动、连接池依赖加入发行 `lib/` 或 Java classpath。Provider 的 `open(environment)` 读取部署配置并提供调度专用 DataSource，负责驱动、连接池、凭据及有界连接获取/网络超时；`close(dataSource)` 回收它创建的资源，open 失败时也由实现自行清理部分资源。当前没有内置默认 MySQL Provider、驱动或连接池发行，不能只配置数据库 URL 就把现有镜像当作可直接使用的 MySQL 集群版。
+独立入口通过 `TIANSHU_STORAGE_MODE=shared` 显式启用共享存储。常规使用者无需编写 Provider，提供下表 JDBC 配置即可使用内置调度专用连接池；Server 复用父 BOM 管理的 HikariCP 7.0.2。数据库仍须受当前 `JdbcSchedulerStore` 方言和 schema 支持：MySQL 为生产适配方向，H2 MySQL 模式用于开发验证。发行未内置 MySQL 驱动，部署时须把核验后的驱动 jar 加入 `lib/` 或 Java classpath。
 
-准备好 Provider 及其配置后，在新的专用数据库上只执行一次 `init`，再在各 Server 副本执行 `serve`。下面的类名是部署方实现的占位示例，数据库地址和凭据的变量由该实现定义：
+| 环境变量 | 默认值 | 要求与作用 |
+| --- | --- | --- |
+| TIANSHU_JDBC_URL | 无，必填 | 非空白 JDBC URL，原样传给驱动；凭据使用独立字段，不嵌入 URL |
+| TIANSHU_JDBC_USERNAME | 无，必填 | 非空白账号，原样传给驱动 |
+| TIANSHU_JDBC_PASSWORD | 无，必须提供 | 可以显式为空；不 trim，保留密码两端空白 |
+| TIANSHU_JDBC_DRIVER_CLASS | 自动发现 | 可选；显式提供时须为非空白、可创建的 JDBC Driver 类，驱动 jar 仍须在 classpath |
+| TIANSHU_JDBC_MAX_POOL_SIZE | 8 | 每个 Server 的最大连接数，范围 1—256 |
+| TIANSHU_JDBC_CONNECTION_TIMEOUT_MS | 5000 | 从池获取连接的等待毫秒数，范围 250—60000；不等于驱动连接、网络读取、SQL或进程启动的总超时 |
+
+数据库已存在、驱动已加入发行后，在新的专用库上只执行一次 `init`，再在各 Server 副本执行 `serve`。下面的地址和账号仅为配置格式示例，密码由部署环境单独注入：
 
 ```sh
 export TIANSHU_STORAGE_MODE=shared
-export TIANSHU_DATASOURCE_PROVIDER=com.example.MySqlDataSourceProvider
+export TIANSHU_JDBC_URL='jdbc:mysql://database-host:3306/tianshu'
+export TIANSHU_JDBC_USERNAME=tianshu
+# 由部署配置提供 TIANSHU_JDBC_PASSWORD；确需空密码时也须显式设置为空。
 java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication init
 java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.tianshu.server.bootstrap.WindJobServerApplication serve
 ```
 
+驱动建连和网络等待仍须按所用驱动单独配置、验证；调小池获取超时不能强制终止已在进行的数据库 I/O。上述示例不代表真实 MySQL、容器或数据库 HA 已验收，JDBC配置已通过本机独立进程验证，真实池的失败隔离、提交响应丢失及关闭行为已通过H2用例；全量结果见任务计划。
+
+特殊环境可显式设置 `TIANSHU_DATASOURCE_PROVIDER`，指定 [WindJobDataSourceProvider](server/src/main/java/com/wind/tianshu/server/bootstrap/WindJobDataSourceProvider.java) 实现类，替换内置装配。该类须提供公开无参构造器；实现 jar 及其驱动、连接池依赖加入 `lib/` 或 classpath。`open(environment)` 读取实现自己的配置并创建数据源，`close(dataSource)` 回收资源，open 失败时也由实现自行清理部分资源。显式 Provider 与任何 `TIANSHU_JDBC_*` 环境变量不能混用，空白 Provider 值也会拒绝。embedded 的 init/serve 若携带 Provider 或任意 JDBC 配置会拒绝，防止误连或静默创建本地库；这是对过去忽略这些配置行为的兼容收紧。
+
 shared `init` 显式执行发行内的 `shared-schema.sql`，要求新的 autoCommit 连接；目标已有任何 `t_tianshu_` 表、连接处于已有事务、数据库类型不支持，或 H2 未配置 MySQL 模式时均拒绝。它不清理或修补部分初始化；DDL 可能独立提交，失败现场须先核对，不能手工补造格式完成标记。shared `serve` 只打开已初始化的格式，不建表，不使用本地文件库。每个 Server 进程分别打开自己的 Provider、DataSource、Store 与线程资源，生命周期按 Host 实际退出 → Store 关闭 → Provider 释放数据源收敛；关闭超时不得提前释放在途调用仍使用的资源。
+
+内置池把失败事务清理时的连接 abort 转为逐出，禁止该连接再次借出或回收为可用连接；物理关闭由池执行，可能异步完成，不据此确认远端事务或业务已经退出。提交结果未知仍须使用原请求核对，不能因逐出连接重新执行业务。
 
 shared `serve` 不装配本地日志归档，启用 `TIANSHU_LOG_ENABLED=true` 会拒绝启动，日志上传和查询资源明确返回 404。内嵌日志副本不因切换 shared 而具备集群可用性；共享归档或外部日志接入仍是后续工作。未配置 `TIANSHU_STORAGE_MODE` 时保持 `embedded`，`upgrade` 仍只执行显式文件副本升级，不是共享库迁移命令。
 
-完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单 Server 说明是默认生产部署方式；从 shared 示例切回时须取消共享环境配置或显式设置 `TIANSHU_STORAGE_MODE=embedded`。
+独立 CLI 捕获的普通启动异常以非零退出结束，只输出 `TIANSHU_SERVER_START_FAILED`、异常类型及适用的调度错误码；关闭异常使用 `TIANSHU_SERVER_CLOSE_FAILED`。这两个入口摘要不包含原始 message、cause 或堆栈。第三方 DEBUG、驱动及自定义 Provider 自行输出的日志不在全面脱敏承诺内，部署方须核对其日志配置；凭据应使用独立字段，不能放进连接 URL。
+
+完整边界见[集群设计](docs/core顶层设计.md#618-多-server-高可用主场景与首个运行时切片)。以下单 Server 说明是默认生产部署方式；从 shared 示例切回时须移除 Provider 和全部 `TIANSHU_JDBC_*` 配置，再取消模式配置或显式设置 `TIANSHU_STORAGE_MODE=embedded`。
 
 ## 启动单 Server
 
@@ -159,8 +178,8 @@ java -cp 'server/target/wind-tianshu-server.jar:server/target/lib/*' com.wind.ti
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| TIANSHU_STORAGE_MODE | embedded | embedded 使用内嵌文件库；shared 使用显式 Provider 提供的共享库 |
-| TIANSHU_DATASOURCE_PROVIDER | 无（shared 必填） | 提供公开无参构造器的 WindJobDataSourceProvider 实现类全名 |
+| TIANSHU_STORAGE_MODE | embedded | embedded 使用内嵌文件库；shared 使用 JDBC 配置或自定义 Provider 提供的共享库 |
+| TIANSHU_DATASOURCE_PROVIDER | 未配置时使用内置 JDBC 装配 | shared 的可选扩展；实现类须有公开无参构造器，不得与任何 TIANSHU_JDBC_* 配置混用 |
 | TIANSHU_DATA_DIR | ./data | embedded 模式的专属持久目录，serve要求已经初始化 |
 | TIANSHU_BIND_ADDRESS | 0.0.0.0 | HTTP绑定地址 |
 | TIANSHU_PORT | 8080 | HTTP端口，0表示由系统分配并在启动输出实际端口 |

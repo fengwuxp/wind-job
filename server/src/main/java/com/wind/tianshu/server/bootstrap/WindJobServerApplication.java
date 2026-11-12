@@ -20,7 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Server 进程入口。默认使用单活动内嵌库；shared 模式通过显式 DataSource provider 接入共享关系库。
+ * Server 进程入口。默认使用单活动内嵌库；shared 模式使用 JDBC 配置或显式 DataSource provider 接入共享关系库。
  * init 初始化新库，serve 恢复已有库；upgrade 显式升级关闭的旧库副本。
  * 提供 Worker 与最小管理 HTTP，不启用认证或自动任务导入，进程外访问范围由部署环境保证。
  *
@@ -29,8 +29,6 @@ import java.util.Objects;
  */
 @NullMarked
 public final class WindJobServerApplication {
-
-    private static final System.Logger LOGGER = System.getLogger(WindJobServerApplication.class.getName());
 
     private static final String STORAGE_MODE = "TIANSHU_STORAGE_MODE";
 
@@ -43,9 +41,18 @@ public final class WindJobServerApplication {
 
     /**
      * @param args 空、serve、init，或 upgrade 源目录 新目标目录；升级不启动扫描或监听
-     * @throws Exception 配置、存储或监听启动失败；JVM 非零退出且不启动服务
+     * @throws Exception 保留既有入口声明；普通启动异常仅输出受控摘要，并以非零退出码结束进程
      */
     public static void main(String[] args) throws Exception {
+        try {
+            run(args);
+        } catch (Exception failure) {
+            reportFailure("TIANSHU_SERVER_START_FAILED", failure);
+            System.exit(1);
+        }
+    }
+
+    private static void run(String[] args) throws Exception {
         if (args.length > 0 && args[0].equals("upgrade")) {
             if (args.length != 3) {
                 throw new IllegalArgumentException("upgrade 必须提供源目录和新的目标目录");
@@ -67,6 +74,7 @@ public final class WindJobServerApplication {
         if (!storageMode.equals("embedded") && !storageMode.equals(SHARED_MODE)) {
             throw new IllegalArgumentException(STORAGE_MODE + " 只支持 embedded 或 shared");
         }
+        validateStorageConfiguration(environment, storageMode);
         if (command.equals("init")) {
             if (storageMode.equals(SHARED_MODE)) {
                 initializeShared(environment);
@@ -91,7 +99,7 @@ public final class WindJobServerApplication {
                 try {
                     host.close();
                 } catch (RuntimeException failure) {
-                    LOGGER.log(System.Logger.Level.ERROR, "Server 关闭未完成，不能确认本地资源已退出", failure);
+                    reportFailure("TIANSHU_SERVER_CLOSE_FAILED", failure);
                 }
             }));
             System.out.println("TIANSHU_SERVER_STARTED " + host.address().getPort());
@@ -181,8 +189,11 @@ public final class WindJobServerApplication {
 
     private static WindJobDataSourceProvider loadProvider(Map<String, String> environment) {
         String className = environment.get(DATASOURCE_PROVIDER);
-        if (className == null || className.isBlank()) {
-            throw new IllegalArgumentException("shared 模式必须配置 " + DATASOURCE_PROVIDER);
+        if (className == null) {
+            return new JdbcDataSourceProvider();
+        }
+        if (className.isBlank()) {
+            throw new IllegalArgumentException(DATASOURCE_PROVIDER + " 不能配置为空");
         }
         try {
             Object provider = Class.forName(className).getDeclaredConstructor().newInstance();
@@ -193,6 +204,29 @@ public final class WindJobServerApplication {
         } catch (ReflectiveOperationException failure) {
             throw new IllegalArgumentException("无法创建 DataSource provider: " + className, failure);
         }
+    }
+
+    private static void validateStorageConfiguration(Map<String, String> environment, String storageMode) {
+        boolean providerConfigured = environment.containsKey(DATASOURCE_PROVIDER);
+        boolean jdbcConfigured = environment.keySet().stream().anyMatch(key -> key.startsWith("TIANSHU_JDBC_"));
+        if (!storageMode.equals(SHARED_MODE)) {
+            if (providerConfigured || jdbcConfigured) {
+                throw new IllegalArgumentException("embedded 模式不能配置外部数据源");
+            }
+            return;
+        }
+        if (providerConfigured && jdbcConfigured) {
+            throw new IllegalArgumentException("DataSource provider 与 JDBC 配置不能同时使用");
+        }
+    }
+
+    private static void reportFailure(String event, Exception failure) {
+        String summary = event + " " + failure.getClass().getSimpleName();
+        if (failure instanceof SchedulerException schedulerFailure) {
+            summary += " " + schedulerFailure.getError();
+        }
+        // 原始异常仍由内部调用链保留；进程输出不能包含第三方异常中的连接参数或凭据。
+        System.err.println(summary);
     }
 
     private static void closeProvider(WindJobDataSourceProvider provider, DataSource dataSource, Throwable original) {

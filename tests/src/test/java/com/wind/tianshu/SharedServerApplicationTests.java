@@ -22,6 +22,9 @@ import org.h2.tools.Server;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import tools.jackson.databind.json.JsonMapper;
@@ -51,6 +54,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -58,7 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 独立 Server 经 DataSource provider 使用共享 JDBC；验证显式初始化、配置拒绝、资源归属和节点退出后的调度。
+ * 独立 Server 经常用 JDBC 配置或自定义 provider 使用共享存储，验证初始化、配置拒绝及节点退出后的调度。
  * H2 TCP 的 MySQL 模式只模拟跨进程连接，不证明真实 MySQL 锁、连接池、数据库高可用或容器部署。
  *
  * @author wuxp
@@ -80,17 +84,29 @@ class SharedServerApplicationTests {
     /** 两个独立 Server 使用同一事实；A 真正退出后新受理的周期由 B 驱动，业务及成功尝试可共同核对。 */
     @Test
     void testSharedApplicationInitializesAndContinuesAfterPeerExit() throws Exception {
+        verifySharedContinuation(false);
+    }
+
+    /** 只配置 JDBC 地址、账号和显式空密码，两个独立进程可以初始化、运行并在节点退出后接续。 */
+    @Test
+    void testJdbcConfigurationContinuesSchedulingAfterPeerExit() throws Exception {
+        verifySharedContinuation(true);
+    }
+
+    private void verifySharedContinuation(boolean builtinJdbc) throws Exception {
+        List<String> openedEvents = builtinJdbc ? List.of() : List.of("OPEN");
+        List<String> closedEvents = builtinJdbc ? List.of() : List.of("OPEN", "CLOSED");
         try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
-            initialize(database);
+            initialize(database, builtinJdbc);
             try (JdbcSchedulerStore store = database.openStore();
-                 Child first = child(database, "serve", Map.of());
-                 Child second = child(database, "serve", Map.of())) {
+                 Child first = child(database, "serve", Map.of(), builtinJdbc);
+                 Child second = child(database, "serve", Map.of(), builtinJdbc)) {
                 int firstPort = first.startedPort();
                 int secondPort = second.startedPort();
                 await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
                 await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
-                assertEquals(List.of("OPEN"), first.providerEvents());
-                assertEquals(List.of("OPEN"), second.providerEvents());
+                assertEquals(openedEvents, first.providerEvents());
+                assertEquals(openedEvents, second.providerEvents());
                 try (HttpSchedulerClient client = new HttpSchedulerClient(URI.create("http://127.0.0.1:" + secondPort + "/worker/v2/"),
                         KEY.application(), Duration.ofSeconds(3))) {
                     HandlerBinding<String> binding = new HandlerBinding<>("scan", CAPABILITY, value -> value,
@@ -107,7 +123,7 @@ class SharedServerApplicationTests {
                                 .filter(run -> run.state() == JobRunState.SUCCEEDED).findFirst().orElseThrow();
                         first.stop();
                         assertFalse(first.process.isAlive());
-                        assertEquals(List.of("OPEN", "CLOSED"), first.providerEvents());
+                        assertEquals(closedEvents, first.providerEvents());
                         Set<String> acceptedAtExit = store.queryRuns(KEY, null, 100).stream()
                                 .map(JobRun::runId).collect(Collectors.toSet());
                         await(() -> store.queryRuns(KEY, null, 100).stream()
@@ -132,7 +148,7 @@ class SharedServerApplicationTests {
                     }
                 }
                 second.stop();
-                assertEquals(List.of("OPEN", "CLOSED"), second.providerEvents());
+                assertEquals(closedEvents, second.providerEvents());
                 assertTrue(store.queryRuns(KEY, null, 100).size() >= 2, "两个进程退出后共享事实仍可读取");
             }
         }
@@ -154,7 +170,7 @@ class SharedServerApplicationTests {
     @Test
     void testRepeatedSharedInitPreservesOriginalFacts() throws Exception {
         try (SharedDatabase database = new SharedDatabase(true)) {
-            initialize(database);
+            initialize(database, false);
             try (JdbcSchedulerStore store = database.openStore()) {
                 store.declareHandler(KEY.application(), "scan", CAPABILITY);
                 var definition = store.createJob(KEY, new JobSpec("scan", "original", POLICY, new Sharding(2, Map.of()), null),
@@ -183,7 +199,7 @@ class SharedServerApplicationTests {
             for (String command : List.of("init", "serve")) {
                 try (Child child = child(database, command, Map.of("TIANSHU_DATASOURCE_PROVIDER", ""))) {
                     assertNotEquals(0, child.awaitExit(), child.output());
-                    assertTrue(child.output().contains("TIANSHU_DATASOURCE_PROVIDER"), child.output());
+                    assertTrue(child.output().contains("TIANSHU_SERVER_START_FAILED"), child.output());
                     assertFalse(Files.exists(child.dataDirectory));
                     assertEquals(List.of(), child.providerEvents());
                     assertEquals(0, database.schedulerTables());
@@ -196,7 +212,7 @@ class SharedServerApplicationTests {
     @Test
     void testSharedServeRejectsLocalLogArchive() throws Exception {
         try (SharedDatabase database = new SharedDatabase(true)) {
-            initialize(database);
+            initialize(database, false);
             Path logs = directory.resolve("rejected-logs");
             Map<String, String> options = Map.of("TIANSHU_LOG_ENABLED", "true", "TIANSHU_LOG_DIR", logs.toString(),
                     "TIANSHU_LOG_RETENTION_DAYS", "1", "TIANSHU_LOG_MAX_ATTEMPT_BYTES", "4096",
@@ -236,7 +252,7 @@ class SharedServerApplicationTests {
     void testSharedServeReleasesProviderAfterBindFailure() throws Exception {
         try (SharedDatabase database = new SharedDatabase(true);
              ServerSocket occupied = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            initialize(database);
+            initialize(database, false);
             try (Child child = child(database, "serve", Map.of("TIANSHU_PORT", Integer.toString(occupied.getLocalPort())))) {
                 assertNotEquals(0, child.awaitExit(), child.output());
                 assertFalse(child.output().contains("TIANSHU_SERVER_STARTED"));
@@ -248,15 +264,182 @@ class SharedServerApplicationTests {
         }
     }
 
-    private Child child(SharedDatabase database, String command, Map<String, String> overrides) throws IOException {
-        return new Child(database, command, Files.createDirectory(directory.resolve(UUID.randomUUID().toString())), overrides);
+    /** 非默认账号及带两端空格的密码原样传给驱动；错误密码拒绝启动，正常凭据仍能继续使用原库。 */
+    @Test
+    void testJdbcConfigurationUsesDeclaredCredentialsAndRejectsWrongPassword() throws Exception {
+        String password = " " + UUID.randomUUID() + " ";
+        String wrongPassword = UUID.randomUUID().toString();
+        try (SharedDatabase database = new SharedDatabase(true, "job_" + UUID.randomUUID().toString().replace("-", ""), password);
+             HttpClient http = HttpClient.newHttpClient()) {
+            try (Child initializer = child(database, "init", Map.of("TIANSHU_JDBC_DRIVER_CLASS", "org.h2.Driver"), true)) {
+                assertEquals(0, initializer.awaitExit(), initializer.output());
+                assertTrue(initializer.output().contains("TIANSHU_SHARED_DATABASE_INITIALIZED"), initializer.output());
+                assertFalse(initializer.output().contains(password), "启动输出不能包含密码");
+                assertFalse(Files.exists(initializer.dataDirectory));
+            }
+            int tableCount = database.schedulerTables();
+            try (Child rejected = child(database, "serve", Map.of("TIANSHU_JDBC_PASSWORD", wrongPassword,
+                    "TIANSHU_JDBC_CONNECTION_TIMEOUT_MS", "250"), true)) {
+                assertNotEquals(0, rejected.awaitExit(), rejected.output());
+                assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+                assertFalse(rejected.output().contains(wrongPassword), "启动错误不能输出错误密码");
+                assertFalse(rejected.output().contains(password), "启动错误不能输出原密码");
+                assertFalse(rejected.output().contains("TIANSHU_SERVER_STARTED"));
+                assertFalse(Files.exists(rejected.dataDirectory));
+                assertEquals(tableCount, database.schedulerTables());
+            }
+            try (Child accepted = child(database, "serve", Map.of(), true)) {
+                int port = accepted.startedPort();
+                await(() -> get(http, port, "/health/ready").statusCode() == 200);
+                assertTrue(accepted.process.isAlive());
+                accepted.stop();
+                assertFalse(accepted.output().contains(password), "正常退出不能输出密码");
+            }
+        }
     }
 
-    private void initialize(SharedDatabase database) throws Exception {
-        try (Child initializer = child(database, "init", Map.of())) {
+    /** 自定义 provider 与内置 JDBC 的任意配置不可混用；冲突必须在打开数据源、建表之前拒绝。 */
+    @Test
+    void testProviderRejectsSimultaneousJdbcConfiguration() throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true)) {
+            for (Map<String, String> conflict : List.of(Map.of("TIANSHU_JDBC_URL", database.url()),
+                    Map.of("TIANSHU_JDBC_MAX_POOL_SIZE", "8"))) {
+                try (Child rejected = child(database, "init", conflict)) {
+                    assertNotEquals(0, rejected.awaitExit(), rejected.output());
+                    assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+                    assertEquals(List.of(), rejected.providerEvents());
+                    assertEquals(0, database.schedulerTables());
+                    assertFalse(Files.exists(rejected.dataDirectory));
+                }
+            }
+        }
+    }
+
+    /** 文件模式误带 provider 或 JDBC 配置必须拒绝；不能悄悄忽略外部配置并创建本地库。 */
+    @Test
+    void testEmbeddedModeRejectsSharedDatasourceConfiguration() throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true)) {
+            for (boolean builtinJdbc : List.of(false, true)) {
+                try (Child rejected = child(database, "init", Map.of("TIANSHU_STORAGE_MODE", "embedded"), builtinJdbc)) {
+                    assertNotEquals(0, rejected.awaitExit(), rejected.output());
+                    assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+                    assertEquals(List.of(), rejected.providerEvents());
+                    assertFalse(Files.exists(rejected.dataDirectory));
+                    assertEquals(0, database.schedulerTables());
+                }
+            }
+        }
+    }
+
+    /** 内置配置缺失、显式空值或越界时启动失败，不创建调度表、本地库或泄露密码。 */
+    @ParameterizedTest(name = "[{index}] {0}, missing={2}")
+    @MethodSource("invalidJdbcConfiguration")
+    void testBuiltinJdbcRejectsInvalidConfiguration(String field, String value, boolean missing) throws Exception {
+        String password = UUID.randomUUID().toString();
+        Set<String> omitted = missing ? Set.of(field) : Set.of();
+        try (SharedDatabase database = new SharedDatabase(true, "configured_user", password);
+             Child rejected = new Child(database, "init", Files.createDirectory(directory.resolve("invalid-configuration")),
+                     Map.of(field, value), true, omitted)) {
+            assertNotEquals(0, rejected.awaitExit(), rejected.output());
+            assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+            assertFalse(rejected.output().contains("TIANSHU_SHARED_DATABASE_INITIALIZED"));
+            assertFalse(rejected.output().contains(password), "拒绝配置时不能输出密码");
+            assertFalse(Files.exists(rejected.dataDirectory));
+            assertEquals(0, database.schedulerTables());
+            assertEquals(List.of(), rejected.providerEvents());
+        }
+    }
+
+    private static Stream<Arguments> invalidJdbcConfiguration() {
+        return Stream.of(
+                Arguments.of("TIANSHU_JDBC_URL", "", true),
+                Arguments.of("TIANSHU_JDBC_URL", "  ", false),
+                Arguments.of("TIANSHU_JDBC_USERNAME", "", true),
+                Arguments.of("TIANSHU_JDBC_USERNAME", "  ", false),
+                Arguments.of("TIANSHU_JDBC_PASSWORD", "", true),
+                Arguments.of("TIANSHU_JDBC_DRIVER_CLASS", "  ", false),
+                Arguments.of("TIANSHU_JDBC_DRIVER_CLASS", "missing.jdbc.Driver", false),
+                Arguments.of("TIANSHU_JDBC_MAX_POOL_SIZE", "0", false),
+                Arguments.of("TIANSHU_JDBC_CONNECTION_TIMEOUT_MS", "249", false));
+    }
+
+    /** 内置 JDBC 的 serve 只恢复已初始化格式，缺 schema 不能隐式建库。 */
+    @Test
+    void testBuiltinJdbcServeWithMissingSchemaDoesNotInitialize() throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true); Child rejected = child(database, "serve", Map.of(), true)) {
+            assertNotEquals(0, rejected.awaitExit(), rejected.output());
+            assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+            assertFalse(rejected.output().contains("TIANSHU_SERVER_STARTED"));
+            assertFalse(Files.exists(rejected.dataDirectory));
+            assertEquals(0, database.schedulerTables());
+        }
+    }
+
+    /** 内置 JDBC 重复 init 不重建定义、运行、分片和请求回执；拒绝后原请求仍能查回。 */
+    @Test
+    void testBuiltinJdbcRepeatedInitPreservesOriginalFacts() throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true)) {
+            initialize(database, true);
+            try (JdbcSchedulerStore store = database.openStore()) {
+                store.declareHandler(KEY.application(), "scan", CAPABILITY);
+                var definition = store.createJob(KEY, new JobSpec("scan", "persisted-input", POLICY,
+                        new Sharding(2, Map.of()), null), JobDefinitionState.ENABLED);
+                var run = store.acceptShardRun(KEY, definition.version(), "persisted-request", Instant.EPOCH, null);
+                var works = store.queryWorkItems(run.runId(), null, 10);
+                int tables = database.schedulerTables();
+                try (Child rejected = child(database, "init", Map.of(), true)) {
+                    assertNotEquals(0, rejected.awaitExit(), rejected.output());
+                    assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+                    assertFalse(rejected.output().contains("TIANSHU_SHARED_DATABASE_INITIALIZED"));
+                    assertFalse(Files.exists(rejected.dataDirectory));
+                }
+                assertEquals(tables, database.schedulerTables());
+                assertEquals(definition, store.findJob(KEY));
+                assertEquals(run, store.findRun(run.runId()));
+                assertEquals(works, store.queryWorkItems(run.runId(), null, 10));
+                assertEquals(run, store.acceptShardRun(KEY, definition.version(), "persisted-request", Instant.EPOCH, null));
+            }
+        }
+    }
+
+    /** 端口占用使内置 JDBC 进程退出后不残留数据库会话，下一实例仍可正常就绪。 */
+    @Test
+    void testBuiltinJdbcBindFailureLeavesDatabaseUsable() throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient();
+             ServerSocket occupied = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            initialize(database, true);
+            int sessionsBefore = database.business.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS", Integer.class);
+            try (Child rejected = child(database, "serve", Map.of("TIANSHU_PORT", Integer.toString(occupied.getLocalPort())), true)) {
+                assertNotEquals(0, rejected.awaitExit(), rejected.output());
+                assertTrue(rejected.output().contains("TIANSHU_SERVER_START_FAILED"), rejected.output());
+                assertFalse(rejected.output().contains("TIANSHU_SERVER_STARTED"));
+                assertFalse(Files.exists(rejected.dataDirectory));
+            }
+            await(() -> database.business.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS", Integer.class)
+                    == sessionsBefore);
+            try (Child accepted = child(database, "serve", Map.of(), true)) {
+                int port = accepted.startedPort();
+                await(() -> get(http, port, "/health/ready").statusCode() == 200);
+                accepted.stop();
+            }
+            await(() -> database.business.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS", Integer.class)
+                    == sessionsBefore);
+        }
+    }
+
+    private Child child(SharedDatabase database, String command, Map<String, String> overrides) throws IOException {
+        return child(database, command, overrides, false);
+    }
+
+    private Child child(SharedDatabase database, String command, Map<String, String> overrides, boolean builtinJdbc) throws IOException {
+        return new Child(database, command, Files.createDirectory(directory.resolve(UUID.randomUUID().toString())), overrides, builtinJdbc);
+    }
+
+    private void initialize(SharedDatabase database, boolean builtinJdbc) throws Exception {
+        try (Child initializer = child(database, "init", Map.of(), builtinJdbc)) {
             assertEquals(0, initializer.awaitExit(), initializer.output());
             assertTrue(initializer.output().contains("TIANSHU_SHARED_DATABASE_INITIALIZED"), initializer.output());
-            assertEquals(List.of("OPEN", "CLOSED"), initializer.providerEvents());
+            assertEquals(builtinJdbc ? List.of() : List.of("OPEN", "CLOSED"), initializer.providerEvents());
             assertFalse(Files.exists(initializer.dataDirectory), "共享初始化不能创建本地文件库");
         }
     }
@@ -282,16 +465,24 @@ class SharedServerApplicationTests {
     private static final class SharedDatabase implements AutoCloseable {
         private final String name = "shared_process_" + UUID.randomUUID().toString().replace("-", "");
         private final String options;
+        private final String username;
+        private final String password;
         private final Connection keeper;
         private final Server tcp;
         private final JdbcTemplate business;
 
         private SharedDatabase(boolean mysqlMode) throws Exception {
+            this(mysqlMode, "sa", "");
+        }
+
+        private SharedDatabase(boolean mysqlMode, String username, String password) throws Exception {
+            this.username = username;
+            this.password = password;
             options = mysqlMode ? ";MODE=MySQL;LOCK_TIMEOUT=5000" : ";LOCK_TIMEOUT=5000";
             String localUrl = "jdbc:h2:mem:" + name + options;
-            keeper = DriverManager.getConnection(localUrl, "sa", "");
+            keeper = DriverManager.getConnection(localUrl, username, password);
             try {
-                business = new JdbcTemplate(new DriverManagerDataSource(localUrl, "sa", ""));
+                business = new JdbcTemplate(new DriverManagerDataSource(localUrl, username, password));
                 business.execute("CREATE TABLE business_result(attempt_id VARCHAR(256) PRIMARY KEY,run_id VARCHAR(256) NOT NULL)");
                 tcp = Server.createTcpServer("-tcpPort", "0", "-tcpDaemon", "-ifExists").start();
             } catch (Exception | Error failure) {
@@ -305,7 +496,7 @@ class SharedServerApplicationTests {
         }
 
         private JdbcSchedulerStore openStore() {
-            return JdbcSchedulerStore.open(new DriverManagerDataSource(url(), "sa", ""), MAPPER,
+            return JdbcSchedulerStore.open(new DriverManagerDataSource(url(), username, password), MAPPER,
                     new SpringCronScheduleCalculator());
         }
 
@@ -329,7 +520,12 @@ class SharedServerApplicationTests {
         private final Path dataDirectory;
         private volatile boolean outputEnded;
 
-        private Child(SharedDatabase database, String command, Path directory, Map<String, String> overrides) throws IOException {
+        private Child(SharedDatabase database, String command, Path directory, Map<String, String> overrides, boolean builtinJdbc) throws IOException {
+            this(database, command, directory, overrides, builtinJdbc, Set.of());
+        }
+
+        private Child(SharedDatabase database, String command, Path directory, Map<String, String> overrides,
+                      boolean builtinJdbc, Set<String> omitted) throws IOException {
             events = directory.resolve("provider-events.txt");
             dataDirectory = directory.resolve("embedded-data");
             ProcessBuilder builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -338,11 +534,17 @@ class SharedServerApplicationTests {
             Map<String, String> environment = builder.environment();
             environment.keySet().removeIf(key -> key.startsWith("TIANSHU_"));
             environment.putAll(Map.of("TIANSHU_STORAGE_MODE", "shared",
-                    "TIANSHU_DATASOURCE_PROVIDER", SharedH2DataSourceProvider.class.getName(),
-                    "TIANSHU_TEST_JDBC_URL", database.url(), "TIANSHU_TEST_PROVIDER_EVENTS", events.toString(),
                     "TIANSHU_DATA_DIR", dataDirectory.toString(), "TIANSHU_BIND_ADDRESS", "127.0.0.1",
                     "TIANSHU_PORT", "0", "TIANSHU_HTTP_THREADS", "4", "TIANSHU_SHUTDOWN_SECONDS", "3"));
+            if (builtinJdbc) {
+                environment.putAll(Map.of("TIANSHU_JDBC_URL", database.url(), "TIANSHU_JDBC_USERNAME", database.username,
+                        "TIANSHU_JDBC_PASSWORD", database.password));
+            } else {
+                environment.putAll(Map.of("TIANSHU_DATASOURCE_PROVIDER", SharedH2DataSourceProvider.class.getName(),
+                        "TIANSHU_TEST_JDBC_URL", database.url(), "TIANSHU_TEST_PROVIDER_EVENTS", events.toString()));
+            }
             environment.putAll(overrides);
+            omitted.forEach(environment::remove);
             process = builder.start();
             reader.submit(() -> {
                 try (BufferedReader input = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {

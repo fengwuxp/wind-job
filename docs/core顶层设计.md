@@ -769,11 +769,19 @@ Console沿用React本地状态与schema1待确认命令，新增RerunEditor负�
 
 首先分离运行时与内嵌存储：新增 `WindJobServerHost.start(SchedulerStore borrowedStore, InetSocketAddress address, int httpThreads, Duration shutdownTimeout)`。该入口只拥有本节点监听、线程、扫描和健康采样，既不打开本地库，也不关闭调用方的 Store；正常关闭、启动失败与超时遵守同一所有权边界。调用方须等待 Host 真正退出后再释放 Store。原 `start(options)` 继续拥有并关闭其内嵌 Store，已有文件/日志及初始化语义保持。
 
-独立进程组合根现增加 `TIANSHU_STORAGE_MODE=shared` 与必填的 `TIANSHU_DATASOURCE_PROVIDER`。Provider是server/bootstrap外围的 `WindJobDataSourceProvider`，只负责按环境创建和释放调度专用DataSource，不承接调度规则，不进入core或HTTP。实现类须提供公开无参构造器，其jar及驱动/连接池依赖加入发行lib或classpath；生产驱动、连接池、凭据和有界连接获取/网络超时由部署方实现负责。每个Server进程分别建立Provider、DataSource、Store与本地线程资源。当前没有内置默认MySQL Provider、驱动及连接池发行，不宣称现有镜像已可直接连接MySQL集群。
+独立进程组合根通过 `TIANSHU_STORAGE_MODE=shared` 使用共享存储。常规接入使用内置JdbcDataSourceProvider，直接读取JDBC配置并创建调度专用连接池，复用父BOM管理的HikariCP 7.0.2；每个Server进程分别持有DataSource、Store与本地线程资源。该实现位于server/bootstrap，不承接调度规则、不进入core或HTTP。发行未内置MySQL驱动，部署方须将核验后的驱动jar加入lib或classpath；配置连接不等于任意数据库方言/schema兼容，也不代表真实MySQL、镜像或数据库HA已验收。
+
+内置配置要求TIANSHU_JDBC_URL和TIANSHU_JDBC_USERNAME非空白，TIANSHU_JDBC_PASSWORD必须提供但可显式为空，字符串原样传入、不trim。TIANSHU_JDBC_DRIVER_CLASS可省略以使用驱动发现，显式配置时须为非空白且可实例化的JDBC Driver类。TIANSHU_JDBC_MAX_POOL_SIZE默认8、范围1—256；TIANSHU_JDBC_CONNECTION_TIMEOUT_MS默认5000、范围250—60000，只约束池获取等待。驱动建连、网络读取及SQL等待仍由部署方按驱动配置和验证，该参数不成为进程启动或底层I/O的总截止时间。完整交付变量及命令维护在README，不另建配置台账。
+
+特殊环境保留显式TIANSHU_DATASOURCE_PROVIDER扩展；它指定提供公开无参构造器的WindJobDataSourceProvider实现。Provider自行读取配置，负责驱动、池、凭据和等待边界，open失败清理部分资源，close释放自身资源。显式Provider与任何TIANSHU_JDBC_*配置冲突，空白Provider明确拒绝；embedded init/serve误带Provider或任意JDBC配置也拒绝，不悄悄回落到本地库。与旧版本忽略无关配置相比，这是显式兼容收紧；原Provider方法签名和公共Host借入语义不变。
 
 shared的init与serve分离：init在新的专用数据库显式执行发行内shared-schema.sql，拒绝已有任意t_tianshu_表、非autoCommit连接、不支持的数据库及H2默认模式；DDL部分失败保留现场，不自动补表、清库或伪造完成标记。serve只通过JdbcSchedulerStore.open核对并打开已有格式，不建表、不打开内嵌文件库。组合根在Store可用后启动Host，将自有Store/Provider的释放交给宿主已有生命周期：Host实际退出后先关闭Store，再调用Provider.close；启动失败按已取得资源清理，关闭超时不提前释放。公开borrowedStore入口仍不接管调用方资源，未改变其兼容语义。
 
-默认storage mode仍为embedded，原文件初始化、恢复与显式upgrade副本流程保持。shared serve不装配本地日志，显式启用日志配置时拒绝启动；日志上传与查询资源404，不能静默返回空成功。该bootstrap切片已通过8个独立进程行为用例：A正常退出后B受理新的周期运行并驱动真实Worker完成，配置拒绝及提供者资源释放另验；不代表进程崩溃、负载均衡摘流、真实MySQL、镜像、连接池或部署验收。测试和剩余证据按任务计划记录。
+默认storage mode仍为embedded，原文件初始化、恢复与显式upgrade副本流程保持。shared serve不装配本地日志，显式启用日志配置时拒绝启动；日志上传与查询资源404，不能静默返回空成功。2026-11-11的Provider启动切片已通过8个独立进程行为用例：A正常退出后B受理新的周期运行并驱动真实Worker完成，配置拒绝及提供者资源释放另验；这份旧证据不替代本轮内置连接池验证，也不代表进程崩溃、负载均衡摘流、真实MySQL、镜像或部署验收。测试和剩余证据按任务计划记录。
+
+内置连接池与失败事务清理保持同一不变量：Store在提交/回滚失败后调用abort，池适配将其转为逐出，连接不再允许操作或借给后续事务；close不能把它重新回收。物理连接关闭由池执行，可能异步完成，逐出返回不证明远端事务或业务退出。原请求回放仍依据持久事实，不能用换连接掩盖提交结果未知。当前本轮用真实池、H2内存库及驱动故障边界验证回滚失败不残留半运行、提交响应丢失可回放与容量/关闭行为，最终结果以任务计划中的本轮报告为准。
+
+独立CLI捕获的普通启动异常仅输出固定事件TIANSHU_SERVER_START_FAILED、异常类型及适用SchedulerError，以非零状态退出；shutdown hook的关闭异常使用TIANSHU_SERVER_CLOSE_FAILED。入口不输出原始message/cause/堆栈，内部异常仍保留原诊断原因。第三方DEBUG、驱动或自定义Provider自行输出的日志不具备统一脱敏保证；凭据通过独立字段交付，不嵌入URL，部署方核验实际日志配置。该输出变化不改变HTTP错误协议或调度状态。
 
 首个Host切片当时以两个独立 H2SchedulerStore、DataSource、事务管理器和两个真实 Host 验证跨节点重放；本轮已将相同双Host用例迁为正式JdbcSchedulerStore，见第7.2.3.1节。测试转发入口模拟稳定路由，Client 身份及请求原文保持；节点 A 已提交但响应未交付时移除 A，节点 B 应重放同一事实并继续执行协议。原 H2 模拟使用全局数据库行锁和系统Clock，仅证明当时双节点运行时/协议边界，不证明生产 MySQL 的任务级并发、锁后取时、网络隔离或数据库故障切换。
 
@@ -807,7 +815,7 @@ shared的init与serve分离：init在新的专用数据库显式执行发行内s
 
 2026-11-11的当前部署约定：开发与普通行为验证使用H2内存模式；生产缺省使用H2内嵌文件模式，显式创建后从持久目录恢复；可配置外部数据库。文件持久性、重启、迁移与目录独占仍使用真实文件专项测试。多Server高可用能力保留，运行时须共用一个支持原子操作的存储权威；多个独立本地文件或共同挂载目录不构成该能力。默认模式与集群能力分别验收。
 
-外部数据源目前以Provider装配，后续由bootstrap封装常用JDBC连接配置，让普通部署无需编写Provider；这是待实现的接入简化，不新增core的模式枚举、注册中心或存储接口。配置可替换连接与凭据，不自动解决数据库方言、schema和事务语义差异。MySQL作为已有外部适配方向继续保留，实库验证不作为日常H2开发的前置。
+外部数据源已由bootstrap封装常用JDBC连接配置，普通部署无需编写Provider，特殊环境保留原扩展；具体配置、兼容变化和资源边界见第6.18节。本轮配置与池行为已通过H2及独立进程验证，未新增core的模式枚举、注册中心或存储接口。配置可替换连接与凭据，不自动解决数据库方言、schema和事务语义差异。MySQL作为已有外部适配方向继续保留，实库验证不作为日常H2开发的前置。
 
 为兑现已确认的执行历史、重试、恢复和管理诉求，需要跨进程重启保存调度事实。2026-11-01用户确认MySQL共享存储方向，当时以H2模拟；当前已提供共享JdbcSchedulerStore（第7.2.3.1节）与正式H2文件模式（第7.2.4节）。core 仍只依赖 SchedulerStore，不依赖 SQL、ORM 或厂商对象。MySQL 服务端版本及上线配置尚未确认；本节以 MySQL 8.4 官方文档校准设计，不把驱动版本或 H2 的兼容模式当作实际 MySQL 版本与运行证据。
 
