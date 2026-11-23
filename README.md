@@ -101,6 +101,8 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 
 选择多Server部署时，多个调度Server共享一份原子状态，单节点退出后由其他节点继续服务。共享数据库沿用 MySQL 选型；`JdbcSchedulerStore` 提供共享事务适配，H2 MySQL 模式用于行为验证。独立入口已增加 shared 组装，并通过本机两个独立 Server JVM 的 H2 TCP 行为验证；真实 MySQL、数据库 HA 与镜像运行仍待验。现有内嵌库只允许一个活动 Server，不能把 replicas 改成多个并共同挂载目录。
 
+[SharedServerApplicationTests](tests/src/test/java/com/wind/tianshu/SharedServerApplicationTests.java)新增本机独立Server异常退出验证：领取或成功回报已提交、响应未完整交付时强制终止A，原Worker经同一测试入口向B重放，保持原请求/Attempt、业务调用与历史，并由B接受完成新Run。测试使用正式内置JDBC池和共享H2内存库；代理控制路由及响应时点，不证明生产负载均衡摘流、跨主机、数据库HA或跨节点续租时序。
+
 Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
 
 Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其他环境可使用负载均衡入口。重连不得重建Worker身份或更换未确认请求的ID，入口不能盲目重试非幂等写入。两节点测试代理只验证协议切换，不代表生产负载均衡摘流已验证。新借入Store入口不装配本地日志，日志查询/上传明确404；日志跨节点可用将另行接入共享归档或外部日志能力，不能以本地副本冒充日志HA。

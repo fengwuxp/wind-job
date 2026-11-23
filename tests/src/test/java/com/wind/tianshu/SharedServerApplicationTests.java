@@ -1,5 +1,7 @@
 package com.wind.tianshu;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import com.wind.tianshu.client.HandlerBinding;
 import com.wind.tianshu.client.WindJobWorker;
 import com.wind.tianshu.client.http.HttpSchedulerClient;
@@ -9,6 +11,7 @@ import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.MisfirePolicy;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.jdbc.JdbcSchedulerStore;
+import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobKey;
@@ -27,12 +30,14 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -46,10 +51,13 @@ import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -59,6 +67,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -91,6 +100,112 @@ class SharedServerApplicationTests {
     @Test
     void testJdbcConfigurationContinuesSchedulingAfterPeerExit() throws Exception {
         verifySharedContinuation(true);
+    }
+
+    /** A提交非空领取后丢失响应并异常退出，真实Worker经同一入口在B取得原授权，不新增尝试或重复业务。 */
+    @Test
+    void testClaimResponseLossAndAbruptServerExitReplayOriginalAuthorization() throws Exception {
+        verifyAbruptServerExit("claims");
+    }
+
+    /** A确认成功回报后丢失响应并异常退出，真实Worker在B重放原回报，已完成业务不能再调用。 */
+    @Test
+    void testReportResponseLossAndAbruptServerExitDoNotRepeatBusiness() throws Exception {
+        verifyAbruptServerExit("reports");
+    }
+
+    private void verifyAbruptServerExit(String operation) throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
+            initialize(database, true);
+            database.business.execute("CREATE TABLE business_invocation(attempt_id VARCHAR(256), run_id VARCHAR(256))");
+            try (JdbcSchedulerStore store = database.openStore();
+                 Child first = child(database, "serve", Map.of(), true);
+                 Child second = child(database, "serve", Map.of(), true)) {
+                int firstPort = first.startedPort();
+                int secondPort = second.startedPort();
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                try (CrashSwitchProxy proxy = new CrashSwitchProxy(first, firstPort, secondPort, operation, store);
+                     HttpSchedulerClient client = new HttpSchedulerClient(proxy.root.resolve("worker/v2/"),
+                             KEY.application(), Duration.ofSeconds(3))) {
+                    HandlerBinding<String> binding = new HandlerBinding<>("scan", CAPABILITY, value -> value,
+                            (value, execution) -> {
+                                String attemptId = execution.context().attemptId();
+                                String runId = execution.context().runId();
+                                assertEquals("original-input", value);
+                                assertEquals(KEY, execution.context().jobKey());
+                                assertEquals(0, execution.context().shardIndex());
+                                assertEquals(1, execution.context().shardCount());
+                                database.business.update("INSERT INTO business_invocation(attempt_id,run_id) VALUES(?,?)", attemptId, runId);
+                                database.business.update("INSERT INTO business_result(attempt_id,run_id) VALUES(?,?)", attemptId, runId);
+                            });
+                    WindJobWorker worker = new WindJobWorker(client, KEY.application(), client.workerId(), List.of(binding),
+                            1, Duration.ofMillis(25), Duration.ofSeconds(2), Duration.ofMillis(50));
+                    try {
+                        worker.start();
+                        store.createJob(KEY, new JobSpec("scan", "original-input", POLICY, new Sharding(1, Map.of()), null),
+                                JobDefinitionState.ENABLED);
+                        String originalRunId = trigger(http, proxy.root, "before-crash");
+                        assertTrue(proxy.crashed.await(WAIT.toSeconds(), TimeUnit.SECONDS), () -> "未命中提交后进程故障: " + proxy.failures);
+                        assertFalse(first.process.isAlive(), "不能只切路由而保留A运行");
+                        assertNotEquals(0, first.process.exitValue(), "A须经过强制终止而非正常关闭");
+                        assertTrue(second.process.isAlive());
+                        assertTrue(proxy.replayed.await(WAIT.toSeconds(), TimeUnit.SECONDS), () -> "B未重放原请求: " + proxy.failures);
+                        proxy.assertOriginalReplay(client.workerId());
+                        await(() -> store.findRun(originalRunId).state() == JobRunState.SUCCEEDED);
+                        assertSingleBusinessCompletion(database, store, originalRunId);
+                        var originalWork = store.queryWorkItems(originalRunId, null, 10).getFirst();
+                        var originalAttempt = store.queryAttempts(originalWork.workItemId(), 0, 10).getFirst();
+                        assertEquals(proxy.committedAttempt.attemptId(), originalAttempt.attemptId());
+                        assertEquals(proxy.committedAttempt.workItemId(), originalWork.workItemId());
+                        assertEquals(proxy.committedAttempt.workerId(), originalAttempt.workerId());
+                        assertEquals(proxy.committedAttempt.deadlineAt(), originalAttempt.deadlineAt());
+
+                        String nextRunId = trigger(http, proxy.root, "after-crash");
+                        assertNotEquals(originalRunId, nextRunId);
+                        await(() -> store.findRun(nextRunId).state() == JobRunState.SUCCEEDED);
+                        assertSingleBusinessCompletion(database, store, originalRunId);
+                        assertSingleBusinessCompletion(database, store, nextRunId);
+                        assertEquals(2, store.queryRuns(KEY, null, 10).size());
+                        assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM business_invocation", Integer.class));
+                        assertEquals(200, get(http, secondPort, "/health/ready").statusCode());
+                    } finally {
+                        worker.shutdown(Duration.ofSeconds(2));
+                        assertTrue(worker.awaitTermination(WAIT), "故障用例结束后Worker资源须真实退出");
+                    }
+                    for (JobRun run : store.queryRuns(KEY, null, 10)) {
+                        assertSingleBusinessCompletion(database, store, run.runId());
+                    }
+                    assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM business_invocation", Integer.class));
+                    assertTrue(proxy.failures.isEmpty(), () -> "测试代理存在未处理异常: " + proxy.failures);
+                }
+                second.stop();
+                assertFalse(second.process.isAlive());
+                assertEquals(2, store.queryRuns(KEY, null, 10).size(), "Server进程结束不能丢失共享事实");
+            }
+        }
+    }
+
+    private static String trigger(HttpClient http, URI root, String requestId) throws Exception {
+        byte[] body = MAPPER.writeValueAsBytes(MAPPER.createObjectNode().put("requestId", requestId).putNull("parameters"));
+        URI endpoint = root.resolve("management/v1/applications/" + KEY.application() + "/jobs/" + KEY.name() + "/runs");
+        var response = http.send(HttpRequest.newBuilder(endpoint).timeout(WAIT).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(202, response.statusCode(), new String(response.body(), StandardCharsets.UTF_8));
+        return MAPPER.readTree(response.body()).required("result").required("runId").asString();
+    }
+
+    private static void assertSingleBusinessCompletion(SharedDatabase database, JdbcSchedulerStore store, String runId) {
+        assertEquals(1, database.business.queryForObject("SELECT COUNT(*) FROM business_invocation WHERE run_id=?", Integer.class, runId),
+                "无唯一约束的调用记录必须只有一次，不能靠业务结果主键掩盖重复调用");
+        assertEquals(1, database.business.queryForObject("SELECT COUNT(*) FROM business_result WHERE run_id=?", Integer.class, runId));
+        var works = store.queryWorkItems(runId, null, 10);
+        assertEquals(1, works.size());
+        var attempts = store.queryAttempts(works.getFirst().workItemId(), 0, 10);
+        assertEquals(1, attempts.size());
+        assertEquals(ExecutionAttemptState.SUCCEEDED, attempts.getFirst().state());
+        assertEquals(attempts.getFirst().attemptId(),
+                database.business.queryForObject("SELECT attempt_id FROM business_result WHERE run_id=?", String.class, runId));
     }
 
     private void verifySharedContinuation(boolean builtinJdbc) throws Exception {
@@ -512,6 +627,190 @@ class SharedServerApplicationTests {
         }
     }
 
+    /**
+     * 有界的测试入口：串行原文转发，目标响应已提交后终止A，再把原入口路由到B。
+     * 只控制网络与进程故障，不生成成功响应、不替代Store规则，不证明生产负载均衡摘流。
+     */
+    private static final class CrashSwitchProxy implements AutoCloseable {
+        private final Child first;
+        private final URI firstRoot;
+        private final URI secondRoot;
+        private final String operation;
+        private final JdbcSchedulerStore store;
+        private final HttpServer listener;
+        private final ExecutorService executor;
+        private final HttpClient forwarding;
+        private final URI root;
+        private final CountDownLatch crashed = new CountDownLatch(1);
+        private final CountDownLatch replayed = new CountDownLatch(1);
+        private final List<Throwable> failures = new CopyOnWriteArrayList<>();
+        private URI target;
+        private byte[] originalBody;
+        private String originalApplication;
+        private String originalWorker;
+        private JsonNode originalResponse;
+        private JsonNode replayResponse;
+        private ExecutionAttempt committedAttempt;
+        private byte[] replayBody;
+        private String replayApplication;
+        private String replayWorker;
+
+        private CrashSwitchProxy(Child first, int firstPort, int secondPort, String operation, JdbcSchedulerStore store) throws IOException {
+            this.first = first;
+            this.firstRoot = URI.create("http://127.0.0.1:" + firstPort + "/");
+            this.secondRoot = URI.create("http://127.0.0.1:" + secondPort + "/");
+            this.operation = "/worker/v2/" + operation;
+            this.store = store;
+            target = firstRoot;
+            listener = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 16);
+            executor = Executors.newFixedThreadPool(4);
+            forwarding = HttpClient.newHttpClient();
+            root = URI.create("http://127.0.0.1:" + listener.getAddress().getPort() + "/");
+            try {
+                listener.setExecutor(executor);
+                listener.createContext("/", this::forward);
+                listener.start();
+            } catch (RuntimeException | Error failure) {
+                listener.stop(0);
+                executor.shutdownNow();
+                forwarding.shutdownNow();
+                throw failure;
+            }
+        }
+
+        private synchronized void forward(HttpExchange exchange) {
+            boolean deliberatelyTruncated = false;
+            try (exchange) {
+                byte[] body = exchange.getRequestBody().readNBytes(1024 * 1024 + 1);
+                assertTrue(body.length <= 1024 * 1024, "测试请求须受协议体积预算约束");
+                boolean observed = operation.equals(exchange.getRequestURI().getRawPath());
+                String application = exchange.getRequestHeaders().getFirst("X-Wind-Application");
+                String worker = exchange.getRequestHeaders().getFirst("X-Wind-Worker");
+                URI destination = target;
+                var request = HttpRequest.newBuilder(destination.resolve(exchange.getRequestURI())).timeout(WAIT)
+                        .method(exchange.getRequestMethod(), HttpRequest.BodyPublishers.ofByteArray(body));
+                for (String header : List.of("Content-Type", "X-Wind-Application", "X-Wind-Worker")) {
+                    String value = exchange.getRequestHeaders().getFirst(header);
+                    if (value != null) {
+                        request.header(header, value);
+                    }
+                }
+                var response = forwarding.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+                JsonNode responseJson = MAPPER.readTree(response.body());
+                if (observed && response.statusCode() == 200 && originalBody == null && eligible(body, responseJson)) {
+                    assertEquals(firstRoot, destination);
+                    captureCommitted(body, responseJson);
+                    originalBody = body;
+                    originalApplication = application;
+                    originalWorker = worker;
+                    originalResponse = responseJson;
+                    first.crash();
+                    target = secondRoot;
+                    crashed.countDown();
+                    deliberatelyTruncated = true;
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, response.body().length + 1L);
+                    exchange.getResponseBody().write(response.body());
+                    return;
+                }
+                boolean originalReplay = observed && originalBody != null && destination.equals(secondRoot)
+                        && sameRequestIdentity(body, originalBody);
+                if (originalReplay && response.statusCode() == 200 && replayBody == null) {
+                    replayBody = body;
+                    replayApplication = application;
+                    replayWorker = worker;
+                    replayResponse = responseJson;
+                }
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(response.statusCode(), response.body().length);
+                exchange.getResponseBody().write(response.body());
+                if (originalReplay && response.statusCode() == 200) {
+                    replayed.countDown();
+                }
+            } catch (IOException failure) {
+                if (!deliberatelyTruncated) {
+                    failures.add(failure);
+                }
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                failures.add(failure);
+            } catch (Exception | AssertionError failure) {
+                failures.add(failure);
+            }
+        }
+
+        private boolean eligible(byte[] body, JsonNode response) {
+            if (operation.endsWith("/claims")) {
+                JsonNode assignments = response.required("result");
+                return assignments.isArray() && !assignments.isEmpty();
+            }
+            return MAPPER.readTree(body).required("outcome").asString().equals("SUCCEEDED");
+        }
+
+        private void captureCommitted(byte[] body, JsonNode response) {
+            String attemptId;
+            if (operation.endsWith("/claims")) {
+                JsonNode assignments = response.required("result");
+                assertEquals(1, assignments.size());
+                JsonNode assignment = assignments.get(0);
+                JsonNode context = assignment.required("context");
+                attemptId = context.required("attemptId").asString();
+                committedAttempt = store.findAttempt(attemptId);
+                assertNotNull(committedAttempt, "上游成功响应须已经提交到独立可读的Store");
+                assertEquals(ExecutionAttemptState.GRANTED, committedAttempt.state());
+                assertEquals(context.required("shardRunId").asString(), committedAttempt.workItemId());
+                assertEquals(context.required("runId").asString(), store.findWorkItem(committedAttempt.workItemId()).runId());
+                assertEquals(committedAttempt.leaseExpiresAt(), Instant.parse(assignment.required("leaseExpiresAt").asString()));
+                assertEquals(committedAttempt.deadlineAt(), Instant.parse(assignment.required("deadlineAt").asString()));
+            } else {
+                attemptId = MAPPER.readTree(body).required("attemptId").asString();
+                committedAttempt = store.findAttempt(attemptId);
+                assertNotNull(committedAttempt, "成功回报必须先提交再注入退出");
+                assertEquals(ExecutionAttemptState.SUCCEEDED, committedAttempt.state());
+            }
+        }
+
+        private boolean sameRequestIdentity(byte[] left, byte[] right) {
+            String key = "attemptId";
+            if (operation.endsWith("/claims")) {
+                key = "requestId";
+            }
+            return MAPPER.readTree(left).required(key).equals(MAPPER.readTree(right).required(key));
+        }
+
+        private void assertOriginalReplay(String workerId) {
+            assertTrue(failures.isEmpty(), () -> "测试代理异常: " + failures);
+            assertNotNull(originalBody);
+            assertNotNull(replayBody);
+            assertTrue(Arrays.equals(originalBody, replayBody), "原请求正文必须保持，不得用新请求碰巧完成");
+            assertEquals(KEY.application(), originalApplication);
+            assertEquals(originalApplication, replayApplication);
+            assertEquals(workerId, originalWorker);
+            assertEquals(originalWorker, replayWorker);
+            if (operation.endsWith("/claims")) {
+                JsonNode original = originalResponse.required("result").get(0);
+                JsonNode replay = replayResponse.required("result").get(0);
+                assertEquals(original.required("context"), replay.required("context"));
+                assertEquals(original.required("leaseExpiresAt"), replay.required("leaseExpiresAt"));
+                assertEquals(original.required("deadlineAt"), replay.required("deadlineAt"));
+                assertEquals(original.required("parameters"), replay.required("parameters"));
+                assertEquals(original.required("handlerKey"), replay.required("handlerKey"));
+                assertEquals(original.required("handlerCapability"), replay.required("handlerCapability"));
+            } else {
+                assertEquals(originalResponse, replayResponse);
+            }
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            listener.stop(0);
+            executor.shutdownNow();
+            forwarding.shutdownNow();
+            assertTrue(executor.awaitTermination(WAIT.toSeconds(), TimeUnit.SECONDS), "测试代理线程未退出");
+            assertTrue(forwarding.awaitTermination(WAIT), "测试上游HTTP客户端未退出");
+        }
+    }
+
     private static final class Child implements AutoCloseable {
         private final Process process;
         private final ExecutorService reader = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon(true).factory());
@@ -607,6 +906,12 @@ class SharedServerApplicationTests {
         private void stop() throws Exception {
             process.destroy();
             awaitExit();
+        }
+
+        private void crash() throws Exception {
+            assertTrue(process.isAlive(), "故障注入前A必须仍在运行");
+            process.destroyForcibly();
+            assertNotEquals(0, awaitExit(), "故障注入必须造成异常进程退出");
         }
 
         @Override
