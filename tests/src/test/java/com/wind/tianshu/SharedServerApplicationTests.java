@@ -8,6 +8,7 @@ import com.wind.tianshu.client.http.HttpSchedulerClient;
 import com.wind.tianshu.enums.ExecutionAttemptState;
 import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.JobRunState;
+import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.MisfirePolicy;
 import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.jdbc.JdbcSchedulerStore;
@@ -18,8 +19,10 @@ import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobSchedule;
 import com.wind.tianshu.model.JobSpec;
+import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
+import com.wind.tianshu.support.BeforeCommitH2Driver;
 import com.wind.tianshu.support.SharedH2DataSourceProvider;
 import org.h2.tools.Server;
 import org.junit.jupiter.api.Test;
@@ -52,11 +55,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -68,7 +75,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * 独立 Server 经常用 JDBC 配置或自定义 provider 使用共享存储，验证初始化、配置拒绝及节点退出后的调度。
@@ -112,6 +121,243 @@ class SharedServerApplicationTests {
     @Test
     void testReportResponseLossAndAbruptServerExitDoNotRepeatBusiness() throws Exception {
         verifyAbruptServerExit("reports");
+    }
+
+    /** A已写齐运行、两片和触发回执但尚未commit即异常退出，未提交事实全部撤销，B原请求只受理一份完整运行。 */
+    @Test
+    void testServerCrashBeforeAdmissionCommitLeavesNoPartialRun() throws Exception {
+        Path gate = Files.createDirectory(directory.resolve("admission-commit-gate"));
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
+            initialize(database, true);
+            try (JdbcSchedulerStore store = database.openStore();
+                 Child first = child(database, "serve", commitGateOptions(gate, "shard_trigger"), true);
+                 Child second = child(database, "serve", Map.of(), true)) {
+                int firstPort = first.startedPort();
+                int secondPort = second.startedPort();
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                store.declareHandler(KEY.application(), "scan", CAPABILITY);
+                var definition = store.createJob(KEY, new JobSpec("scan", "admission-input", POLICY,
+                        new Sharding(2, Map.of()), null), JobDefinitionState.ENABLED);
+                assertNoAdmission(database, store);
+                byte[] body = MAPPER.writeValueAsBytes(MAPPER.createObjectNode().put("requestId", "before-admission-commit")
+                        .put("parameters", "override-input"));
+                String path = "/management/v1/applications/" + KEY.application() + "/jobs/" + KEY.name() + "/runs";
+                Files.createFile(gate.resolve("armed"));
+                long submittedAt = System.nanoTime();
+                var pending = http.sendAsync(post(firstPort, path, body, Map.of()), HttpResponse.BodyHandlers.ofByteArray());
+                try {
+                    Properties staged = awaitStagedCommit(gate, first, pending);
+                    assertStage(staged, "shard_trigger", 1, 2, 0, 1, 0, 0, 0);
+                    assertFalse(pending.isDone(), "提交尚未放行时HTTP不能提前确认受理");
+                    assertNoAdmission(database, store);
+                    assertTrue(System.nanoTime() - submittedAt < Duration.ofSeconds(20).toNanos(), "必须在驱动30秒门闩超时前终止A");
+                    assertFalse(pending.isDone(), "终止A前原请求必须仍未得到结果");
+                    first.crash();
+                    awaitSessionGone(database, staged);
+                    assertUnconfirmed(pending);
+                    assertNoAdmission(database, store);
+                    assertEquals(definition, store.findJob(KEY));
+
+                    var accepted = http.send(post(secondPort, path, body, Map.of()), HttpResponse.BodyHandlers.ofByteArray());
+                    assertEquals(202, accepted.statusCode(), new String(accepted.body(), StandardCharsets.UTF_8));
+                    JsonNode acceptedRun = MAPPER.readTree(accepted.body()).required("result");
+                    String runId = acceptedRun.required("runId").asString();
+                    assertEquals("override-input", acceptedRun.required("parameters").asString());
+                    var works = store.queryWorkItems(runId, null, 10);
+                    assertEquals(2, works.size());
+                    assertEquals(Set.of(0, 1), works.stream().map(work -> work.shard().index()).collect(Collectors.toSet()));
+                    for (JobWorkItem work : works) {
+                        assertEquals(JobWorkItemState.READY, work.state());
+                        assertNull(work.currentAttemptId());
+                        assertEquals("override-input", work.parameters());
+                    }
+                    var replay = http.send(post(secondPort, path, body, Map.of()), HttpResponse.BodyHandlers.ofByteArray());
+                    assertEquals(202, replay.statusCode());
+                    assertEquals(acceptedRun, MAPPER.readTree(replay.body()).required("result"));
+                    assertEquals(1, store.queryRuns(KEY, null, 10).size());
+                    assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_work", Integer.class));
+                    assertEquals(0, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_attempt", Integer.class));
+                    assertEquals(1, receiptCount(database, "trigger"));
+                    assertEquals(1, receiptCount(database, "shard_trigger"));
+                    assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_request", Integer.class));
+                } finally {
+                    pending.cancel(true);
+                }
+            }
+        }
+    }
+
+    /** A为两片写出完整授权和回执但尚未commit即退出，旧READY快照保持，B相同领取请求只产生一次完整授权批次。 */
+    @Test
+    void testServerCrashBeforeClaimCommitLeavesOriginalReadyShards() throws Exception {
+        Path gate = Files.createDirectory(directory.resolve("claim-commit-gate"));
+        String workerId = UUID.randomUUID().toString();
+        Map<String, String> headers = Map.of("X-Wind-Application", KEY.application(), "X-Wind-Worker", workerId);
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
+            initialize(database, true);
+            try (JdbcSchedulerStore store = database.openStore();
+                 Child first = child(database, "serve", commitGateOptions(gate, "claim"), true);
+                 Child second = child(database, "serve", Map.of(), true)) {
+                int firstPort = first.startedPort();
+                int secondPort = second.startedPort();
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                store.declareHandler(KEY.application(), "scan", CAPABILITY);
+                var definition = store.createJob(KEY, new JobSpec("scan", "claim-input", POLICY,
+                        new Sharding(2, Map.of()), null), JobDefinitionState.ENABLED);
+                JobRun run = store.acceptShardRun(KEY, definition.version(), "prepare-claim", Instant.EPOCH, null);
+                List<JobWorkItem> before = store.queryWorkItems(run.runId(), null, 10);
+                assertEquals(2, before.size());
+                for (JobWorkItem work : before) {
+                    assertEquals(JobWorkItemState.READY, work.state());
+                    assertNull(work.currentAttemptId());
+                }
+                assertClaimUnchanged(database, store, run, before);
+                var claim = MAPPER.createObjectNode().put("version", 2).put("requestId", "before-claim-commit").put("capacity", 2);
+                claim.set("handlerCapabilities", MAPPER.valueToTree(Map.of("scan", CAPABILITY)));
+                byte[] body = MAPPER.writeValueAsBytes(claim);
+                String path = "/worker/v2/claims";
+                Files.createFile(gate.resolve("armed"));
+                long submittedAt = System.nanoTime();
+                var pending = http.sendAsync(post(firstPort, path, body, headers), HttpResponse.BodyHandlers.ofByteArray());
+                try {
+                    Properties staged = awaitStagedCommit(gate, first, pending);
+                    assertStage(staged, "claim", 1, 2, 2, 1, 2, 2, 2);
+                    assertFalse(pending.isDone(), "提交尚未放行时HTTP不能提前发出执行权");
+                    assertClaimUnchanged(database, store, run, before);
+                    assertTrue(System.nanoTime() - submittedAt < Duration.ofSeconds(20).toNanos(), "必须在驱动30秒门闩超时前终止A");
+                    assertFalse(pending.isDone(), "终止A前原请求必须仍未得到结果");
+                    first.crash();
+                    awaitSessionGone(database, staged);
+                    assertUnconfirmed(pending);
+                    assertClaimUnchanged(database, store, run, before);
+
+                    var accepted = http.send(post(secondPort, path, body, headers), HttpResponse.BodyHandlers.ofByteArray());
+                    assertEquals(200, accepted.statusCode(), new String(accepted.body(), StandardCharsets.UTF_8));
+                    JsonNode assignments = MAPPER.readTree(accepted.body()).required("result");
+                    assertEquals(2, assignments.size());
+                    Set<String> expectedWorks = before.stream().map(JobWorkItem::workItemId).collect(Collectors.toSet());
+                    Set<String> grantedWorks = new HashSet<>();
+                    for (JsonNode assignment : assignments) {
+                        JsonNode context = assignment.required("context");
+                        assertEquals(run.runId(), context.required("runId").asString());
+                        String workId = context.required("shardRunId").asString();
+                        grantedWorks.add(workId);
+                        assertEquals(1, context.required("attemptNumber").asInt());
+                        assertEquals(2, context.required("shardCount").asInt());
+                        var work = store.findWorkItem(workId);
+                        assertEquals(JobWorkItemState.CLAIMED, work.state());
+                        var attempts = store.queryAttempts(workId, 0, 10);
+                        assertEquals(1, attempts.size());
+                        assertEquals(ExecutionAttemptState.GRANTED, attempts.getFirst().state());
+                        assertEquals(attempts.getFirst().attemptId(), work.currentAttemptId());
+                        assertEquals(work.currentAttemptId(), context.required("attemptId").asString());
+                        assertEquals("claim-input", assignment.required("parameters").asString());
+                    }
+                    assertEquals(expectedWorks, grantedWorks);
+                    var replay = http.send(post(secondPort, path, body, headers), HttpResponse.BodyHandlers.ofByteArray());
+                    assertEquals(200, replay.statusCode());
+                    JsonNode replayAssignments = MAPPER.readTree(replay.body()).required("result");
+                    assertEquals(2, replayAssignments.size());
+                    for (int index = 0; index < assignments.size(); index++) {
+                        for (String field : List.of("context", "handlerKey", "parameters", "leaseExpiresAt", "deadlineAt", "handlerCapability")) {
+                            assertEquals(assignments.get(index).required(field), replayAssignments.get(index).required(field), field);
+                        }
+                    }
+                    assertEquals(run, store.findRun(run.runId()));
+                    assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_attempt", Integer.class));
+                    assertEquals(1, receiptCount(database, "claim"));
+                    assertEquals(1, receiptCount(database, "shard_trigger"));
+                    assertEquals(1, receiptCount(database, "trigger"));
+                } finally {
+                    pending.cancel(true);
+                }
+            }
+        }
+    }
+
+    private static Map<String, String> commitGateOptions(Path gate, String operation) {
+        return Map.of("TIANSHU_JDBC_DRIVER_CLASS", BeforeCommitH2Driver.class.getName(),
+                "TIANSHU_TEST_COMMIT_GATE_DIR", gate.toString(), "TIANSHU_TEST_COMMIT_OPERATION", operation);
+    }
+
+    private static Properties awaitStagedCommit(Path gate, Child child, CompletableFuture<HttpResponse<byte[]>> pending) throws Exception {
+        Path marker = gate.resolve("staged.properties");
+        await(() -> {
+            assertTrue(child.process.isAlive(), () -> "目标提交到达前Server已退出: " + child.output());
+            if (Files.exists(marker)) {
+                return true;
+            }
+            if (pending.isDone()) {
+                HttpResponse<byte[]> response = pending.get();
+                fail("目标提交标记出现前HTTP已完成: status=" + response.statusCode()
+                        + ", body=" + new String(response.body(), StandardCharsets.UTF_8));
+            }
+            return false;
+        });
+        Properties staged = new Properties();
+        try (var input = Files.newInputStream(marker)) {
+            staged.load(input);
+        }
+        return staged;
+    }
+
+    private static void assertStage(Properties staged, String operation, int runs, int works, int attempts,
+                                    int receipts, int claimed, int granted, int linkedAttempts) {
+        assertEquals(operation, staged.getProperty("operation"));
+        assertEquals(Integer.toString(runs), staged.getProperty("runCount"));
+        assertEquals(Integer.toString(works), staged.getProperty("workCount"));
+        assertEquals(Integer.toString(attempts), staged.getProperty("attemptCount"));
+        assertEquals(Integer.toString(receipts), staged.getProperty("receiptCount"));
+        assertEquals(Integer.toString(claimed), staged.getProperty("claimedCount"));
+        assertEquals(Integer.toString(granted), staged.getProperty("grantedCount"));
+        assertEquals(Integer.toString(linkedAttempts), staged.getProperty("linkedAttemptCount"));
+        assertNotNull(staged.getProperty("sessionId"), "必须能够观察故障事务的真实数据库会话退出");
+    }
+
+    private static void awaitSessionGone(SharedDatabase database, Properties staged) throws Exception {
+        int sessionId = Integer.parseInt(staged.getProperty("sessionId"));
+        await(() -> database.business.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE SESSION_ID=?",
+                Integer.class, sessionId) == 0);
+    }
+
+    private static void assertNoAdmission(SharedDatabase database, JdbcSchedulerStore store) {
+        assertEquals(List.of(), store.queryRuns(KEY, null, 10));
+        assertEquals(0, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_run", Integer.class));
+        assertEquals(0, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_work", Integer.class));
+        assertEquals(0, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_attempt", Integer.class));
+        assertEquals(0, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_request", Integer.class));
+    }
+
+    private static void assertClaimUnchanged(SharedDatabase database, JdbcSchedulerStore store, JobRun run, List<JobWorkItem> before) {
+        assertEquals(run, store.findRun(run.runId()));
+        assertEquals(before, store.queryWorkItems(run.runId(), null, 10), "未提交领取不能改变原READY片的版本、指针或快照");
+        assertEquals(0, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_attempt", Integer.class));
+        assertEquals(0, receiptCount(database, "claim"));
+        assertEquals(1, receiptCount(database, "trigger"));
+        assertEquals(1, receiptCount(database, "shard_trigger"));
+    }
+
+    private static int receiptCount(SharedDatabase database, String operation) {
+        return database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation=?", Integer.class, operation);
+    }
+
+    private static HttpRequest post(int port, String path, byte[] body, Map<String, String> headers) {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).timeout(Duration.ofSeconds(40))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
+        headers.forEach(request::header);
+        return request.build();
+    }
+
+    private static void assertUnconfirmed(CompletableFuture<HttpResponse<byte[]>> pending) throws Exception {
+        try {
+            HttpResponse<byte[]> response = pending.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+            assertEquals(503, response.statusCode(), "故障前的未提交请求不能被确认成功或伪报空结果");
+            assertEquals("UNAVAILABLE", MAPPER.readTree(response.body()).required("error").asString());
+        } catch (ExecutionException failure) {
+            assertTrue(failure.getCause() instanceof IOException, () -> "预期故障导致网络未确认，实际: " + failure.getCause());
+        }
     }
 
     private void verifyAbruptServerExit(String operation) throws Exception {

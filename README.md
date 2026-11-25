@@ -103,6 +103,8 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 
 [SharedServerApplicationTests](tests/src/test/java/com/wind/tianshu/SharedServerApplicationTests.java)新增本机独立Server异常退出验证：领取或成功回报已提交、响应未完整交付时强制终止A，原Worker经同一测试入口向B重放，保持原请求/Attempt、业务调用与历史，并由B接受完成新Run。测试使用正式内置JDBC池和共享H2内存库；代理控制路由及响应时点，不证明生产负载均衡摘流、跨主机、数据库HA或跨节点续租时序。
 
+同一测试还覆盖提交前退出：在真实事务已写齐运行／两片／回执或两片授权后、JDBC提交前强制终止A，确认未提交事实回滚；B沿相同请求正文及声明身份完成完整受理或授权，重复请求不新增事实。故障Driver仅在tests中使用，生产实现不增加故障开关；本片验证调度事务原子性，不执行业务Handler，也不验证自动入口切换。
+
 Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
 
 Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其他环境可使用负载均衡入口。重连不得重建Worker身份或更换未确认请求的ID，入口不能盲目重试非幂等写入。两节点测试代理只验证协议切换，不代表生产负载均衡摘流已验证。新借入Store入口不装配本地日志，日志查询/上传明确404；日志跨节点可用将另行接入共享归档或外部日志能力，不能以本地副本冒充日志HA。
