@@ -21,6 +21,7 @@ import com.wind.tianshu.model.JobSchedule;
 import com.wind.tianshu.model.JobSpec;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.Sharding;
+import com.wind.tianshu.server.ScanObservation;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import com.wind.tianshu.support.BeforeCommitH2Driver;
 import com.wind.tianshu.support.SharedH2DataSourceProvider;
@@ -51,6 +52,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -76,6 +78,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -275,6 +278,256 @@ class SharedServerApplicationTests {
                 }
             }
         }
+    }
+
+    /**
+     * 两节点共用库的TCP链路断开后，新的受理和领取明确不可用，原READY事实保持；
+     * 保留keeper并恢复同地址后，原正文及声明身份可重试且仅产生一份完整事实。
+     */
+    @Test
+    void testSharedDatabaseOutageRejectsNewWorkAndReplaysAfterReconnect() throws Exception {
+        JobKey triggerKey = new JobKey(KEY.application(), "outage-trigger");
+        String workerId = UUID.randomUUID().toString();
+        Map<String, String> headers = Map.of("X-Wind-Application", KEY.application(), "X-Wind-Worker", workerId);
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
+            initialize(database, true);
+            try (JdbcSchedulerStore local = database.openLocalStore();
+                 Child first = child(database, "serve", Map.of(), true);
+                 Child second = child(database, "serve", Map.of(), true);
+                 Connection connectedBeforeOutage = DriverManager.getConnection(database.url(), database.username, database.password)) {
+                int firstPort = first.startedPort();
+                int secondPort = second.startedPort();
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                local.declareHandler(KEY.application(), "scan", CAPABILITY);
+                local.declareHandler(KEY.application(), "trigger-only", CAPABILITY);
+                var readyDefinition = local.createJob(KEY, new JobSpec("scan", "ready-input", POLICY,
+                        new Sharding(2, Map.of()), null), JobDefinitionState.ENABLED);
+                var triggerDefinition = local.createJob(triggerKey, new JobSpec("trigger-only", "default-input", POLICY,
+                        new Sharding(1, Map.of()), null), JobDefinitionState.ENABLED);
+                JobRun readyRun = local.acceptShardRun(KEY, readyDefinition.version(), "before-outage", Instant.EPOCH, null);
+                List<JobWorkItem> readyShards = local.queryWorkItems(readyRun.runId(), null, 10);
+                assertEquals(2, readyShards.size());
+                assertClaimUnchanged(database, local, readyRun, readyShards);
+                byte[] triggerBody = MAPPER.writeValueAsBytes(MAPPER.createObjectNode().put("requestId", "outage-trigger-request")
+                        .put("parameters", "outage-input"));
+                String triggerPath = "/management/v1/applications/" + triggerKey.application() + "/jobs/" + triggerKey.name() + "/runs";
+                var claim = MAPPER.createObjectNode().put("version", 2).put("requestId", "outage-claim-request").put("capacity", 2);
+                claim.set("handlerCapabilities", MAPPER.valueToTree(Map.of("scan", CAPABILITY)));
+                byte[] claimBody = MAPPER.writeValueAsBytes(claim);
+                assertTcpConnected(connectedBeforeOutage);
+                String originalUrl = database.url();
+                database.disconnectTcp();
+                assertTcpDisconnected(database, connectedBeforeOutage);
+
+                for (int port : List.of(firstPort, secondPort)) {
+                    assertUnavailable(http.send(post(port, triggerPath, triggerBody, Map.of()), HttpResponse.BodyHandlers.ofByteArray()));
+                    assertUnavailable(http.send(post(port, "/worker/v2/claims", claimBody, headers), HttpResponse.BodyHandlers.ofByteArray()));
+                    await(() -> get(http, port, "/health/ready").statusCode() == 503);
+                    assertEquals(200, get(http, port, "/health/live").statusCode());
+                }
+                assertEquals(readyDefinition, local.findJob(KEY));
+                assertEquals(triggerDefinition, local.findJob(triggerKey));
+                assertEquals(List.of(), local.queryRuns(triggerKey, null, 10));
+                assertClaimUnchanged(database, local, readyRun, readyShards);
+                assertEquals(1, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_run", Integer.class));
+                assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_work", Integer.class));
+                assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_request", Integer.class));
+
+                database.reconnectTcp();
+                assertEquals(originalUrl, database.url(), "恢复必须沿原地址及同一keeper保留的库，不能重新初始化");
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                var accepted = http.send(post(secondPort, triggerPath, triggerBody, Map.of()), HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(202, accepted.statusCode(), new String(accepted.body(), StandardCharsets.UTF_8));
+                JsonNode acceptedRun = MAPPER.readTree(accepted.body()).required("result");
+                assertEquals("outage-input", acceptedRun.required("parameters").asString());
+                var triggerReplay = http.send(post(firstPort, triggerPath, triggerBody, Map.of()), HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(202, triggerReplay.statusCode());
+                assertEquals(acceptedRun, MAPPER.readTree(triggerReplay.body()).required("result"));
+                assertEquals(1, local.queryRuns(triggerKey, null, 10).size());
+                assertEquals(1, local.queryWorkItems(acceptedRun.required("runId").asString(), null, 10).size());
+
+                var granted = http.send(post(secondPort, "/worker/v2/claims", claimBody, headers), HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(200, granted.statusCode(), new String(granted.body(), StandardCharsets.UTF_8));
+                JsonNode assignments = MAPPER.readTree(granted.body()).required("result");
+                assertEquals(2, assignments.size());
+                Set<String> grantedShards = new HashSet<>();
+                for (JsonNode assignment : assignments) {
+                    JsonNode context = assignment.required("context");
+                    assertEquals(readyRun.runId(), context.required("runId").asString());
+                    String shardId = context.required("shardRunId").asString();
+                    grantedShards.add(shardId);
+                    assertEquals(1, context.required("attemptNumber").asInt());
+                    assertEquals("ready-input", assignment.required("parameters").asString());
+                    var shard = local.findWorkItem(shardId);
+                    assertEquals(JobWorkItemState.CLAIMED, shard.state());
+                    var attempts = local.queryAttempts(shardId, 0, 10);
+                    assertEquals(1, attempts.size());
+                    assertEquals(ExecutionAttemptState.GRANTED, attempts.getFirst().state());
+                    assertEquals(context.required("attemptId").asString(), shard.currentAttemptId());
+                    assertEquals(attempts.getFirst().attemptId(), shard.currentAttemptId());
+                }
+                assertEquals(readyShards.stream().map(JobWorkItem::workItemId).collect(Collectors.toSet()), grantedShards);
+                var claimReplay = http.send(post(firstPort, "/worker/v2/claims", claimBody, headers), HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(200, claimReplay.statusCode());
+                JsonNode replayAssignments = MAPPER.readTree(claimReplay.body()).required("result");
+                assertEquals(assignments.size(), replayAssignments.size());
+                for (int index = 0; index < assignments.size(); index++) {
+                    for (String field : List.of("context", "handlerKey", "parameters", "leaseExpiresAt", "deadlineAt", "handlerCapability")) {
+                        assertEquals(assignments.get(index).required(field), replayAssignments.get(index).required(field), field);
+                    }
+                }
+                assertEquals(readyRun, local.findRun(readyRun.runId()));
+                assertEquals(2, database.business.queryForObject("SELECT COUNT(*) FROM t_tianshu_attempt", Integer.class));
+                assertEquals(1, receiptCount(database, "claim"));
+                assertEquals(2, receiptCount(database, "trigger"));
+                assertEquals(2, receiptCount(database, "shard_trigger"));
+                assertTrue(first.process.isAlive());
+                assertTrue(second.process.isAlive());
+            }
+        }
+    }
+
+    /**
+     * 真实Worker完成周期后先退出，隔离租约/在途业务；断链期间旧完成历史保持，
+     * 恢复原库原地址后无需重启Server，扫描继续产生新周期并交由Worker完成。
+     */
+    @Test
+    void testSharedDatabaseReconnectResumesCronAndPreservesCompletedHistory() throws Exception {
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
+            initialize(database, true);
+            database.business.execute("CREATE TABLE business_invocation(attempt_id VARCHAR(256), run_id VARCHAR(256))");
+            try (JdbcSchedulerStore local = database.openLocalStore();
+                 Child first = child(database, "serve", Map.of(), true);
+                 Child second = child(database, "serve", Map.of(), true);
+                 Connection connectedBeforeOutage = DriverManager.getConnection(database.url(), database.username, database.password)) {
+                int firstPort = first.startedPort();
+                int secondPort = second.startedPort();
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                local.declareHandler(KEY.application(), "scan", CAPABILITY);
+                local.createJob(KEY, new JobSpec("scan", "cron-input", POLICY, new Sharding(1, Map.of()),
+                        new JobSchedule("* * * * * *", "UTC", MisfirePolicy.FIRE_ONCE)), JobDefinitionState.ENABLED);
+                JobRun completed = completeScheduledRun(database, local, firstPort, Set.of());
+                var completedShards = local.queryWorkItems(completed.runId(), null, 10);
+                var completedAttempts = local.queryAttempts(completedShards.getFirst().workItemId(), 0, 10);
+                assertSingleBusinessCompletion(database, local, completed.runId());
+                assertTcpConnected(connectedBeforeOutage);
+                String originalUrl = database.url();
+                database.disconnectTcp();
+                assertTcpDisconnected(database, connectedBeforeOutage);
+                List<JobRun> runsDuringOutage = local.queryRuns(KEY, null, 100);
+                int callsDuringOutage = database.business.queryForObject("SELECT COUNT(*) FROM business_invocation", Integer.class);
+                for (int port : List.of(firstPort, secondPort)) {
+                    await(() -> get(http, port, "/health/ready").statusCode() == 503);
+                    assertEquals(200, get(http, port, "/health/live").statusCode());
+                }
+                ScanObservation firstFailed = awaitSchedulingScan(http, firstPort, ScanObservation.State.FAILED, Instant.MIN);
+                ScanObservation secondFailed = awaitSchedulingScan(http, secondPort, ScanObservation.State.FAILED, Instant.MIN);
+                assertNotNull(firstFailed.failure());
+                assertNotNull(secondFailed.failure());
+                assertEquals("UNAVAILABLE", firstFailed.failure().code());
+                assertEquals("UNAVAILABLE", secondFailed.failure().code());
+                assertEquals(runsDuringOutage, local.queryRuns(KEY, null, 100), "断链期间扫描不得产生虚构运行");
+                assertEquals(callsDuringOutage, database.business.queryForObject("SELECT COUNT(*) FROM business_invocation", Integer.class));
+                assertEquals(completed, local.findRun(completed.runId()));
+                assertEquals(completedShards, local.queryWorkItems(completed.runId(), null, 10));
+                assertEquals(completedAttempts, local.queryAttempts(completedShards.getFirst().workItemId(), 0, 10));
+
+                database.reconnectTcp();
+                assertEquals(originalUrl, database.url());
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                ScanObservation firstRecovered = awaitSchedulingScan(http, firstPort, ScanObservation.State.SUCCEEDED, firstFailed.finishedAt());
+                ScanObservation secondRecovered = awaitSchedulingScan(http, secondPort, ScanObservation.State.SUCCEEDED, secondFailed.finishedAt());
+                assertEquals(firstRecovered.finishedAt(), firstRecovered.lastSucceededAt());
+                assertEquals(secondRecovered.finishedAt(), secondRecovered.lastSucceededAt());
+                Set<String> knownRuns = runsDuringOutage.stream().map(JobRun::runId).collect(Collectors.toSet());
+                JobRun recovered = completeScheduledRun(database, local, secondPort, knownRuns);
+                assertFalse(knownRuns.contains(recovered.runId()), "必须是恢复后扫描新产生的周期");
+                assertEquals(completed, local.findRun(completed.runId()));
+                assertEquals(completedShards, local.queryWorkItems(completed.runId(), null, 10));
+                assertEquals(completedAttempts, local.queryAttempts(completedShards.getFirst().workItemId(), 0, 10));
+                assertSingleBusinessCompletion(database, local, completed.runId());
+                assertSingleBusinessCompletion(database, local, recovered.runId());
+                assertTrue(first.process.isAlive());
+                assertTrue(second.process.isAlive());
+            }
+        }
+    }
+
+    private static ScanObservation awaitSchedulingScan(HttpClient http, int port, ScanObservation.State state, Instant after) throws Exception {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (true) {
+            HttpResponse<String> response = get(http, port, "/management/v1/server/scans");
+            assertEquals(200, response.statusCode(), response.body());
+            JsonNode snapshot = MAPPER.readTree(response.body()).required("result").required("scheduling");
+            ScanObservation observation = MAPPER.treeToValue(snapshot, ScanObservation.class);
+            assertEquals(ScanObservation.Kind.SCHEDULING, observation.kind());
+            if (observation.state() == state) {
+                assertNotNull(observation.startedAt());
+                assertNotNull(observation.finishedAt());
+                assertFalse(observation.finishedAt().isBefore(observation.startedAt()));
+                if (observation.startedAt().isAfter(after)) {
+                    return observation;
+                }
+            }
+            assertTrue(System.nanoTime() < deadline, "节点扫描未收敛到 " + state + ": " + snapshot);
+            TimeUnit.MILLISECONDS.sleep(20);
+        }
+    }
+
+    private static JobRun completeScheduledRun(SharedDatabase database, JdbcSchedulerStore local, int port, Set<String> excludedRuns) throws Exception {
+        try (HttpSchedulerClient client = new HttpSchedulerClient(URI.create("http://127.0.0.1:" + port + "/worker/v2/"),
+                KEY.application(), Duration.ofSeconds(3))) {
+            HandlerBinding<String> binding = new HandlerBinding<>("scan", CAPABILITY, value -> value,
+                    (value, execution) -> {
+                        assertEquals("cron-input", value);
+                        String attemptId = execution.context().attemptId();
+                        String runId = execution.context().runId();
+                        database.business.update("INSERT INTO business_invocation(attempt_id,run_id) VALUES(?,?)", attemptId, runId);
+                        database.business.update("INSERT INTO business_result(attempt_id,run_id) VALUES(?,?)", attemptId, runId);
+                    });
+            WindJobWorker worker = new WindJobWorker(client, KEY.application(), client.workerId(), List.of(binding),
+                    1, Duration.ofMillis(25), Duration.ofSeconds(2), Duration.ofMillis(50));
+            try {
+                worker.start();
+                await(() -> local.queryRuns(KEY, null, 100).stream()
+                        .anyMatch(run -> !excludedRuns.contains(run.runId()) && run.state() == JobRunState.SUCCEEDED));
+                return local.queryRuns(KEY, null, 100).stream()
+                        .filter(run -> !excludedRuns.contains(run.runId()) && run.state() == JobRunState.SUCCEEDED)
+                        .findFirst().orElseThrow();
+            } finally {
+                worker.shutdown(Duration.ofSeconds(2));
+                assertTrue(worker.awaitTermination(WAIT), "建立断链或释放Client前必须确认业务和Worker资源退出");
+            }
+        }
+    }
+
+    private static void assertUnavailable(HttpResponse<byte[]> response) throws IOException {
+        assertEquals(503, response.statusCode(), new String(response.body(), StandardCharsets.UTF_8));
+        JsonNode body = MAPPER.readTree(response.body());
+        assertEquals("UNAVAILABLE", body.required("error").asString());
+        assertFalse(body.has("result"), "存储不可用不得伪报空列表或受理成功");
+    }
+
+    private static void assertTcpConnected(Connection connection) throws SQLException {
+        try (var statement = connection.createStatement(); var result = statement.executeQuery("SELECT 1")) {
+            assertTrue(result.next());
+            assertEquals(1, result.getInt(1));
+        }
+    }
+
+    private static void assertTcpDisconnected(SharedDatabase database, Connection priorConnection) throws Exception {
+        assertThrows(SQLException.class, () -> assertTcpConnected(priorConnection), "既有TCP会话必须失效");
+        assertThrows(SQLException.class, () -> {
+            try (Connection fresh = DriverManager.getConnection(database.url(), database.username, database.password)) {
+                assertTcpConnected(fresh);
+            }
+        }, "断链期间不能通过新连接绕过故障");
+        await(() -> database.business.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE CLIENT_ADDR IS NOT NULL",
+                Integer.class) == 0);
     }
 
     private static Map<String, String> commitGateOptions(Path gate, String operation) {
@@ -829,7 +1082,8 @@ class SharedServerApplicationTests {
         private final String username;
         private final String password;
         private final Connection keeper;
-        private final Server tcp;
+        private Server tcp;
+        private final int tcpPort;
         private final JdbcTemplate business;
 
         private SharedDatabase(boolean mysqlMode) throws Exception {
@@ -846,6 +1100,7 @@ class SharedServerApplicationTests {
                 business = new JdbcTemplate(new DriverManagerDataSource(localUrl, username, password));
                 business.execute("CREATE TABLE business_result(attempt_id VARCHAR(256) PRIMARY KEY,run_id VARCHAR(256) NOT NULL)");
                 tcp = Server.createTcpServer("-tcpPort", "0", "-tcpDaemon", "-ifExists").start();
+                tcpPort = tcp.getPort();
             } catch (Exception | Error failure) {
                 keeper.close();
                 throw failure;
@@ -853,12 +1108,25 @@ class SharedServerApplicationTests {
         }
 
         private String url() {
-            return "jdbc:h2:tcp://127.0.0.1:" + tcp.getPort() + "/mem:" + name + options;
+            return "jdbc:h2:tcp://127.0.0.1:" + tcpPort + "/mem:" + name + options;
         }
 
         private JdbcSchedulerStore openStore() {
             return JdbcSchedulerStore.open(new DriverManagerDataSource(url(), username, password), MAPPER,
                     new SpringCronScheduleCalculator());
+        }
+
+        private JdbcSchedulerStore openLocalStore() {
+            return JdbcSchedulerStore.open(new DriverManagerDataSource("jdbc:h2:mem:" + name + options, username, password), MAPPER,
+                    new SpringCronScheduleCalculator());
+        }
+
+        private void disconnectTcp() {
+            tcp.stop();
+        }
+
+        private void reconnectTcp() throws SQLException {
+            tcp = Server.createTcpServer("-tcpPort", Integer.toString(tcpPort), "-tcpDaemon", "-ifExists").start();
         }
 
         private int schedulerTables() {
