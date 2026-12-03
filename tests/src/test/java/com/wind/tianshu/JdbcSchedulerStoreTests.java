@@ -478,6 +478,99 @@ class JdbcSchedulerStoreTests {
         }
     }
 
+    /** AFTER_FAILURE仍有尝试预算时，ACTIVE租约过期属于未知，不能被当成已确认失败自动重试。 */
+    @Test
+    void testAfterFailureExpiryKeepsUnknownWithRemainingBudget() throws Exception {
+        ExecutionPolicy policy = new ExecutionPolicy(2, RecoveryMode.AFTER_FAILURE, Duration.ZERO, Duration.ofMinutes(1), null);
+        verifyExpiredExecutionDoesNotRecover(policy, Duration.ofSeconds(2));
+    }
+
+    /** 允许未知恢复但唯一一次预算已消耗时，过期收尾为UNKNOWN，另一Store不能再生成Attempt2。 */
+    @Test
+    void testExpiredExecutionKeepsUnknownAfterAttemptBudgetExhausted() throws Exception {
+        ExecutionPolicy policy = new ExecutionPolicy(1, RecoveryMode.INCLUDING_UNCONFIRMED, Duration.ZERO, Duration.ofMinutes(1), null);
+        verifyExpiredExecutionDoesNotRecover(policy, Duration.ofSeconds(2));
+    }
+
+    /** 预算尚有余额但整轮截止已到，较长的尝试期限与请求租约不能越过原Run期限恢复执行。 */
+    @Test
+    void testExpiredExecutionKeepsUnknownAfterRunDeadline() throws Exception {
+        ExecutionPolicy policy = new ExecutionPolicy(2, RecoveryMode.INCLUDING_UNCONFIRMED, Duration.ZERO,
+                Duration.ofMinutes(1), Duration.ofSeconds(3));
+        verifyExpiredExecutionDoesNotRecover(policy, LEASE);
+    }
+
+    private static void verifyExpiredExecutionDoesNotRecover(ExecutionPolicy policy, Duration lease) throws Exception {
+        HandlerCapability capability = new HandlerCapability("expiry-boundary-v1", policy.recoveryMode());
+        Map<String, HandlerCapability> capabilities = Map.of("scan", capability);
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            first.declareHandler(KEY.application(), "scan", capability);
+            var definition = first.createJob(KEY, new JobSpec("scan", "original-input", policy, new Sharding(1, Map.of()), null),
+                    JobDefinitionState.ENABLED);
+            var run = first.acceptShardRun(KEY, definition.version(), "expiry-boundary", Instant.EPOCH, null);
+            var request = new ClaimWorkRequest(KEY.application(), "original-worker", "original-claim", capabilities, 1, true);
+            var assignment = first.claimShards(request, lease).getFirst();
+            String attemptId = assignment.context().attemptId();
+            String shardId = assignment.context().shardRunId();
+            first.startAttempt(attemptId, "original-worker", "original-start");
+            var active = second.findAttempt(attemptId);
+            assertEquals(ExecutionAttemptState.ACTIVE, active.state());
+            assertEquals(1, active.attemptNumber());
+            assertEquals(JobWorkItemState.CLAIMED, second.findWorkItem(shardId).state());
+            assertEquals(policy, second.findRun(run.runId()).executionPolicy());
+            if (policy.runTimeout() == null) {
+                assertEquals(active.claimedAt().plus(policy.attemptTimeout()), active.deadlineAt());
+                assertTrue(active.deadlineAt().isAfter(active.leaseExpiresAt()), "租约到期时固定执行期限仍有余量");
+            } else {
+                Instant runDeadline = run.acceptedAt().plus(policy.runTimeout());
+                assertEquals(runDeadline, active.deadlineAt());
+                assertEquals(runDeadline, active.leaseExpiresAt(), "实际授权必须被整轮期限裁剪");
+                assertTrue(active.claimedAt().plus(lease).isAfter(runDeadline), "请求租约原本足够长，不能把本例归因于短租约");
+                assertTrue(active.claimedAt().plus(policy.attemptTimeout()).isAfter(runDeadline));
+            }
+
+            await(() -> !database.now().isBefore(active.leaseExpiresAt()));
+            if (policy.runTimeout() == null) {
+                assertTrue(database.now().isBefore(active.deadlineAt()), "租约边界用例不得等到固定执行期限耗尽");
+            }
+            assertTrue(second.expireAttempt(attemptId, "original-worker"));
+            var expired = first.findAttempt(attemptId);
+            assertEquals(ExecutionAttemptState.EXPIRED, expired.state());
+            assertEquals(active.claimedAt(), expired.claimedAt());
+            assertEquals(active.leaseExpiresAt(), expired.leaseExpiresAt());
+            assertEquals(active.deadlineAt(), expired.deadlineAt());
+            assertNotNull(expired.finishedAt());
+            assertFalse(expired.finishedAt().isBefore(active.leaseExpiresAt()));
+            var unknown = first.findWorkItem(shardId);
+            assertEquals(JobWorkItemState.UNKNOWN, unknown.state());
+            assertTrue(unknown.unresolvedExecution());
+            assertNull(unknown.currentAttemptId());
+            assertEquals(run.runId(), unknown.runId());
+            assertEquals("original-input", unknown.parameters());
+            assertTrue(second.closeRun(run.runId(), second.findRun(run.runId()).version()));
+            var closed = first.findRun(run.runId());
+            assertEquals(JobRunState.UNKNOWN, closed.state());
+            assertEquals(run.executionPolicy(), closed.executionPolicy());
+            assertEquals(run.parameters(), closed.parameters());
+
+            var recovery = new ClaimWorkRequest(KEY.application(), "recovery-worker", "recovery-claim", capabilities, 1, true);
+            assertTrue(second.claimShards(recovery, LEASE).isEmpty());
+            assertTrue(first.claimShards(recovery, LEASE).isEmpty());
+            assertError(SchedulerError.EXECUTION_EXPIRED, () -> second.renew(attemptId, "original-worker", LEASE));
+            assertError(SchedulerError.EXECUTION_EXPIRED, () -> second.reportAttempt(
+                    new ReportExecutionRequest(attemptId, "original-worker", ExecutionOutcome.SUCCEEDED, "迟到成功")));
+            assertFalse(first.expireAttempt(attemptId, "original-worker"));
+            assertTrue(first.closeRun(run.runId(), closed.version()));
+            assertEquals(closed, second.findRun(run.runId()));
+            assertEquals(unknown, second.findWorkItem(shardId));
+            assertEquals(List.of(expired), second.queryAttempts(shardId, 0, 10));
+            assertEquals(1, database.count("t_tianshu_attempt"));
+            assertEquals(1, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='claim'", Integer.class));
+            assertEquals(0, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='report'", Integer.class));
+        }
+    }
+
     /** UNKNOWN核实、风险解除和重跑跨Store保留审计，当前新配置不能替换历史重跑的原输入与片范围。 */
     @Test
     void testResolutionAndHistoricalRerunKeepOriginalFactsAcrossStores() throws Exception {
