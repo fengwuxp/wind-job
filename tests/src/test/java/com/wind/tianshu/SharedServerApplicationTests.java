@@ -11,10 +11,13 @@ import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.MisfirePolicy;
 import com.wind.tianshu.enums.RecoveryMode;
+import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.jdbc.JdbcSchedulerStore;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobSchedule;
@@ -23,6 +26,9 @@ import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.server.ScanObservation;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
+import com.wind.tianshu.spi.enums.ExecutionOutcome;
+import com.wind.tianshu.spi.model.ClaimWorkRequest;
+import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import com.wind.tianshu.support.BeforeCommitH2Driver;
 import com.wind.tianshu.support.SharedH2DataSourceProvider;
 import org.h2.tools.Server;
@@ -55,6 +61,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -454,6 +461,206 @@ class SharedServerApplicationTests {
                 assertTrue(first.process.isAlive());
                 assertTrue(second.process.isAlive());
             }
+        }
+    }
+
+    /**
+     * NONE运行的业务已产生效果但尚未退出，断链超过真实租约后必须保留UNKNOWN；
+     * 新Worker不得自动重做该轮，旧授权也不能靠迟到成功回报复活。
+     */
+    @Test
+    @Timeout(120)
+    void testExpiredActiveExecutionWithoutRecoveryKeepsUnknownAndRejectsOldAuthority() throws Exception {
+        verifyExpiredActiveExecution(RecoveryMode.NONE);
+    }
+
+    /**
+     * 明确允许未知重叠且预算、整轮期限仍足够时，新Worker沿原Run/片恢复；
+     * 旧业务仍未退出，旧EXPIRED和风险事实必须保留，业务条件更新避免重复效果。
+     */
+    @Test
+    @Timeout(120)
+    void testExpiredActiveExecutionRecoversSameShardAndPreservesOldRisk() throws Exception {
+        verifyExpiredActiveExecution(RecoveryMode.INCLUDING_UNCONFIRMED);
+    }
+
+    private void verifyExpiredActiveExecution(RecoveryMode recoveryMode) throws Exception {
+        HandlerCapability capability = new HandlerCapability("lease-recovery-v1", recoveryMode);
+        ExecutionPolicy policy = new ExecutionPolicy(2, recoveryMode, Duration.ZERO, Duration.ofMinutes(2), Duration.ofMinutes(3));
+        String businessDate = "2026-12-03";
+        CountDownLatch releaseOldHandler = new CountDownLatch(1);
+        CountDownLatch oldHandlerExited = new CountDownLatch(1);
+        CompletableFuture<JobContext> oldStarted = new CompletableFuture<>();
+        CompletableFuture<JobContext> recoveredStarted = new CompletableFuture<>();
+        try (SharedDatabase database = new SharedDatabase(true); HttpClient http = HttpClient.newHttpClient()) {
+            initialize(database, true);
+            database.business.execute("CREATE TABLE business_invocation(attempt_id VARCHAR(256),run_id VARCHAR(256),business_key VARCHAR(256))");
+            database.business.execute("CREATE TABLE business_effect(business_key VARCHAR(256) PRIMARY KEY,effect_count INT NOT NULL,attempt_id VARCHAR(256))");
+            database.business.update("INSERT INTO business_effect(business_key,effect_count) VALUES(?,0)", businessDate + ":0");
+            try (JdbcSchedulerStore local = database.openLocalStore();
+                 Child first = child(database, "serve", Map.of(), true);
+                 Child second = child(database, "serve", Map.of(), true);
+                 Connection connectedBeforeOutage = DriverManager.getConnection(database.url(), database.username, database.password)) {
+                int firstPort = first.startedPort();
+                int secondPort = second.startedPort();
+                await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                try (HttpSchedulerClient oldClient = new HttpSchedulerClient(URI.create("http://127.0.0.1:" + firstPort + "/worker/v2/"),
+                        KEY.application(), Duration.ofSeconds(3));
+                     HttpSchedulerClient peerClient = new HttpSchedulerClient(URI.create("http://127.0.0.1:" + secondPort + "/worker/v2/"),
+                             KEY.application(), Duration.ofSeconds(3))) {
+                    HandlerBinding<String> oldBinding = new HandlerBinding<>("scan", capability, value -> value, (value, execution) -> {
+                        try {
+                            assertEquals(businessDate, value);
+                            assertEquals(1, applyLeaseBusinessEffect(database, value, execution.context()));
+                            oldStarted.complete(execution.context());
+                            assertTrue(releaseOldHandler.await(90, TimeUnit.SECONDS), "旧Handler等待释放超时");
+                        } finally {
+                            oldHandlerExited.countDown();
+                        }
+                    });
+                    HandlerBinding<String> peerBinding = new HandlerBinding<>("scan", capability, value -> value, (value, execution) -> {
+                        assertEquals(businessDate, value);
+                        assertEquals(0, applyLeaseBusinessEffect(database, value, execution.context()), "恢复执行由业务唯一键复用既有处理效果");
+                        recoveredStarted.complete(execution.context());
+                    });
+                    WindJobWorker oldWorker = new WindJobWorker(oldClient, KEY.application(), oldClient.workerId(), List.of(oldBinding),
+                            1, Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(50));
+                    WindJobWorker peerWorker = new WindJobWorker(peerClient, KEY.application(), peerClient.workerId(), List.of(peerBinding),
+                            1, Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(50));
+                    try {
+                        oldWorker.start();
+                        var definition = local.createJob(KEY, new JobSpec("scan", businessDate, policy, new Sharding(1, Map.of()), null),
+                                JobDefinitionState.ENABLED);
+                        JobRun run = local.acceptShardRun(KEY, definition.version(), "lease-outage-run", Instant.EPOCH, null);
+                        JobContext original = oldStarted.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+                        assertEquals(run.runId(), original.runId());
+                        assertEquals(1, original.attemptNumber());
+                        assertEquals(ExecutionAttemptState.ACTIVE, local.findAttempt(original.attemptId()).state());
+                        assertTcpConnected(connectedBeforeOutage);
+                        String originalUrl = database.url();
+                        database.disconnectTcp();
+                        assertTcpDisconnected(database, connectedBeforeOutage);
+                        ExecutionAttempt frozen = local.findAttempt(original.attemptId());
+                        JobWorkItem frozenShard = local.findWorkItem(original.shardRunId());
+                        assertEquals(ExecutionAttemptState.ACTIVE, frozen.state());
+                        assertEquals(JobWorkItemState.CLAIMED, frozenShard.state());
+                        assertTrue(frozen.deadlineAt().isAfter(frozen.leaseExpiresAt()), "本例只跨租约，不耗尽固定执行期限");
+                        awaitDatabaseAfter(database, frozen.leaseExpiresAt());
+                        assertEquals(frozen, local.findAttempt(original.attemptId()), "断链期间没有Server能提前改写过期事实");
+                        assertEquals(frozenShard, local.findWorkItem(original.shardRunId()));
+                        assertEquals(1L, oldHandlerExited.getCount(), "租约过期不能证明业务已退出");
+
+                        database.reconnectTcp();
+                        assertEquals(originalUrl, database.url());
+                        await(() -> get(http, firstPort, "/health/ready").statusCode() == 200);
+                        await(() -> get(http, secondPort, "/health/ready").statusCode() == 200);
+                        await(() -> local.findAttempt(original.attemptId()).state() == ExecutionAttemptState.EXPIRED);
+                        ExecutionAttempt expired = local.findAttempt(original.attemptId());
+                        assertEquals(frozen.leaseExpiresAt(), expired.leaseExpiresAt());
+                        assertEquals(frozen.deadlineAt(), expired.deadlineAt());
+                        assertNotNull(expired.finishedAt());
+                        assertFalse(expired.finishedAt().isBefore(expired.leaseExpiresAt()));
+                        assertTrue(local.findWorkItem(original.shardRunId()).unresolvedExecution());
+                        assertEquals(1L, oldHandlerExited.getCount());
+                        assertExpiredAuthority(oldClient, expired);
+                        peerWorker.start();
+
+                        int expectedCalls;
+                        if (recoveryMode == RecoveryMode.NONE) {
+                            await(() -> local.findRun(run.runId()).state() == JobRunState.UNKNOWN);
+                            assertEquals(JobWorkItemState.UNKNOWN, local.findWorkItem(original.shardRunId()).state());
+                            assertTrue(peerClient.claimShards(new ClaimWorkRequest(KEY.application(), peerClient.workerId(),
+                                    "observe-no-recovery", Map.of("scan", capability), 1, true)).isEmpty());
+                            assertFalse(recoveredStarted.isDone(), "NONE不得调用恢复Handler");
+                            assertEquals(List.of(expired), local.queryAttempts(original.shardRunId(), 0, 10));
+                            expectedCalls = 1;
+                        } else {
+                            JobContext recovered = recoveredStarted.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+                            assertEquals(original.jobKey(), recovered.jobKey());
+                            assertEquals(original.runId(), recovered.runId());
+                            assertEquals(original.shardRunId(), recovered.shardRunId());
+                            assertEquals(original.shardIndex(), recovered.shardIndex());
+                            assertEquals(original.shardCount(), recovered.shardCount());
+                            assertEquals(original.scheduledAt(), recovered.scheduledAt());
+                            assertNotEquals(original.attemptId(), recovered.attemptId());
+                            assertEquals(2, recovered.attemptNumber());
+                            await(() -> local.findRun(run.runId()).state() == JobRunState.SUCCEEDED);
+                            var attempts = local.queryAttempts(original.shardRunId(), 0, 10);
+                            assertEquals(2, attempts.size());
+                            assertEquals(expired, attempts.getFirst());
+                            assertEquals(recovered.attemptId(), attempts.getLast().attemptId());
+                            assertEquals(ExecutionAttemptState.SUCCEEDED, attempts.getLast().state());
+                            assertEquals(JobWorkItemState.SUCCEEDED, local.findWorkItem(original.shardRunId()).state());
+                            expectedCalls = 2;
+                        }
+                        JobRun settledRun = local.findRun(run.runId());
+                        JobWorkItem settledShard = local.findWorkItem(original.shardRunId());
+                        List<ExecutionAttempt> settledAttempts = local.queryAttempts(original.shardRunId(), 0, 10);
+                        assertTrue(settledShard.unresolvedExecution(), "新执行成功也不能解除旧执行风险");
+                        assertEquals(1L, oldHandlerExited.getCount(), "必须在旧Handler仍未退出时核对新事实");
+                        assertExpiredAuthority(oldClient, expired);
+                        assertLeaseBusinessEffect(database, original, businessDate, expectedCalls);
+
+                        releaseOldHandler.countDown();
+                        assertTrue(oldHandlerExited.await(WAIT.toSeconds(), TimeUnit.SECONDS));
+                        oldWorker.shutdown(Duration.ofSeconds(2));
+                        assertTrue(oldWorker.awaitTermination(WAIT));
+                        peerWorker.shutdown(Duration.ofSeconds(2));
+                        assertTrue(peerWorker.awaitTermination(WAIT));
+                        assertEquals(settledRun, local.findRun(run.runId()));
+                        assertEquals(settledShard, local.findWorkItem(original.shardRunId()));
+                        assertEquals(settledAttempts, local.queryAttempts(original.shardRunId(), 0, 10));
+                        assertLeaseBusinessEffect(database, original, businessDate, expectedCalls);
+                        assertTrue(first.process.isAlive());
+                        assertTrue(second.process.isAlive());
+                    } finally {
+                        releaseOldHandler.countDown();
+                        oldWorker.shutdown(Duration.ofSeconds(2));
+                        peerWorker.shutdown(Duration.ofSeconds(2));
+                        assertTrue(oldWorker.awaitTermination(WAIT), "旧Worker未实际退出");
+                        assertTrue(peerWorker.awaitTermination(WAIT), "恢复Worker未实际退出");
+                    }
+                }
+            }
+        }
+    }
+
+    private static int applyLeaseBusinessEffect(SharedDatabase database, String businessDate, JobContext context) {
+        String businessKey = businessDate + ":" + context.shardIndex();
+        database.business.update("INSERT INTO business_invocation(attempt_id,run_id,business_key) VALUES(?,?,?)",
+                context.attemptId(), context.runId(), businessKey);
+        return database.business.update("UPDATE business_effect SET effect_count=effect_count+1,attempt_id=? WHERE business_key=? AND effect_count=0",
+                context.attemptId(), businessKey);
+    }
+
+    private static void assertLeaseBusinessEffect(SharedDatabase database, JobContext original, String businessDate, int expectedCalls) {
+        String businessKey = businessDate + ":" + original.shardIndex();
+        assertEquals(expectedCalls, database.business.queryForObject("SELECT COUNT(*) FROM business_invocation WHERE run_id=? AND business_key=?",
+                Integer.class, original.runId(), businessKey));
+        assertEquals(1, database.business.queryForObject("SELECT effect_count FROM business_effect WHERE business_key=?", Integer.class, businessKey));
+        assertEquals(original.attemptId(), database.business.queryForObject("SELECT attempt_id FROM business_effect WHERE business_key=?", String.class, businessKey));
+    }
+
+    private static void assertExpiredAuthority(HttpSchedulerClient client, ExecutionAttempt expired) {
+        assertNotNull(expired.startRequestId(), "旧尝试必须实际获得过开始许可");
+        assertEquals(SchedulerError.EXECUTION_EXPIRED, assertThrows(SchedulerException.class,
+                () -> client.renew(expired.attemptId(), client.workerId())).getError());
+        assertEquals(SchedulerError.EXECUTION_EXPIRED, assertThrows(SchedulerException.class,
+                () -> client.startAttempt(expired.attemptId(), client.workerId(), expired.startRequestId())).getError());
+        assertEquals(SchedulerError.EXECUTION_EXPIRED, assertThrows(SchedulerException.class,
+                () -> client.report(new ReportExecutionRequest(expired.attemptId(), client.workerId(), ExecutionOutcome.SUCCEEDED, "迟到业务成功"))).getError());
+    }
+
+    private static void awaitDatabaseAfter(SharedDatabase database, Instant expiresAt) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos();
+        while (true) {
+            Instant now = database.business.queryForObject("SELECT CURRENT_TIMESTAMP(6)", (result, index) -> result.getObject(1, OffsetDateTime.class).toInstant());
+            if (now.isAfter(expiresAt)) {
+                return;
+            }
+            assertTrue(System.nanoTime() < deadline, "数据库时间尚未越过实际租约: " + expiresAt);
+            TimeUnit.MILLISECONDS.sleep(50);
         }
     }
 

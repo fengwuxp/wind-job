@@ -107,6 +107,8 @@ Worker 关闭时停止领取，仅向这些绑定请求协作退出。Handler �
 
 共享库断链恢复也由同一测试类验证：保留H2内存库及keeper，停止TCP接入，使旧连接和新建连接都失败；两Server的新受理/领取返回503，就绪下降而存活仍可响应。恢复同库同端口后，原请求跨节点重放、两节点扫描和新Cron周期继续。周期用例在断链前等待Worker退出，恢复后创建新Worker；在途租约及原Worker跨断链接续另行验证。
 
+在途租约过期已有两项集群用例：断开数据库接入并用原库时间等待实际租约过期后，NONE保留原轮UNKNOWN；INCLUDING_UNCONFIRMED在预算与整轮期限仍允许时，以同Run、同片的新Attempt继续。旧Handler刻意保持未退出，新尝试成功仍保留旧EXPIRED及未解除风险；旧身份的开始、续租和回报均被拒绝。样例通过业务键的原子条件更新防止重复效果，调度器不承诺外部副作用恰好一次。
+
 Java组合根可通过 `WindJobServerHost.start(sharedStore, bindAddress, httpThreads, shutdownTimeout)` 组装已提供的共享 `SchedulerStore`；每个节点应有自己的Store实例、连接池和线程资源。Host只拥有监听与扫描资源，启动失败和关闭均不关闭借入的Store。先等待Host实际退出，再由调用方关闭自己的Store/连接池；close超时不能提前释放。原 `start(options)` 仍管理内嵌库与日志资源。
 
 Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其他环境可使用负载均衡入口。重连不得重建Worker身份或更换未确认请求的ID，入口不能盲目重试非幂等写入。两节点测试代理只验证协议切换，不代表生产负载均衡摘流已验证。新借入Store入口不装配本地日志，日志查询/上传明确404；日志跨节点可用将另行接入共享归档或外部日志能力，不能以本地副本冒充日志HA。
