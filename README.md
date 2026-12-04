@@ -65,7 +65,7 @@ wind:
 | application | spring.application.name | 应用声明，不是认证身份 |
 | capacity | 4 | 本实例执行占用上限，1—128 |
 | request-timeout | 5s | 单次HTTP请求上限 |
-| poll-interval | 1s | 空闲领取间隔 |
+| poll-interval | 1s | 空载退避起始值；默认会逐步退避到约30s，不是任务启动延迟上限 |
 | renew-interval | 5s | 执行续租间隔 |
 | safety-margin | 1s | 本地授权安全余量，可为0 |
 | status-interval | 10s | 实例观察上报间隔 |
@@ -423,6 +423,59 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 宿主首次初始化使用 `EmbeddedSchedulerStore.create(dataDirectory, mapper, calculator)`，后续重启使用 `open(...)`；恢复缺库会拒绝启动。`calculator` 可由现有 `SpringCronScheduleCalculator` 提供，mapper 为 Jackson 3 `JsonMapper`。将结果作为 `SchedulerStore` 传入 `WindJobServer`；Client 无需调整。完整可编译的双 Worker 使用路径见 [EmbeddedSchedulerStoreTests](tests/src/test/java/com/wind/tianshu/EmbeddedSchedulerStoreTests.java)。停机时先停止接入与计划/恢复扫描，等待本地在途请求结束，再关闭 Store；关闭不删除数据。
 
 该实现独占目录，所有调用串行完成事务与同步后返回；结果不明时当前实例返回 UNAVAILABLE，宿主关闭后重新打开，以原请求身份核对。首版每次查询也经过同步边界，已有下述有界混合样本，尚无生产吞吐结论。数据目录必须专用且持久化，不允许分号或反斜杠路径；本轮仅本机文件系统验证，未完成 Windows、共享文件系统、真实 PVC、设备断电或版本升级验收；本机停机冷复制与隔离恢复证据见下文。不自动导入旧实验库或迁移已有数据。
+
+### 默认启动延迟与无 Worker 等待实测
+
+[DispatchLatencyProbe](tests/src/test/java/com/wind/tianshu/support/DispatchLatencyProbe.java)是显式main实验，不加入普通JUnit回归。使用正式共享JdbcSchedulerStore、H2内存、正式Host及真实HTTP Worker；容量／逻辑片数为1，轮询1s、续租5s、安全余量1s、实例观察10s、HTTP超时5s，时序采用Starter默认值。它先在无Worker时受理两个任务，核对2秒整轮期限任务由Host收尾为FAILED且没有Attempt，无期限任务仍OPEN／READY；再启动Worker完成该等待任务。
+
+随后保留同一Worker自然空闲，观察连续空领取中出现至少25秒的间隔，在该次空领取返回后立即手动触发，或创建每秒Cron计划。Cron首轮受理后暂停后续计划，只测这一轮。这个选择刻意靠近较不利的空闲轮询时点；没有修改退避、伪造empty或注入时钟，不能当作平均／p95、严格最坏界或生产SLO。
+
+2026-12-04本机JDK25样本，manual／cron各独立运行一次：
+
+| 观察项 | manual | cron |
+| --- | --- | --- |
+| Worker启动→已有任务进入Handler | 58ms | 45ms |
+| 选样时前次空领取结束→本次领取开始 | 30,109ms | 30,097ms |
+| 选样领取HTTP往返 | 2ms | 3ms |
+| 手动提交→受理HTTP返回 | 3ms | 不适用 |
+| 手动提交→进入Handler | 30,109ms | 不适用 |
+| Cron计划时刻→存储受理 | 不适用 | 845ms |
+| 存储受理→存储领取 | 30,102ms | 29,126ms |
+
+两模式均无领取异常，等待任务和测量任务各调用Handler一次、业务计数一次、单片单Attempt最终SUCCEEDED，超期未执行任务无Attempt，资源关闭后进程退出0。无Worker状态对照发生在无期限任务受理后约2.78／2.83秒，只证明本次有限观察；未设置runTimeout会继续等待的语义另由代码契约确认。单调时钟测本进程阶段耗时；计划、受理与领取差值使用同一H2数据库时钟，观测到受理的时刻晚于实际提交，不能混作精确排队时间。此样本表明当前空载退避可能使已受理任务等待几十秒；用户选择先测现状，尚未确定新的启动延迟目标，生产参数保持。
+
+复现前从根目录使用项目JDK25编译并运行相关用例（依赖需已缓存）：
+
+```sh
+mvn -o -B -ntp -pl tests -am test \
+  -Dtest=WindJobWorkerPollingTests,JdbcSchedulerStoreTests \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dmaven.test.skip=false -Dtest.ignore.failure=false -Dtests.fork.count=1
+```
+
+随后在IDE运行该main并分别传入manual、cron，或用本轮新生成报告的类路径串行执行（约3—4分钟，先设置JAVA_HOME为项目JDK）：
+
+```sh
+python3 - <<'PYCODE'
+import json, os, subprocess, sys, xml.etree.ElementTree as ET
+report = ET.parse('tests/target/surefire-reports/TEST-com.wind.tianshu.JdbcSchedulerStoreTests.xml')
+classpath = report.find("./properties/property[@name='java.class.path']").get('value')
+for mode in ('manual', 'cron'):
+    result = subprocess.run([os.path.join(os.environ['JAVA_HOME'], 'bin', 'java'), '-cp', classpath,
+                             'com.wind.tianshu.support.DispatchLatencyProbe', mode],
+                            text=True, capture_output=True, timeout=240)
+    print(result.stdout, end='')
+    print(result.stderr, end='', file=sys.stderr)
+    result.check_returncode()
+    events = [json.loads(line.removeprefix('TIANSHU_DISPATCH '))
+              for line in result.stdout.splitlines() if line.startswith('TIANSHU_DISPATCH ')]
+    assert not any(event['event'] == 'claim-failed' for event in events)
+    assert sum(event['event'] == 'verified' for event in events) == 1
+    assert events[-1]['event'] == 'closed' and events[-1]['resourcesExited']
+PYCODE
+```
+
+`verified`表示业务及历史核对通过；采纳为正常空载延迟样本还必须确认全程没有claim-failed，避免失败重试重置退避影响解释。实验不涉及生产MySQL、跨主机网络、并发负载或默认文件磁盘延迟，也不改变任务重试／恢复策略。
 
 ### 有界混合负载与历史占用
 
