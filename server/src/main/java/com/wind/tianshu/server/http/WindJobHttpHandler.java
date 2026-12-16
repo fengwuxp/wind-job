@@ -119,7 +119,7 @@ public final class WindJobHttpHandler implements HttpHandler {
                 }
                 Map<String, HandlerCapability> capabilities = handlerCapabilities(body.required("handlerCapabilities"));
                 // Store 的批次文本预算最坏六倍转义，加上至多 128 份固定字段仍小于 1 MiB。
-                yield scheduler.claimShards(new ClaimWorkRequest(application, workerId, text(body, "requestId"), capabilities, capacity, true));
+                yield scheduler.claimShards(ClaimWorkRequest.withStartPermit(application, workerId, text(body, "requestId"), capabilities, capacity));
             }
             case "starts" -> {
                 fields(body, "attemptId", "requestId");

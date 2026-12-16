@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,11 +47,11 @@ class WindJobWorkerPollingTests extends AbstractJdbcTests {
 
     private static final HandlerCapability CAPABILITY = new HandlerCapability("polling-v1", RecoveryMode.NONE);
 
-    /** 空领取逐步退避且有上限，避免多个空闲 Worker 固定频率撞击 Server。 */
+    /** 连续空领取始终按配置间隔检查，不累积额外退避，也不能退化为忙循环。 */
     @Test
-    void testEmptyClaimsUseBoundedIncreasingBackoff() throws Exception {
+    void testEmptyClaimsKeepConfiguredPollingInterval() throws Exception {
         List<Long> claims = new ArrayList<>();
-        CountDownLatch observed = new CountDownLatch(4);
+        CountDownLatch observed = new CountDownLatch(6);
         SchedulerClient client = new EmptyClient() {
             @Override
             public List<ShardExecutionAssignment> claimShards(ClaimWorkRequest request) {
@@ -64,10 +65,10 @@ class WindJobWorkerPollingTests extends AbstractJdbcTests {
         HandlerBinding<String> binding = new HandlerBinding<>("polling", CAPABILITY, value -> value,
                 (parameters, execution) -> { });
         WindJobWorker worker = new WindJobWorker(client, "billing", "worker", List.of(binding), 1,
-                Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(10));
+                Duration.ofMillis(100), Duration.ofSeconds(1), Duration.ofMillis(10));
         try {
             worker.start();
-            assertTrue(observed.await(5, TimeUnit.SECONDS));
+            assertTrue(observed.await(2, TimeUnit.SECONDS), "连续空领取不能把100ms检查周期累计为秒级等待");
         } finally {
             worker.shutdown(Duration.ofSeconds(1));
             assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
@@ -76,18 +77,113 @@ class WindJobWorkerPollingTests extends AbstractJdbcTests {
         synchronized (claims) {
             times = List.copyOf(claims);
         }
-        assertEquals(4, times.size());
-        long firstGap = times.get(1) - times.get(0);
-        long secondGap = times.get(2) - times.get(1);
-        long thirdGap = times.get(3) - times.get(2);
-        assertTrue(secondGap > firstGap + TimeUnit.MILLISECONDS.toNanos(5),
-                () -> "空领取应增加退避: first=" + firstGap + ", second=" + secondGap);
-        assertTrue(thirdGap > secondGap + TimeUnit.MILLISECONDS.toNanos(5),
-                () -> "空领取应继续增加退避: second=" + secondGap + ", third=" + thirdGap);
-        assertTrue(thirdGap < TimeUnit.SECONDS.toNanos(1), "退避必须有界，不能让空闲 Worker 长时间失去检查机会");
+        assertTrue(times.size() >= 6, "必须实际观察到连续空领取");
+        for (int index = 1; index < times.size(); index++) {
+            long gap = times.get(index) - times.get(index - 1);
+            assertTrue(gap >= TimeUnit.MILLISECONDS.toNanos(90), "空载请求不能绕过配置间隔形成忙循环: " + gap);
+        }
     }
 
-    /** 业务完成释放容量后立即补位，不等待空载退避周期。 */
+    /** 单片完成后立即检查剩余工作，空结果不应让同一次容量释放再次发起领取。 */
+    @Test
+    void testOneCompletionTriggersOnlyOneEmptyRefill() throws Exception {
+        WindJobServer server = new WindJobServer(store, clock, Duration.ofSeconds(10));
+        var run = server.triggerJob(createJob(server, "single-refill"), "first", null);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        CountDownLatch refilled = new CountDownLatch(1);
+        CountDownLatch repeated = new CountDownLatch(1);
+        SchedulerClient client = new DelegatingClient(server) {
+            @Override
+            public List<ShardExecutionAssignment> claimShards(ClaimWorkRequest request) {
+                var result = super.claimShards(request);
+                if (result.isEmpty()) {
+                    if (refilled.getCount() == 0) {
+                        repeated.countDown();
+                    }
+                    refilled.countDown();
+                }
+                return result;
+            }
+        };
+        HandlerBinding<String> binding = new HandlerBinding<>("polling", CAPABILITY, value -> value, (parameters, execution) -> {
+            started.countDown();
+            assertTrue(finish.await(5, TimeUnit.SECONDS));
+        });
+        WindJobWorker worker = new WindJobWorker(client, "billing", "worker", List.of(binding), 1,
+                Duration.ofSeconds(10), Duration.ofSeconds(1), Duration.ofMillis(10));
+        try {
+            worker.start();
+            assertTrue(started.await(3, TimeUnit.SECONDS));
+            finish.countDown();
+            assertTrue(refilled.await(2, TimeUnit.SECONDS), "完成后应立即补位");
+            assertEquals(JobRunState.SUCCEEDED, server.findRun(run.runId()).state());
+            assertFalse(repeated.await(300, TimeUnit.MILLISECONDS), "空领取后不应重复消费本次补位信号");
+        } finally {
+            finish.countDown();
+            worker.shutdown(Duration.ofSeconds(1));
+            assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
+        }
+    }
+
+    /** 另一次领取的空响应在途时释放容量，收到空响应后仍须及时领取刚受理的新任务。 */
+    @Test
+    void testCompletionDuringPendingClaimRefillsAfterEmptyResponse() throws Exception {
+        WindJobServer server = new WindJobServer(store, clock, Duration.ofSeconds(10));
+        JobKey key = createJob(server, "pending-refill");
+        var first = server.triggerJob(key, "first", null);
+        CountDownLatch emptyInFlight = new CountDownLatch(1);
+        CompletableFuture<Void> returnEmpty = new CompletableFuture<>();
+        CountDownLatch capacityReleased = new CountDownLatch(1);
+        CountDownLatch reported = new CountDownLatch(2);
+        AtomicInteger executions = new AtomicInteger();
+        SchedulerClient client = new DelegatingClient(server) {
+            @Override
+            public List<ShardExecutionAssignment> claimShards(ClaimWorkRequest request) {
+                var result = super.claimShards(request);
+                if (result.isEmpty() && emptyInFlight.getCount() > 0) {
+                    emptyInFlight.countDown();
+                    returnEmpty.orTimeout(8, TimeUnit.SECONDS).join();
+                }
+                return result;
+            }
+
+            @Override
+            public void report(ReportExecutionRequest request) {
+                super.report(request);
+                reported.countDown();
+            }
+
+            @Override
+            public void reportWorkerStatus(WorkerStatus status) {
+                if (reported.getCount() == 1 && status.occupiedCapacity() == 1) {
+                    capacityReleased.countDown();
+                }
+            }
+        };
+        HandlerBinding<String> binding = new HandlerBinding<>("polling", CAPABILITY, value -> value, (parameters, execution) -> {
+            executions.incrementAndGet();
+            assertTrue(emptyInFlight.await(3, TimeUnit.SECONDS));
+        });
+        WindJobWorker worker = new WindJobWorker(client, "billing", "worker", List.of(binding), 2,
+                Duration.ofSeconds(10), Duration.ofSeconds(1), Duration.ofMillis(10), Duration.ofMillis(25));
+        try {
+            worker.start();
+            assertTrue(capacityReleased.await(5, TimeUnit.SECONDS), "首轮结束后只应保留在途领取占用的容量");
+            assertEquals(JobRunState.SUCCEEDED, server.findRun(first.runId()).state());
+            var next = server.triggerJob(key, "second", null);
+            returnEmpty.complete(null);
+            assertTrue(reported.await(2, TimeUnit.SECONDS), "并发释放的容量应触发补位，无需等待下个轮询周期");
+            assertEquals(JobRunState.SUCCEEDED, server.findRun(next.runId()).state());
+            assertEquals(2, executions.get());
+        } finally {
+            returnEmpty.complete(null);
+            worker.shutdown(Duration.ofSeconds(1));
+            assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
+        }
+    }
+
+    /** 业务完成释放容量后立即补位，不等待下个轮询周期。 */
     @Test
     void testCompletedExecutionRefillsCapacityImmediately() throws Exception {
         WindJobServer server = new WindJobServer(store, clock, Duration.ofSeconds(10));
@@ -131,9 +227,9 @@ class WindJobWorkerPollingTests extends AbstractJdbcTests {
         }
     }
 
-    /** 满载而没有发出领取请求时，不累计空载退避；释放后仍能及时发现后续工作。 */
+    /** 满载期间不发起领取，释放容量后恢复周期检查并发现后续工作。 */
     @Test
-    void testFullCapacityDoesNotAccumulateEmptyClaimBackoff() throws Exception {
+    void testFullCapacitySkipsClaimsUntilReleased() throws Exception {
         WindJobServer server = new WindJobServer(store, clock, Duration.ofSeconds(10));
         JobKey key = createJob(server, "busy-capacity");
         server.triggerJob(key, "first", null);
@@ -177,7 +273,7 @@ class WindJobWorkerPollingTests extends AbstractJdbcTests {
             assertFalse(emptyClaim.await(1, TimeUnit.SECONDS), "容量占满时不应发起空领取");
             finishFirst.countDown();
             assertTrue(emptyClaim.await(1, TimeUnit.SECONDS));
-            assertTrue(emptyChecks.await(500, TimeUnit.MILLISECONDS), "满载不能把实际空领取后的初始退避扩大");
+            assertTrue(emptyChecks.await(500, TimeUnit.MILLISECONDS), "释放容量后应按配置周期继续领取");
             var next = server.triggerJob(key, "second", null);
             assertTrue(secondReported.await(2, TimeUnit.SECONDS), "释放后应继续发现并完成新的业务工作");
             assertEquals(2, executions.get());

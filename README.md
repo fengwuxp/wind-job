@@ -65,7 +65,7 @@ wind:
 | application | spring.application.name | 应用声明，不是认证身份 |
 | capacity | 4 | 本实例执行占用上限，1—128 |
 | request-timeout | 5s | 单次HTTP请求上限 |
-| poll-interval | 1s | 空载退避起始值；默认会逐步退避到约30s，不是任务启动延迟上限 |
+| poll-interval | 1s | 一轮周期检查结束到下一轮检查的间隔。连续空领取保持该间隔，任务完成释放容量时会立即补位 |
 | renew-interval | 5s | 执行续租间隔 |
 | safety-margin | 1s | 本地授权安全余量，可为0 |
 | status-interval | 10s | 实例观察上报间隔 |
@@ -404,7 +404,9 @@ Server 宿主显式调用 `startScheduling(interval, pageSize)` 启动计划扫�
 
 当前按可信内网缺省不鉴权，不需要配置 Token、调用登录或登记接口。应用与每次启动的新进程 ID 只是声明身份；Server 按二者组合校验执行归属，不将其称为已经认证。完整流程及迁移边界见核心设计第 4.3—4.4、5.5、6.5 节。
 
-首个远程适配已采用 HTTP + JSON、连接池复用和有限请求超时。Worker 空载轮询已采用有界退避门控；业务完成释放容量会立即补位，通信不可用不当作空领取；随机抖动尚未实现。实例心跳用于在线观察，Attempt 续租用于确认执行权；SSE 可作为后续通知优化，不作为领取与恢复的必要条件。长轮询须先验证现有租约计时，详细取舍及未实现边界见[核心设计第 6.5 节](docs/core顶层设计.md#65-clientserver-通信心跳与通知)。
+Worker 通过 HTTP + JSON 领取任务，复用连接并限制单次请求时间。空闲时按 `wind.tianshu.poll-interval` 检查，默认 1 秒。已有应用沿用原配置值，升级后连续空领取会保持这个间隔。**升级前请核对短轮询配置**，例如 100 个空闲 Worker 在默认配置、请求较快时合计约每秒 100 次领取。主动缩短间隔会继续增加 Server 和存储负载。
+
+满载时 Worker 停止新领取。某个分片完成并释放容量后，Worker 会立即检查后续工作。同时释放的多个位置可以由同一轮补齐。故障时沿原请求核对未确认的领取，无法开始的短授权只让对应处理器暂时冷却。手动触发成功返回表示已受理，实际开始还取决于领取时机、网络和可用执行容量。Cron 任务还需等待 Server 扫描到期计划。详见[通信与执行权边界](docs/core顶层设计.md#65-clientserver-通信心跳与通知)。
 
 远程接入使用 [HttpSchedulerClient](client/src/main/java/com/wind/tianshu/client/http/HttpSchedulerClient.java)：构造参数为 `/worker/v2/` 服务地址、应用标识和请求超时。构造时生成进程 ID，直接用 `workerId()` 组装 `WindJobWorker`，无需 `connect()`；同一运行时内复用 Client 保持进程身份，新的运行时使用新实例。原来的 Handler 和能力绑定无需改动。先关闭并等待 Worker，再关闭 HTTP Client。HTTP 适配不代理管理接口，创建/查询任务仍由 Server 的管理用例承担。
 
@@ -426,23 +428,21 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 ### 默认启动延迟与无 Worker 等待实测
 
-[DispatchLatencyProbe](tests/src/test/java/com/wind/tianshu/support/DispatchLatencyProbe.java)是显式main实验，不加入普通JUnit回归。使用正式共享JdbcSchedulerStore、H2内存、正式Host及真实HTTP Worker；容量／逻辑片数为1，轮询1s、续租5s、安全余量1s、实例观察10s、HTTP超时5s，时序采用Starter默认值。它先在无Worker时受理两个任务，核对2秒整轮期限任务由Host收尾为FAILED且没有Attempt，无期限任务仍OPEN／READY；再启动Worker完成该等待任务。
+[DispatchLatencyProbe](tests/src/test/java/com/wind/tianshu/support/DispatchLatencyProbe.java) 使用正式共享 JDBC 适配、H2 内存库、Server Host 和真实 HTTP Worker。容量和逻辑片数都设为 1，轮询、续租、安全余量、实例上报和请求超时采用 Starter 默认时序。每种模式独立运行，等同一 Worker 连续空闲至少 35 秒，在一次空领取返回后立即提交任务或创建每秒 Cron 计划。Cron 首轮受理后暂停后续计划。
 
-随后保留同一Worker自然空闲，观察连续空领取中出现至少25秒的间隔，在该次空领取返回后立即手动触发，或创建每秒Cron计划。Cron首轮受理后暂停后续计划，只测这一轮。这个选择刻意靠近较不利的空闲轮询时点；没有修改退避、伪造empty或注入时钟，不能当作平均／p95、严格最坏界或生产SLO。
+| 2026-12-16 本机 JDK 25 单次观察 | 手动触发 | Cron |
+| --- | ---: | ---: |
+| Worker 启动到已有任务进入 Handler | 58 ms | 52 ms |
+| 连续空闲时间内的空领取次数 | 35.256 秒内 36 次 | 35.249 秒内 36 次 |
+| 选样前一次空领取返回到下次请求 | 1,004 ms | 1,000 ms |
+| 手动提交到 HTTP 受理返回 | 4 ms | — |
+| 手动提交到进入 Handler | 1,007 ms | — |
+| Cron 计划时刻到存储受理 | — | 929 ms |
+| 存储受理到领取 | 999 ms | 188 ms |
 
-2026-12-04本机JDK25样本，manual／cron各独立运行一次：
+两次均无领取失败，等待任务和测量任务各执行一次，业务结果、分片与尝试均核对成功。无 Worker 时，设置 2 秒整轮期限的任务由 Host 收尾为 FAILED，未生成 Attempt。未设置 `runTimeout` 的任务保持 OPEN／READY，随后由启动的 Worker 完成。定义已登记但执行实例暂时不可用时，如需限制排队时间，应考虑整轮期限，它还包含后续执行时间。
 
-| 观察项 | manual | cron |
-| --- | --- | --- |
-| Worker启动→已有任务进入Handler | 58ms | 45ms |
-| 选样时前次空领取结束→本次领取开始 | 30,109ms | 30,097ms |
-| 选样领取HTTP往返 | 2ms | 3ms |
-| 手动提交→受理HTTP返回 | 3ms | 不适用 |
-| 手动提交→进入Handler | 30,109ms | 不适用 |
-| Cron计划时刻→存储受理 | 不适用 | 845ms |
-| 存储受理→存储领取 | 30,102ms | 29,126ms |
-
-两模式均无领取异常，等待任务和测量任务各调用Handler一次、业务计数一次、单片单Attempt最终SUCCEEDED，超期未执行任务无Attempt，资源关闭后进程退出0。无Worker状态对照发生在无期限任务受理后约2.78／2.83秒，只证明本次有限观察；未设置runTimeout会继续等待的语义另由代码契约确认。单调时钟测本进程阶段耗时；计划、受理与领取差值使用同一H2数据库时钟，观测到受理的时刻晚于实际提交，不能混作精确排队时间。此样本表明当前空载退避可能使已受理任务等待几十秒；用户选择先测现状，尚未确定新的启动延迟目标，生产参数保持。
+历史版本 `fee2471` 的实测在空领取间隔超过 25 秒后投递，手动提交到业务开始为 30,109 ms，Cron 受理到领取为 29,126 ms。两版选样条件不同。以上数据用于区分等待阶段，无法据此推断平均值、p95 或生产启动时限。进程内耗时用单调时钟，计划、受理和领取差值用同一数据库的时间。
 
 复现前从根目录使用项目JDK25编译并运行相关用例（依赖需已缓存）：
 
@@ -453,7 +453,7 @@ mvn -o -B -ntp -pl tests -am test \
   -Dmaven.test.skip=false -Dtest.ignore.failure=false -Dtests.fork.count=1
 ```
 
-随后在IDE运行该main并分别传入manual、cron，或用本轮新生成报告的类路径串行执行（约3—4分钟，先设置JAVA_HOME为项目JDK）：
+随后在IDE运行该main并分别传入manual、cron，或用本轮新生成报告的类路径串行执行（先设置 JAVA_HOME 为项目 JDK，每种模式会自然空闲至少 35 秒）：
 
 ```sh
 python3 - <<'PYCODE'
@@ -475,7 +475,7 @@ for mode in ('manual', 'cron'):
 PYCODE
 ```
 
-`verified`表示业务及历史核对通过；采纳为正常空载延迟样本还必须确认全程没有claim-failed，避免失败重试重置退避影响解释。实验不涉及生产MySQL、跨主机网络、并发负载或默认文件磁盘延迟，也不改变任务重试／恢复策略。
+`verified` 表示业务及历史核对成功且全程没有领取失败，`closed` 表示实验资源已关闭。实验只覆盖单机低负载的 H2 内存库和回环 HTTP，未测跨主机、大量 Worker 同时空闲或文件存储的实际负载。
 
 ### 有界混合负载与历史占用
 

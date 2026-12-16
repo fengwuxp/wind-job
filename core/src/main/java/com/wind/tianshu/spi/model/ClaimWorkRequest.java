@@ -25,6 +25,23 @@ import java.util.Set;
 public record ClaimWorkRequest(String application, String workerId, String requestId, Set<String> handlerKeys, int capacity,
                                Map<String, HandlerCapability> handlerCapabilities, boolean startGated) {
 
+    /**
+     * 按本地处理器能力领取需要开始许可的分片。领取成功仅获得 GRANTED 授权，
+     * Worker 必须再取得开始许可才能调用业务处理器。旧构造器的默认协议保持不变。
+     *
+     * @param application 业务应用范围
+     * @param workerId 本次启动的 Worker 身份
+     * @param requestId 领取请求身份，结果未确认时沿用原值
+     * @param handlerCapabilities 当前可执行的处理器及其能力声明
+     * @param capacity 当前可立即承接的分片数
+     * @return 领取范围与能力声明一致的请求
+     * @throws IllegalArgumentException 处理器集合为空或容量非正
+     */
+    public static ClaimWorkRequest withStartPermit(String application, String workerId, String requestId,
+                                                   Map<String, HandlerCapability> handlerCapabilities, int capacity) {
+        return new ClaimWorkRequest(application, workerId, requestId, handlerCapabilities, capacity, true);
+    }
+
     public ClaimWorkRequest(String application, String workerId, String requestId, Set<String> handlerKeys, int capacity) {
         this(application, workerId, requestId, handlerKeys, capacity, Map.of(), false);
     }

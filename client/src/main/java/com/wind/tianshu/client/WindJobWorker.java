@@ -21,11 +21,12 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,7 +37,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -70,12 +70,8 @@ public final class WindJobWorker {
     private final BiConsumer<JobContext, Throwable> failureObserver;
 
     private final @Nullable WindJobLogs logs;
-    private final Semaphore slots;
     private final int capacity;
     private final long pollNanos;
-    private final long maxEmptyPollDelay;
-    private volatile long nextEmptyPollAt;
-    private long emptyPollDelay;
     private final long renewNanos;
     private final long marginNanos;
     private final ExecutorService executionPool;
@@ -87,19 +83,20 @@ public final class WindJobWorker {
     private final AtomicBoolean statusQueued = new AtomicBoolean();
     private final AtomicBoolean statusFinished = new AtomicBoolean();
     private volatile boolean observing;
-    private final ConcurrentHashMap<String, Long> seen = new ConcurrentHashMap<>();
-    private final java.util.Set<String> activeAttempts = ConcurrentHashMap.newKeySet();
+    // 只有取得轮询权的线程访问去重记录，业务线程退出不能提前抹掉重放保护。
+    private final Map<String, Long> seen = new HashMap<>();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closing = new AtomicBoolean();
     private final AtomicBoolean claimingStopped = new AtomicBoolean();
     private final Map<String, ClaimBackoff> claimBackoffs = new HashMap<>();
-    private final AtomicBoolean polling = new AtomicBoolean();
-    private final AtomicBoolean refillRequested = new AtomicBoolean();
     private final CountDownLatch shutdownSignal = new CountDownLatch(1);
     private final CountDownLatch terminated = new CountDownLatch(1);
     private final Object lock = new Object();
+    // 下列领取状态由 lock 保护。一个未确认请求预留一个位置，移交给执行器后由尝试身份占用。
+    private final Set<String> activeAttempts = new HashSet<>();
     private @Nullable ClaimWorkRequest pending;
-    private int active;
+    private boolean polling;
+    private boolean refillRequested;
     private volatile long shutdownDeadline;
     private @Nullable ScheduledFuture<?> pollingTask;
     private @Nullable ScheduledFuture<?> statusTask;
@@ -169,11 +166,8 @@ public final class WindJobWorker {
         }
         this.bindings = Map.copyOf(local);
         this.capabilities = Map.copyOf(declared);
-        this.slots = new Semaphore(capacity);
         this.capacity = capacity;
         this.pollNanos = pollInterval.toNanos();
-        this.emptyPollDelay = pollNanos;
-        this.maxEmptyPollDelay = Math.max(pollNanos, TimeUnit.SECONDS.toNanos(30));
         this.renewNanos = renewInterval.toNanos();
         this.marginNanos = safetyMargin.toNanos();
         if (statusInterval.isNegative() || statusInterval.isZero()) {
@@ -213,7 +207,7 @@ public final class WindJobWorker {
                     throw new IllegalStateException("执行器已关闭");
                 }
                 observing = true;
-                pollingTask = controlPool.scheduleWithFixedDelay(this::pollWhenDue, 0, pollNanos, TimeUnit.NANOSECONDS);
+                pollingTask = controlPool.scheduleWithFixedDelay(this::poll, 0, pollNanos, TimeUnit.NANOSECONDS);
                 statusTask = observationPool.scheduleWithFixedDelay(this::requestStatus, 0, statusIntervalNanos, TimeUnit.NANOSECONDS);
             }
         } catch (RuntimeException failure) {
@@ -305,7 +299,7 @@ public final class WindJobWorker {
         WorkerStatus snapshot;
         synchronized (lock) {
             snapshot = new WorkerStatus(application, workerId, ++statusSequence, workerPhase(), capacity,
-                    capacity - slots.availablePermits(), capabilities);
+                    activeAttempts.size() + (pending == null ? 0 : 1), capabilities);
         }
         try {
             scheduler.reportWorkerStatus(snapshot);
@@ -348,121 +342,86 @@ public final class WindJobWorker {
         }
     }
 
-    /** 周期驱动只跳过已确认空领取的等待；执行完成的即时补位仍直接调用 poll。 */
-    private void pollWhenDue() {
-        long due = nextEmptyPollAt;
-        if (due == 0 || System.nanoTime() - due >= 0) {
-            poll();
-        }
+    private boolean acceptingClaims() {
+        return !closing.get() && !claimingStopped.get();
     }
 
+    /** 周期检查与完成补位共用同一个领取入口，慢请求期间不并发领取。 */
     private void poll() {
-        if (closing.get() || claimingStopped.get() || !polling.compareAndSet(false, true)) {
+        synchronized (lock) {
+            if (!acceptingClaims() || polling) {
+                return;
+            }
+            polling = true;
+        }
+        pollAvailable();
+    }
+
+    /** 调用方持有 lock。在途轮询结束后只需复查一次，多个同时释放的位置由同一轮领取。 */
+    private void requestRefill() {
+        if (!acceptingClaims()) {
             return;
         }
+        if (polling) {
+            refillRequested = true;
+            return;
+        }
+        polling = true;
+        controlPool.execute(this::pollAvailable);
+    }
+
+    private void pollAvailable() {
+        int available;
+        synchronized (lock) {
+            refillRequested = false;
+            // 待确认的请求也在本轮处理，重放时沿用其预留位置。
+            available = capacity - activeAttempts.size();
+        }
         try {
-            int available;
-            synchronized (lock) {
-                available = slots.availablePermits() + (pending == null ? 0 : 1);
-            }
-            for (int i = 0; i < available && !closing.get() && !claimingStopped.get(); i++) {
+            for (int i = 0; i < available; i++) {
                 if (!pollOne()) {
                     break;
                 }
             }
         } finally {
-            polling.set(false);
-            finishIfIdle();
-            if (!closing.get() && !claimingStopped.get() && refillRequested.getAndSet(false)) {
-                requestPoll();
+            synchronized (lock) {
+                polling = false;
+                if (refillRequested) {
+                    requestRefill();
+                }
             }
+            finishIfIdle();
+        }
+    }
+
+    private @Nullable ClaimWorkRequest reserveClaim() {
+        synchronized (lock) {
+            if (!acceptingClaims() || activeAttempts.size() >= capacity) {
+                return null;
+            }
+            if (pending == null) {
+                Map<String, HandlerCapability> eligible = claimCapabilities();
+                if (eligible.isEmpty()) {
+                    return null;
+                }
+                pending = ClaimWorkRequest.withStartPermit(application, workerId, UUID.randomUUID().toString(), eligible, 1);
+            }
+            return pending;
         }
     }
 
     private boolean pollOne() {
+        ClaimWorkRequest request = reserveClaim();
+        if (request == null) {
+            return false;
+        }
+        List<ShardExecutionAssignment> assignments;
+        long sent = System.nanoTime();
         try {
-            ClaimWorkRequest request;
-            synchronized (lock) {
-                if (closing.get() || claimingStopped.get()) {
-                    return false;
-                }
-                if (pending == null) {
-                    Map<String, HandlerCapability> eligible = claimCapabilities();
-                    if (eligible.isEmpty()) {
-                        return false;
-                    }
-                    if (!slots.tryAcquire()) {
-                        return false;
-                    }
-                    pending = new ClaimWorkRequest(application, workerId, UUID.randomUUID().toString(), eligible, 1, true);
-                }
-                request = pending;
-            }
-            long sent = System.nanoTime();
-            List<ShardExecutionAssignment> assignments = scheduler.claimShards(request);
-            long received = System.nanoTime();
-            synchronized (lock) {
-                pending = null;
-            }
-            if (assignments.isEmpty()) {
-                nextEmptyPollAt = received + emptyPollDelay;
-                if (emptyPollDelay >= maxEmptyPollDelay / 2) {
-                    emptyPollDelay = maxEmptyPollDelay;
-                } else {
-                    emptyPollDelay *= 2;
-                }
-                slots.release();
-                return false;
-            }
-            resetEmptyPollDelay();
-            if (assignments.size() != 1) {
-                slots.release();
-                throw new IllegalStateException("领取数量超出预留容量");
-            }
-            ShardExecutionAssignment assignment = assignments.getFirst();
-            HandlerBinding<?> binding = bindings.get(assignment.handlerKey());
-            long leaseUntil = expiry(assignment.storeTime(), earlier(assignment.leaseExpiresAt(), assignment.deadlineAt()), sent, received);
-            long reportUntil = expiry(assignment.storeTime(), assignment.deadlineAt(), sent, received);
-            long retainUntil = retentionUntil(assignment.storeTime(), assignment.deadlineAt(), received);
-            long releaseUntil = retentionUntil(assignment.storeTime(), earlier(assignment.leaseExpiresAt(), assignment.deadlineAt()), received);
-            seen.entrySet().removeIf(entry -> received - entry.getValue() >= 0 && !activeAttempts.contains(entry.getKey()));
-            String attemptId = assignment.context().attemptId();
-            if (seen.containsKey(attemptId)) {
-                slots.release();
-                return true;
-            }
-            if (retainUntil != 0) {
-                seen.put(attemptId, retainUntil);
-            }
-            if (closing.get() || binding == null || !binding.capability().equals(assignment.handlerCapability()) || leaseUntil == 0 || retainUntil == 0) {
-                releaseUnstarted(assignment, "本地无法开始执行", releaseUntil);
-                slots.release();
-                if (!closing.get()) {
-                    delayHandler(assignment.handlerKey());
-                }
-                return false;
-            }
-            activeAttempts.add(attemptId);
-            ActiveExecution execution = new ActiveExecution(assignment, leaseUntil, releaseUntil, reportUntil);
-            synchronized (lock) {
-                active++;
-            }
-            try {
-                executionPool.execute(() -> execute(binding, execution));
-            } catch (RuntimeException failure) {
-                synchronized (lock) {
-                    active--;
-                }
-                activeAttempts.remove(attemptId);
-                releaseUnstarted(assignment, "本地执行器不可用", releaseUntil);
-                slots.release();
-                throw failure;
-            }
-            return true;
+            assignments = scheduler.claimShards(request);
         } catch (SchedulerException failure) {
-            resetEmptyPollDelay();
             if (failure.getError() != SchedulerError.UNAVAILABLE) {
-                discardPending();
+                clearReservation();
                 LOGGER.log(System.Logger.Level.WARNING, "领取被拒绝: " + failure.getError());
                 if (permanentClaimRefusal(failure.getError())) {
                     stopClaiming(failure.getError());
@@ -470,16 +429,75 @@ public final class WindJobWorker {
             }
             return false;
         } catch (RuntimeException failure) {
-            resetEmptyPollDelay();
             LOGGER.log(System.Logger.Level.WARNING, "领取结果无法确认");
             return false;
         }
+
+        long received = System.nanoTime();
+        try {
+            if (assignments.isEmpty()) {
+                return false;
+            }
+            if (assignments.size() != 1) {
+                throw new IllegalStateException("领取数量超出预留容量");
+            }
+            return dispatch(assignments.getFirst(), sent, received);
+        } catch (RuntimeException failure) {
+            LOGGER.log(System.Logger.Level.WARNING, "已收到领取响应，本地接收失败，异常类型=" + failure.getClass().getName());
+            return false;
+        } finally {
+            clearReservation();
+        }
     }
 
-    /** 只有轮询线程更新退避；不可用或得到授权时回到配置的检查周期。 */
-    private void resetEmptyPollDelay() {
-        emptyPollDelay = pollNanos;
-        nextEmptyPollAt = 0;
+    private void clearReservation() {
+        synchronized (lock) {
+            pending = null;
+        }
+    }
+
+    /** 收到授权后先在本地核对，真正调用业务仍须经过 begin 取得开始许可。 */
+    private boolean dispatch(ShardExecutionAssignment assignment, long sent, long received) {
+        String attemptId = assignment.context().attemptId();
+        seen.entrySet().removeIf(entry -> received - entry.getValue() >= 0);
+        synchronized (lock) {
+            if (activeAttempts.contains(attemptId) || seen.containsKey(attemptId)) {
+                return true;
+            }
+        }
+        Instant leaseEnd = earlier(assignment.leaseExpiresAt(), assignment.deadlineAt());
+        long leaseUntil = expiry(assignment.storeTime(), leaseEnd, sent, received);
+        long releaseUntil = retentionUntil(assignment.storeTime(), leaseEnd, received);
+        long retainUntil = retentionUntil(assignment.storeTime(), assignment.deadlineAt(), received);
+        if (retainUntil != 0) {
+            seen.put(attemptId, retainUntil);
+        }
+        HandlerBinding<?> binding = bindings.get(assignment.handlerKey());
+        boolean compatible = binding != null && binding.capability().equals(assignment.handlerCapability());
+        if (closing.get() || !compatible || leaseUntil == 0 || retainUntil == 0) {
+            releaseUnstarted(assignment, "本地无法开始执行", releaseUntil);
+            if (!closing.get()) {
+                delayHandler(assignment.handlerKey());
+            }
+            return false;
+        }
+
+        long reportUntil = expiry(assignment.storeTime(), assignment.deadlineAt(), sent, received);
+        ActiveExecution execution = new ActiveExecution(assignment, leaseUntil, releaseUntil, reportUntil);
+        synchronized (lock) {
+            pending = null;
+            activeAttempts.add(attemptId);
+        }
+        try {
+            executionPool.execute(() -> execute(binding, execution));
+        } catch (RuntimeException rejected) {
+            synchronized (lock) {
+                activeAttempts.remove(attemptId);
+            }
+            releaseUnstarted(assignment, "本地执行器不可用", releaseUntil);
+            throw rejected;
+        }
+        return true;
     }
 
     /** 仅过滤新的领取请求；尚未确认的 pending 必须保持原能力及身份。调用方持有 lock。 */
@@ -550,16 +568,11 @@ public final class WindJobWorker {
             if (renewal != null) {
                 renewal.cancel(false);
             }
-            activeAttempts.remove(execution.assignment.context().attemptId());
-            slots.release();
             synchronized (lock) {
-                active--;
+                activeAttempts.remove(execution.context().attemptId());
+                requestRefill();
             }
             finishIfIdle();
-            if (!closing.get() && !claimingStopped.get()) {
-                refillRequested.set(true);
-                requestPoll();
-            }
         }
     }
 
@@ -910,34 +923,15 @@ public final class WindJobWorker {
         return first.isBefore(second) ? first : second;
     }
 
-    private void discardPending() {
-        synchronized (lock) {
-            if (pending != null) {
-                pending = null;
-                slots.release();
-            }
-        }
-    }
-
-    private void requestPoll() {
-        try {
-            controlPool.execute(this::poll);
-        } catch (java.util.concurrent.RejectedExecutionException stopped) {
-            if (!closing.get()) {
-                throw stopped;
-            }
-        }
-    }
-
     private void finishIfIdle() {
-        if (!closing.get() || polling.get()) {
+        if (!closing.get()) {
             return;
         }
         synchronized (lock) {
-            if (active != 0 || polling.get()) {
+            if (polling || !activeAttempts.isEmpty()) {
                 return;
             }
-            discardPending();
+            pending = null;
             executionPool.shutdown();
             reportingPool.shutdown();
             controlPool.shutdown();

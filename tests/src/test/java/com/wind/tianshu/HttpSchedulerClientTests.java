@@ -156,21 +156,30 @@ class HttpSchedulerClientTests extends AbstractJdbcTests {
         }
     }
 
-    /** 进程身份由 Client 建立，切换 Server 不需要会话；续租、取消意图和回报仍通过原子规则。 */
+    /** 跨 Server 重放领取仍须等待原 Worker 的开始许可，旧的非门控请求不能绕过 HTTP v2。 */
     @Test
     void testClaimsAndReportsReplayAcrossServersWithoutSession() {
         try (HttpSchedulerClient remote = client()) {
             String workerId = remote.workerId();
             remote.declareHandler(APPLICATION, "scan", CAPABILITY);
             server.createJob(job(), "scan", "input", policy(), JobDefinitionState.ENABLED);
-            server.triggerJob(job(), "claim-trigger", null);
+            var run = server.triggerJob(job(), "claim-trigger", null);
+            var legacy = new ClaimWorkRequest(APPLICATION, workerId, "same-claim", Map.of("scan", CAPABILITY), 1);
+            assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class, () -> remote.claimShards(legacy)).getError());
+            var shard = server.queryWorkItems(run.runId(), null, 1).getFirst();
+            assertTrue(server.queryAttempts(shard.workItemId(), 0, 1).isEmpty());
+
             ClaimWorkRequest request = claim(workerId, "same-claim");
             var first = remote.claimShards(request).getFirst();
+            assertEquals(shard.workItemId(), first.context().shardRunId());
+            assertEquals(ExecutionAttemptState.GRANTED, store.findAttempt(first.context().attemptId()).state());
             endpoint.set(new WindJobHttpHandler(new WindJobServer(peer, clock, Duration.ofSeconds(30))));
             var replay = remote.claimShards(request).getFirst();
             assertEquals(first.context().attemptId(), replay.context().attemptId());
+            assertEquals(ExecutionAttemptState.GRANTED, peer.findAttempt(replay.context().attemptId()).state());
             clock.advance(Duration.ofSeconds(3));
             remote.startAttempt(first.context().attemptId(), workerId, "start");
+            assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(first.context().attemptId()).state());
             assertEquals(workerId, remote.workerId());
             assertTrue(remote.renew(first.context().attemptId(), workerId).leaseExpiresAt().isAfter(clock.instant()));
             server.cancelRun(first.context().runId());
@@ -478,7 +487,7 @@ class HttpSchedulerClientTests extends AbstractJdbcTests {
     }
 
     private ClaimWorkRequest claim(String workerId, String requestId) {
-        return new ClaimWorkRequest(APPLICATION, workerId, requestId, Map.of("scan", CAPABILITY), 1, true);
+        return ClaimWorkRequest.withStartPermit(APPLICATION, workerId, requestId, Map.of("scan", CAPABILITY), 1);
     }
 
     private JobKey job() {

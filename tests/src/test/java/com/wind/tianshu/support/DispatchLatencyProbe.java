@@ -49,12 +49,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 /**
  * 显式执行的调度延迟观察：正式共享H2内存Store、正式Host和真实HTTP Worker，不进入普通JUnit回归。
  * Worker采用Starter默认轮询／续租时序，容量和逻辑片数均为1；记录公开通信边界，不读取或改动私有退避状态。
- * 每次独立运行一个模式，长空领取间隔只用作选样条件，不能据单次样本推断内部上限、生产分位数或SLO。
+ * 每次独立运行一个模式，在连续空领取至少35秒后选样；不以单次间隔推断内部上限、生产分位数或SLO。
  *
  * @author wuxp
  * @since 2026-12-04
@@ -67,6 +68,7 @@ public final class DispatchLatencyProbe {
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration BUSINESS_WAIT = Duration.ofSeconds(45);
+    private static final Duration IDLE_OBSERVATION = Duration.ofSeconds(35);
 
     private DispatchLatencyProbe() {
     }
@@ -127,9 +129,10 @@ public final class DispatchLatencyProbe {
                 emit("baseline", Map.of("runId", baseline.run.runId(),
                         "workerStartToHandlerMillis", millis(baselineStart.startedNano - workerStarted)));
 
-                ClaimSample idle = recording.longEmptyGap.get(120, TimeUnit.SECONDS);
+                ClaimSample idle = recording.observedIdle.get(120, TimeUnit.SECONDS);
                 emit("idle-selected", Map.of("claimSequence", idle.sequence, "emptyCompletionToNextStartMillis", millis(idle.emptyGapNano),
-                        "claimRoundTripMillis", millis(idle.receivedNano - idle.sentNano)));
+                        "claimRoundTripMillis", millis(idle.receivedNano - idle.sentNano),
+                        "continuousIdleMillis", millis(idle.continuousIdleNano), "consecutiveEmptyClaims", idle.consecutiveEmptyClaims));
                 Admission measured;
                 if (mode.equals("manual")) {
                     JobKey key = createJob(store, "measured-manual", "measured", null, null);
@@ -147,6 +150,7 @@ public final class DispatchLatencyProbe {
                 require(resources.business.queryForObject("SELECT COUNT(*) FROM business_invocation", Integer.class) == 2, "应仅有两次业务调用");
                 require(store.queryOpenRuns(null, 10).isEmpty(), "实验不能遗留开放运行");
                 require(store.queryRuns(measured.run.jobKey(), null, 10).size() == 1, "测量任务应只受理一轮");
+                require(recording.failedClaimCount.get() == 0, "领取失败会改变观察时序，本次运行不能作为正常空闲延迟样本");
                 summary(mode, resources, baseline, baselineStart, workerStarted, measured, measuredStart, idle);
             } finally {
                 worker.shutdown(Duration.ofSeconds(10));
@@ -235,6 +239,8 @@ public final class DispatchLatencyProbe {
         values.put("baselineRunId", baseline.run.runId());
         values.put("workerStartToBaselineHandlerMillis", millis(baselineStart.startedNano - workerStarted));
         values.put("selectedEmptyGapMillis", millis(idle.emptyGapNano));
+        values.put("selectedContinuousIdleMillis", millis(idle.continuousIdleNano));
+        values.put("selectedConsecutiveEmptyClaims", idle.consecutiveEmptyClaims);
         values.put("selectedClaimRoundTripMillis", millis(idle.receivedNano - idle.sentNano));
         values.put("idleObservedToSubmissionMillis", millis(measured.submittedNano - idle.receivedNano));
         values.put("runId", measured.run.runId());
@@ -255,6 +261,7 @@ public final class DispatchLatencyProbe {
         values.put("wallMetricBoundary", "存储时间差依赖同一H2数据库时钟；handlerStartedAt仅为辅助显示");
         values.put("verifiedBusinessCalls", 2);
         values.put("verifiedTimedOutAttempts", 0);
+        values.put("verifiedClaimFailures", 0);
         values.put("scope", "单次本机现状样本，不是生产SLO或延迟分位数");
         emit("verified", values);
     }
@@ -290,15 +297,19 @@ public final class DispatchLatencyProbe {
     private record HandlerStart(JobContext context, long startedNano, Instant startedAt) {
     }
 
-    private record ClaimSample(long sequence, long sentNano, long receivedNano, long emptyGapNano) {
+    private record ClaimSample(long sequence, long sentNano, long receivedNano, long emptyGapNano,
+                               long continuousIdleNano, long consecutiveEmptyClaims) {
     }
 
     /** 仅观察公开请求及真实返回，不改变HTTP调用、结果或Worker计时。 */
     private static final class RecordingClient implements SchedulerClient {
         private final SchedulerClient delegate;
-        private final CompletableFuture<ClaimSample> longEmptyGap = new CompletableFuture<>();
+        private final CompletableFuture<ClaimSample> observedIdle = new CompletableFuture<>();
+        private final AtomicInteger failedClaimCount = new AtomicInteger();
         private long sequence;
         private long previousEmptyCompleted;
+        private long continuousIdleStarted;
+        private long consecutiveEmptyClaims;
         private boolean previousEmpty;
 
         private RecordingClient(SchedulerClient delegate) {
@@ -312,24 +323,37 @@ public final class DispatchLatencyProbe {
             try {
                 result = delegate.claimShards(request);
             } catch (RuntimeException failure) {
+                failedClaimCount.incrementAndGet();
+                previousEmpty = false;
+                consecutiveEmptyClaims = 0;
                 emit("claim-failed", Map.of("requestId", request.requestId(), "roundTripMillis", millis(System.nanoTime() - sent),
                         "errorType", failure.getClass().getName()));
-                longEmptyGap.completeExceptionally(failure);
+                observedIdle.completeExceptionally(failure);
                 throw failure;
             }
             long received = System.nanoTime();
             long gap = 0;
-            if (previousEmpty && result.isEmpty()) {
-                gap = sent - previousEmptyCompleted;
+            long continuousIdle = 0;
+            if (result.isEmpty()) {
+                if (previousEmpty) {
+                    gap = sent - previousEmptyCompleted;
+                } else {
+                    continuousIdleStarted = received;
+                }
+                consecutiveEmptyClaims++;
+                continuousIdle = received - continuousIdleStarted;
+            } else {
+                consecutiveEmptyClaims = 0;
             }
-            ClaimSample sample = new ClaimSample(++sequence, sent, received, gap);
+            ClaimSample sample = new ClaimSample(++sequence, sent, received, gap, continuousIdle, consecutiveEmptyClaims);
             emit("claim", Map.of("sequence", sequence, "requestId", request.requestId(), "assignments", result.size(),
                     "sentNano", sent, "receivedNano", received, "roundTripMillis", millis(received - sent),
-                    "emptyCompletionToNextStartMillis", millis(gap)));
+                    "emptyCompletionToNextStartMillis", millis(gap), "continuousIdleMillis", millis(continuousIdle),
+                    "consecutiveEmptyClaims", consecutiveEmptyClaims));
             previousEmpty = result.isEmpty();
             previousEmptyCompleted = received;
-            if (result.isEmpty() && gap >= Duration.ofSeconds(25).toNanos()) {
-                longEmptyGap.complete(sample);
+            if (consecutiveEmptyClaims >= 2 && continuousIdle >= IDLE_OBSERVATION.toNanos()) {
+                observedIdle.complete(sample);
             }
             return result;
         }
