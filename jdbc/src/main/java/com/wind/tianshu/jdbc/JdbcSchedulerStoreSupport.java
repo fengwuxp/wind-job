@@ -553,7 +553,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
         requirePositive(leaseDuration);
         List<ExecutionAssignment> assignments = new ArrayList<>();
         int remainingBytes = ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES;
-        String afterWork = null;
+        JobWorkItem afterWork = null;
         claimScan:
         while (true) {
             List<JobWorkItem> candidates;
@@ -566,7 +566,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
                 break;
             }
             for (JobWorkItem work : candidates) {
-                afterWork = work.workItemId();
+                afterWork = work;
                 if (assignments.size() == request.capacity()) {
                     break claimScan;
                 }
@@ -697,7 +697,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
             JobRun run = required(findRun(work.runId()));
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, now);
             endAttempt(attempt, ExecutionAttemptState.REJECTED, reason, now);
-            saveWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
+            saveWork(work, nextState, null, work.unresolvedExecution(), nextState == JobWorkItemState.READY ? now : work.availableAt());
             facts.insertReceipt("release", attemptId, "", 0, requested);
             return true;
         });
@@ -805,7 +805,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, recordedAt);
             requireState(expectedState == null || nextState == expectedState, "过期后继与当前事实不符");
             endAttempt(attempt, ExecutionAttemptState.REJECTED, "授权在开始许可前到期", recordedAt);
-            saveWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
+            saveWork(work, nextState, null, work.unresolvedExecution(), nextState == JobWorkItemState.READY ? recordedAt : work.availableAt());
             return true;
         }
         JobWorkItemState nextState = ExecutionTransitions.afterExpiry(run, budgetAttempts(work.workItemId()), recordedAt);
@@ -1092,7 +1092,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
             }
         } else {
             Instant candidateTime = database.candidateTime();
-            String after = null;
+            JobWorkItem after = null;
             boolean complete = false;
             // 每批最多预选128个工作；capacity是上限，允许部分批次，锁不随数据库总量增长。
             while (!complete) {
@@ -1101,7 +1101,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
                     break;
                 }
                 for (JobWorkItem work : page) {
-                    after = work.workItemId();
+                    after = work;
                     JobRun run = required(findRun(work.runId()));
                     if ((work.shard() != null) != shards || !request.handlerKeys().contains(run.handlerKey())
                             || stopped(run, candidateTime) || !supportsBinding(run, work, request)) {
@@ -1177,11 +1177,17 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
         return value;
     }
 
-    private List<JobWorkItem> readyWorks(ClaimWorkRequest request, Instant now, @Nullable String after) {
+    /** 按可领取时间排队，未开始的工作重新入队后仍可立即接手。跨页时同一时刻的分片按工作标识续读。 */
+    private List<JobWorkItem> readyWorks(ClaimWorkRequest request, Instant now, @Nullable JobWorkItem after) {
+        Instant afterTime = after == null ? Instant.MIN : after.availableAt();
+        byte[] afterId = after == null ? new byte[0] : identity(after.workItemId());
         return facts.jdbc.query("SELECT w.snapshot,w.state,w.version,w.current_attempt,w.unresolved,w.available_second,w.available_nano FROM t_tianshu_work w "
                 + "JOIN t_tianshu_run r ON r.run_id=w.run_id WHERE r.application=? AND r.state='OPEN' AND w.state='READY' "
-                + "AND (w.available_second<? OR (w.available_second=? AND w.available_nano<=?)) AND w.work_id>? ORDER BY w.work_id LIMIT 128",
-                facts.workRow, identity(request.application()), now.getEpochSecond(), now.getEpochSecond(), now.getNano(), cursor(after));
+                + "AND (w.available_second<? OR (w.available_second=? AND w.available_nano<=?)) "
+                + "AND (w.available_second,w.available_nano,w.work_id)>(?,?,?) "
+                + "ORDER BY w.available_second,w.available_nano,w.work_id LIMIT 128",
+                facts.workRow, identity(request.application()), now.getEpochSecond(), now.getEpochSecond(), now.getNano(),
+                afterTime.getEpochSecond(), afterTime.getNano(), afterId);
     }
 
     private JobWorkItem saveWork(JobWorkItem work, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolved, Instant availableAt) {

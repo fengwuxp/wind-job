@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -59,6 +60,23 @@ class ShardStartReleaseTests extends AbstractJdbcTests {
                 () -> peer.startAttempt(second.context().attemptId(), "worker", "different-start")).getError());
         store.reportAttempt(new ReportExecutionRequest(second.context().attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null));
         assertEquals(JobWorkItemState.SUCCEEDED, store.findWorkItem(second.context().shardRunId()).state());
+    }
+
+    /** 开始许可前失联，旧授权回收后让已等待的同处理器任务先领取，原片保留尝试预算。 */
+    @Test
+    void testExpiredGrantYieldsToWaitingJobWithSameHandler() {
+        JobKey other = new JobKey(JOB.application(), "waiting");
+        var definition = store.createJob(other, "scan", "other", store.findJob(JOB).executionPolicy(),
+                JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
+        store.acceptShardRun(other, definition.version(), "other", NOW, null);
+        var original = claim("original", true);
+        clock.advance(Duration.ofSeconds(10));
+        assertTrue(peer.expireAttempt(original.context().attemptId(), "worker"));
+        var waiting = claim("waiting", true);
+        assertNotEquals(original.context().jobKey(), waiting.context().jobKey());
+        var recovered = claim("recovered", true);
+        assertEquals(original.context().shardRunId(), recovered.context().shardRunId());
+        assertEquals(2, recovered.context().attemptNumber());
     }
 
     @Test

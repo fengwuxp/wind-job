@@ -65,7 +65,7 @@ wind:
 | application | spring.application.name | 应用声明，不是认证身份 |
 | capacity | 4 | 本实例执行占用上限，1—128 |
 | request-timeout | 5s | 单次HTTP请求上限 |
-| poll-interval | 1s | 一轮周期检查结束到下一轮检查的间隔。连续空领取保持该间隔，任务完成释放容量时会立即补位 |
+| poll-interval | 1s | 两轮周期领取之间的等待时间。连续空领取保持该间隔，任务完成释放容量时会立即补位。开始、释放和回报的重试独立计时 |
 | renew-interval | 5s | 执行续租间隔 |
 | safety-margin | 1s | 本地授权安全余量，可为0 |
 | status-interval | 10s | 实例观察上报间隔 |
@@ -351,7 +351,9 @@ Worker 完成全部能力声明后自动发送实例观察，旧构造器默认�
 
 领取明确返回 ACCESS_DENIED、REQUEST_CONFLICT 或 NOT_FOUND 时，Worker 停止新接单并报告 DRAINING，已有授权继续执行和回报，尚未启动关闭宽限。宿主按诊断修正配置后，显式关闭旧 Worker、等待退出，再以新的运行时/进程 ID 恢复；同一实例不自动回到接单。STATE_CONFLICT、EXECUTION_EXPIRED 和结果未知仍按动态状态处理，未知领取重放原请求。
 
-已取得但本地无法开始的短授权按处理器冷却，间隔为 1、2、4、8、16、30 秒，之后保持 30 秒，实际重查还受轮询间隔影响；其它处理器可继续领取。有效开始许可确认后清零冷却，已知未开始才释放。释放重试窗口最多一秒，单次在途通信仍受适配器超时约束；未确认则由 Server 回收，不能当成释放成功或消耗业务失败预算。完整例子见 [WorkerClaimRecoveryTests](tests/src/test/java/com/wind/tianshu/WorkerClaimRecoveryTests.java)。
+如果某片反复出现 `REJECTED`，先检查尝试期限、剩余租约和安全余量。例如 `attemptTimeout=1s` 配合默认 `safety-margin=1s` 时，Worker 扣除余量和通信耗时后无法开始。确认未开始的授权归还或到期回收后，仍可执行的片立即重新排队，等待更久的同处理器任务可优先领取。旧尝试保留且不消耗业务失败预算。若期限始终不足且未设整轮期限，可取消当前运行，修正配置后再触发。修改定义不会改变本轮快照。
+
+短授权仍会让当前 Worker 对该处理器冷却 1、2、4、8、16、30 秒，之后保持 30 秒，确认有效开始许可后清零。实际重查还受轮询间隔影响。开始许可、未开始释放和回报遇到通信故障时，各自在原窗口内重放，释放重试窗口最多一秒。窗口不足时可能来不及重试，已发出的开始和释放请求仍受适配器超时约束。见[同处理器任务用例](tests/src/test/java/com/wind/tianshu/JdbcSchedulerStoreTests.java)及[领取恢复用例](tests/src/test/java/com/wind/tianshu/WorkerClaimRecoveryTests.java)。
 
 数据流使用 `WindDataflowJobHandlers.singleBatch` 或 `streaming` 组合业务 `fetch/process`。业务提交标记、事务和幂等由业务系统承担，框架不保存逐条业务进度，也不保证从任意业务位置断点继续。
 

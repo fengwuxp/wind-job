@@ -22,6 +22,8 @@ import com.wind.tianshu.spi.model.LeaseRenewal;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import com.wind.tianshu.spi.model.ShardExecutionAssignment;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.List;
@@ -197,8 +199,10 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         }
     }
 
-    @Test
-    void testReleaseResponseLostReplaysSameReleaseBeforeStopping() throws Exception {
+    /** 归还已提交但响应丢失，原释放请求在短授权窗口内重放，不等到下次空闲轮询。 */
+    @ParameterizedTest
+    @ValueSource(ints = {25, 30_000})
+    void testReleaseResponseLostReplaysSameReleaseBeforeStopping(int pollMillis) throws Exception {
         WindJobServer server = new WindJobServer(store, clock, Duration.ofMillis(300));
         HandlerCapability capability = new HandlerCapability("release-v1", RecoveryMode.NONE);
         server.declareHandler("billing", "release", capability);
@@ -245,7 +249,7 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         HandlerBinding<String> binding = new HandlerBinding<>("release", capability, value -> value,
                 (parameters, execution) -> handlers.incrementAndGet());
         WindJobWorker worker = new WindJobWorker(client, "billing", "worker", List.of(binding), 1,
-                Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(10));
+                Duration.ofMillis(pollMillis), Duration.ofSeconds(1), Duration.ofMillis(10));
         try {
             worker.start();
             assertTrue(replayed.await(10, TimeUnit.SECONDS));
@@ -367,8 +371,10 @@ class WindJobWorkerTests extends AbstractJdbcTests {
         assertEquals(JobWorkItemState.UNKNOWN, server.queryWorkItems(run.runId(), null, 1).getFirst().state());
     }
 
-    @Test
-    void testLostStartResponseIsReplayedBeforeDecoderAndHandler() throws Exception {
+    /** 开始许可已提交但响应丢失，即使空闲轮询间隔长于租约，也要在原租约内重放，解码和业务各执行一次。 */
+    @ParameterizedTest
+    @ValueSource(ints = {25, 30_000})
+    void testLostStartResponseIsReplayedBeforeDecoderAndHandler(int pollMillis) throws Exception {
         WindJobServer server = new WindJobServer(store, clock, Duration.ofSeconds(10));
         HandlerCapability capability = new HandlerCapability("start-v1", RecoveryMode.NONE);
         server.declareHandler("billing", "start", capability);
@@ -404,10 +410,10 @@ class WindJobWorkerTests extends AbstractJdbcTests {
             return value;
         }, (parameters, execution) -> handlerCalls.incrementAndGet());
         WindJobWorker worker = new WindJobWorker(client, "billing", "worker", List.of(binding), 1,
-                Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(10));
+                Duration.ofMillis(pollMillis), Duration.ofSeconds(1), Duration.ofMillis(10));
         try {
             worker.start();
-            assertTrue(reported.await(10, TimeUnit.SECONDS));
+            assertTrue(reported.await(10, TimeUnit.SECONDS), "原开始许可应在租约窗口内重放并完成业务");
             assertTrue(starts.get() >= 2);
             assertEquals(1, decodes.get());
             assertEquals(1, handlerCalls.get());

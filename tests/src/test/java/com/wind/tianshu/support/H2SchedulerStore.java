@@ -524,7 +524,9 @@ public final class H2SchedulerStore implements SchedulerStore {
         requirePositive(leaseDuration);
         List<ExecutionAssignment> assignments = new ArrayList<>();
         int remainingBytes = ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES;
-        for (JobWorkItem work : all("work", JobWorkItem.class)) {
+        var candidates = all("work", JobWorkItem.class).stream()
+                .sorted(Comparator.comparing(JobWorkItem::availableAt).thenComparing(JobWorkItem::workItemId)).toList();
+        for (JobWorkItem work : candidates) {
             if (assignments.size() == request.capacity()) {
                 break;
             }
@@ -643,7 +645,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             JobRun run = required(findRun(work.runId()));
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, now);
             endAttempt(attempt, ExecutionAttemptState.REJECTED, reason, now);
-            saveWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
+            saveWork(work, nextState, null, work.unresolvedExecution(), nextState == JobWorkItemState.READY ? now : work.availableAt());
             insert("release", attemptId, requested);
             return true;
         });
@@ -746,7 +748,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, recordedAt);
             requireState(expectedState == null || nextState == expectedState, "过期后继与当前事实不符");
             endAttempt(attempt, ExecutionAttemptState.REJECTED, "授权在开始许可前到期", recordedAt);
-            saveWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
+            saveWork(work, nextState, null, work.unresolvedExecution(), nextState == JobWorkItemState.READY ? recordedAt : work.availableAt());
             return true;
         }
         JobWorkItemState nextState = ExecutionTransitions.afterExpiry(run, budgetAttempts(work.workItemId()), recordedAt);

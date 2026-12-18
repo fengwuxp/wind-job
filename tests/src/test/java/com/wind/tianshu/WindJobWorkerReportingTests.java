@@ -58,6 +58,38 @@ class WindJobWorkerReportingTests extends AbstractJdbcTests {
         jdbc.update("INSERT INTO report_business_result VALUES ('first', 0), ('second', 0)");
     }
 
+    /** 首次回报未送达，空闲轮询间隔长于尝试期限时仍应在期限内重发原结果，不能重新执行业务。 */
+    @Test
+    void testReportRecoversWithinAttemptDeadlineWithLongPollInterval() throws Exception {
+        JobRun run = trigger("first", Duration.ofSeconds(5));
+        CountDownLatch reported = new CountDownLatch(1);
+        List<ReportExecutionRequest> reports = new CopyOnWriteArrayList<>();
+        SchedulerClient client = mock(SchedulerClient.class, delegatesTo(server));
+        doAnswer(invocation -> {
+            ReportExecutionRequest request = invocation.getArgument(0);
+            reports.add(request);
+            if (reports.size() == 1) {
+                throw unavailable();
+            }
+            server.report(request);
+            reported.countDown();
+            return null;
+        }).when(client).report(any());
+        HandlerBinding<String> binding = new HandlerBinding<>("report-window", CAPABILITY, value -> value, this::completeBusiness);
+        WindJobWorker worker = new WindJobWorker(client, "billing", "worker", List.of(binding), 1,
+                Duration.ofSeconds(30), Duration.ofSeconds(1), Duration.ofMillis(10));
+        try {
+            worker.start();
+            assertTrue(reported.await(5, TimeUnit.SECONDS), "回报恢复不能等待下一轮空闲领取");
+            assertEquals(reports.getFirst(), reports.getLast(), "重发必须保持原尝试身份和结果");
+            assertEquals(List.of(1, 0), businessCounts());
+            assertEquals(JobRunState.SUCCEEDED, server.findRun(run.runId()).state());
+        } finally {
+            worker.shutdown();
+            assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
+        }
+    }
+
     /** 回报持续失败，原业务只执行一次；到期后能处理另一任务，原结果由 Server 保留待核实。 */
     @Test
     void testUnavailableReportsReleaseCapacityAtAttemptDeadline() throws Exception {

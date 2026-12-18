@@ -62,6 +62,10 @@ public final class WindJobWorker {
 
     private static final long RELEASE_RETRY_WINDOW = TimeUnit.SECONDS.toNanos(1);
 
+    private static final long MIN_RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
+
+    private static final long MAX_RETRY_NANOS = TimeUnit.SECONDS.toNanos(1);
+
     private final SchedulerClient scheduler;
     private final String application;
     private final String workerId;
@@ -89,7 +93,6 @@ public final class WindJobWorker {
     private final AtomicBoolean closing = new AtomicBoolean();
     private final AtomicBoolean claimingStopped = new AtomicBoolean();
     private final Map<String, ClaimBackoff> claimBackoffs = new HashMap<>();
-    private final CountDownLatch shutdownSignal = new CountDownLatch(1);
     private final CountDownLatch terminated = new CountDownLatch(1);
     private final Object lock = new Object();
     // 下列领取状态由 lock 保护。一个未确认请求预留一个位置，移交给执行器后由尝试身份占用。
@@ -236,7 +239,6 @@ public final class WindJobWorker {
             if (!closing.get()) {
                 shutdownDeadline = System.nanoTime() + reportGrace.toNanos();
                 closing.set(true);
-                shutdownSignal.countDown();
                 lock.notifyAll();
             }
         }
@@ -614,7 +616,7 @@ public final class WindJobWorker {
             } catch (RuntimeException failure) {
                 LOGGER.log(System.Logger.Level.WARNING, "执行开始结果未确认");
             }
-            if (!waitForRetry()) {
+            if (!awaitRetry(execution.validUntil, true)) {
                 return false;
             }
         }
@@ -629,14 +631,7 @@ public final class WindJobWorker {
             releaseUntil = now + Math.min(remaining, RELEASE_RETRY_WINDOW);
         }
         String requestId = UUID.randomUUID().toString();
-        boolean attempted = false;
-        while (true) {
-            if (attempted && (releaseUntil == 0 || releaseUntil - System.nanoTime() <= 0
-                    || (closing.get() && shutdownDeadline - System.nanoTime() <= 0))) {
-                LOGGER.log(System.Logger.Level.WARNING, "未开始授权的释放结果未确认");
-                return;
-            }
-            attempted = true;
+        do {
             try {
                 scheduler.releaseNotStarted(assignment.context().attemptId(), workerId, requestId, reason);
                 return;
@@ -648,50 +643,36 @@ public final class WindJobWorker {
             } catch (RuntimeException failure) {
                 LOGGER.log(System.Logger.Level.WARNING, "未开始授权的释放结果未确认");
             }
-            if (!waitForReleaseRetry(releaseUntil)) {
-                return;
-            }
-        }
+        } while (releaseUntil != 0 && awaitRetry(releaseUntil, false));
+        LOGGER.log(System.Logger.Level.WARNING, "未开始授权的释放结果未确认");
     }
 
-    private boolean waitForReleaseRetry(long releaseUntil) {
-        long remaining = releaseUntil == 0 ? 0 : releaseUntil - System.nanoTime();
-        if (closing.get()) {
-            remaining = Math.min(remaining, shutdownDeadline - System.nanoTime());
-        }
-        if (remaining <= 0) {
-            LOGGER.log(System.Logger.Level.WARNING, "未开始授权的释放结果未确认");
-            return false;
-        }
-        try {
-            long wait = Math.min(pollNanos, remaining);
-            if (closing.get()) {
-                TimeUnit.NANOSECONDS.sleep(wait);
-            } else {
-                shutdownSignal.await(wait, TimeUnit.NANOSECONDS);
-            }
-            return true;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-    }
-
-    private boolean waitForRetry() {
-        try {
-            if (closing.get()) {
-                long remaining = shutdownDeadline - System.nanoTime();
+    /** 在原期限内重放。开始请求在关闭时停止，归还和回报最多等到关闭宽限结束。 */
+    private boolean awaitRetry(long deadline, boolean stopOnShutdown) {
+        long now = System.nanoTime();
+        // 短窗口留出再次通信的时间，连续失败也不能忙等。关闭和其它请求的唤醒不能提前触发重试。
+        long delay = Math.clamp((deadline - now) / 2, MIN_RETRY_NANOS, MAX_RETRY_NANOS);
+        long retryAt = now + delay;
+        synchronized (lock) {
+            while (true) {
+                if (stopOnShutdown && closing.get()) {
+                    return false;
+                }
+                long remaining = remainingUntil(deadline);
                 if (remaining <= 0) {
                     return false;
                 }
-                TimeUnit.NANOSECONDS.sleep(Math.min(pollNanos, remaining));
-            } else {
-                shutdownSignal.await(pollNanos, TimeUnit.NANOSECONDS);
+                long wait = retryAt - System.nanoTime();
+                if (wait <= 0) {
+                    return true;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(lock, Math.min(wait, remaining));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
             }
-            return true;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return false;
         }
     }
 
@@ -791,7 +772,7 @@ public final class WindJobWorker {
     }
 
     private void reportUntilResolved(ReportExecutionRequest report, ActiveExecution execution) {
-        while (reportRemaining(execution) > 0) {
+        while (remainingUntil(execution.reportUntil) > 0) {
             try {
                 if (sendReport(report, execution)) {
                     return;
@@ -808,11 +789,8 @@ public final class WindJobWorker {
             } catch (RuntimeException failure) {
                 LOGGER.log(System.Logger.Level.WARNING, "执行回报结果未确认");
             }
-            try {
-                waitForReportRetry(execution);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return;
+            if (!awaitRetry(execution.reportUntil, false)) {
+                break;
             }
         }
         LOGGER.log(System.Logger.Level.WARNING, "回报等待已结束，执行结果仍未确认，attemptId=" + report.attemptId());
@@ -822,7 +800,7 @@ public final class WindJobWorker {
     private boolean sendReport(ReportExecutionRequest report, ActiveExecution execution) throws InterruptedException {
         FutureTask<Void> call = new FutureTask<>(() -> {
             synchronized (lock) {
-                if (reportRemaining(execution) <= 0) {
+                if (remainingUntil(execution.reportUntil) <= 0) {
                     throw new SchedulerException(SchedulerError.UNAVAILABLE, "回报窗口已结束");
                 }
             }
@@ -837,12 +815,12 @@ public final class WindJobWorker {
         };
         try {
             synchronized (lock) {
-                if (reportRemaining(execution) <= 0) {
+                if (remainingUntil(execution.reportUntil) <= 0) {
                     return false;
                 }
                 reportingPool.execute(call);
                 while (!call.isDone()) {
-                    long remaining = reportRemaining(execution);
+                    long remaining = remainingUntil(execution.reportUntil);
                     if (remaining <= 0) {
                         return false;
                     }
@@ -869,28 +847,14 @@ public final class WindJobWorker {
         }
     }
 
-    private long reportRemaining(ActiveExecution execution) {
+    private long remainingUntil(long deadline) {
         boolean stopping = closing.get();
         long now = System.nanoTime();
-        long remaining = execution.reportUntil - now;
+        long remaining = deadline - now;
         if (stopping) {
             remaining = Math.min(remaining, shutdownDeadline - now);
         }
         return remaining;
-    }
-
-    /** 关闭信号只收紧等待期限，不提前发起下一次回报。 */
-    private void waitForReportRetry(ActiveExecution execution) throws InterruptedException {
-        long retryAt = System.nanoTime() + pollNanos;
-        synchronized (lock) {
-            while (true) {
-                long remaining = Math.min(retryAt - System.nanoTime(), reportRemaining(execution));
-                if (remaining <= 0) {
-                    return;
-                }
-                TimeUnit.NANOSECONDS.timedWait(lock, remaining);
-            }
-        }
     }
 
     private long expiry(Instant sample, Instant expires, long sent, long received) {

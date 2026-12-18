@@ -1,5 +1,7 @@
 package com.wind.tianshu;
 
+import com.wind.tianshu.client.HandlerBinding;
+import com.wind.tianshu.client.WindJobWorker;
 import com.wind.tianshu.enums.ExecutionAttemptState;
 import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.JobRunState;
@@ -18,6 +20,7 @@ import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
+import com.wind.tianshu.server.WindJobServer;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
@@ -42,17 +45,18 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -323,23 +327,73 @@ class JdbcSchedulerStoreTests {
         }
     }
 
+    /** 同一处理器有两个任务，未开始的授权归还后先服务仍在等待的任务，原片仍可立即接手。 */
+    @Test
+    void testReleasedGrantYieldsToWaitingJobWithSameHandler() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
+            for (JobKey key : List.of(KEY, new JobKey(KEY.application(), "other"))) {
+                create(first, key, 1);
+                first.acceptShardRun(key, 1, "trigger", Instant.EPOCH, null);
+            }
+            var original = first.claimShards(claim(KEY.application(), "worker", "first", 1), LEASE).getFirst();
+            first.releaseNotStarted(original.context().attemptId(), "worker", "release", "授权剩余时间不足");
+            second.releaseNotStarted(original.context().attemptId(), "worker", "release", "授权剩余时间不足");
+
+            var waiting = second.claimShards(claim(KEY.application(), "worker", "next", 1), LEASE).getFirst();
+            assertNotEquals(original.context().jobKey(), waiting.context().jobKey(), "同一分片反复退回不能饿死另一任务");
+            var recovered = first.claimShards(claim(KEY.application(), "peer", "recover", 1), LEASE).getFirst();
+            assertEquals(original.context().shardRunId(), recovered.context().shardRunId());
+            assertEquals(2, recovered.context().attemptNumber());
+            assertEquals(ExecutionAttemptState.REJECTED, first.findAttempt(original.context().attemptId()).state());
+        }
+    }
+
+    /** 短任务的尝试期限等于 Worker 安全余量，未设整轮期限；同一 Handler 上的正常任务仍应完成。 */
+    @Test
+    void testUnusableGrantDoesNotStarveAnotherJobOnSameWorker() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            WindJobServer server = new WindJobServer(store, Clock.systemUTC(), LEASE);
+            server.declareHandler(KEY.application(), "scan", CAPABILITY);
+            Duration margin = Duration.ofSeconds(1);
+            var policy = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, margin, null);
+            server.createJob(KEY, "scan", "short", policy, JobDefinitionState.ENABLED);
+            var shortRun = server.triggerJob(KEY, "short", null);
+            JobKey other = new JobKey(KEY.application(), "normal");
+            server.createJob(other, "scan", "normal", POLICY, JobDefinitionState.ENABLED);
+            var normalRun = server.triggerJob(other, "normal", null);
+            AtomicInteger handled = new AtomicInteger();
+            var binding = new HandlerBinding<String>("scan", CAPABILITY, value -> value, (input, execution) -> handled.incrementAndGet());
+            WindJobWorker worker = new WindJobWorker(server, KEY.application(), "worker", List.of(binding), 1,
+                    Duration.ofSeconds(1), Duration.ofSeconds(5), margin);
+            try {
+                worker.start();
+                await(() -> server.findRun(normalRun.runId()).state() == JobRunState.SUCCEEDED);
+            } finally {
+                worker.shutdown();
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
+            }
+            assertEquals(1, handled.get());
+            var shortWork = store.queryWorkItems(shortRun.runId(), null, 1).getFirst();
+            assertEquals(JobWorkItemState.READY, shortWork.state());
+            assertEquals(ExecutionAttemptState.REJECTED, store.queryAttempts(shortWork.workItemId(), 0, 1).getFirst().state());
+        }
+    }
+
     /** 前128个READY工作均不匹配能力时仍能检查后页，不能让有能力的后页任务永久饥饿。 */
     @Test
     void testClaimFindsMatchingHandlerBeyondFirstCandidatePage() throws Exception {
         try (Database database = new Database(SHARED_SCHEMA);
              JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore second = open(database.source())) {
-            Map<String, String> orderedWorkHandlers = new TreeMap<>();
-            for (int index = 0; index < 129; index++) {
-                String handler = "page-handler-" + index;
-                JobKey key = new JobKey(KEY.application(), "page-job-" + index);
-                first.declareHandler(key.application(), handler, CAPABILITY);
-                first.createJob(key, handler, "page-input-" + index, POLICY, JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
-                var run = first.acceptShardRun(key, 1, "trigger", Instant.EPOCH, null);
-                var work = first.queryWorkItems(run.runId(), null, 1).getFirst();
-                orderedWorkHandlers.put(work.workItemId(), handler);
-            }
-            String lastWork = orderedWorkHandlers.keySet().stream().toList().getLast();
-            String lastHandler = orderedWorkHandlers.get(lastWork);
+            create(first, KEY, 128);
+            var earlier = first.acceptShardRun(KEY, 1, "earlier", Instant.EPOCH, null);
+            await(() -> database.now().isAfter(earlier.acceptedAt()));
+            String lastHandler = "late-handler";
+            JobKey key = new JobKey(KEY.application(), "late-job");
+            first.declareHandler(key.application(), lastHandler, CAPABILITY);
+            first.createJob(key, lastHandler, "late-input", POLICY, JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
+            var run = first.acceptShardRun(key, 1, "later", Instant.EPOCH, null);
+            String lastWork = first.queryWorkItems(run.runId(), null, 1).getFirst().workItemId();
             var request = new ClaimWorkRequest(KEY.application(), "late-page-worker", "late-page-claim", Map.of(lastHandler, CAPABILITY), 1, true);
             var grants = second.claimShards(request, LEASE);
             assertEquals(1, grants.size(), "匹配的READY工作不能因前页能力不匹配而不可领取");
