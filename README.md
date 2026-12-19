@@ -335,11 +335,13 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 
 `CONFIRM_EXECUTION_SAFE` 独立确认旧执行不再产生冲突副作用；业务确认不自动解除该风险，也不授权重跑。风险解除与业务确认可按实际核实顺序提交，其他分片仍执行时也可核实已UNKNOWN分片。框架校验引用与版本，不能替代操作者核实外部证据。当前核实能力可通过Java、管理HTTP和网页使用；核实后可通过下方 Java、管理 HTTP 或网页重跑入口明确受理。 真实业务写入后核实、追加更正和文件重开用例见 [UnknownBusinessResolutionTests](tests/src/test/java/com/wind/tianshu/UnknownBusinessResolutionTests.java)。
 
-**3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`；它通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 声明能力并启动领取，容量、开始许可、续租和结果回报由框架管理。实际进程每次启动应生成新的 workerId；示例的固定名称只用于测试。Spring应用可使用上方Starter装配参数和生命周期，非Spring应用继续显式管理。
+**3. 启动应用内 Worker。** 非 Spring 应用显式组装 `WindJobWorker`，每个进程生成新的 workerId。Worker 通过 `SchedulerClient` 通信，不访问调度数据库。`start()` 同步声明所有绑定，成功后才开始领取和上报实例状态。若声明失败，已提交的声明保留，尚未关闭的 Java Worker 可由宿主显式重试启动。使用 Starter 时，首次声明失败会使应用上下文启动失败。
 
 **4. 由管理入口建立任务并触发。** 使用 `WindJobScheduler.createJob` 指定默认参数、执行策略和分片，再使用 `triggerJob` 受理运行。创建是管理动作，不应照搬成每次业务应用启动都覆盖配置；示例每次从空库建立任务。NONE 策略允许在应用启动前保存定义；正式运行受理仍必须已有兼容处理能力，人工触发缺少声明时返回 STATE_CONFLICT。高恢复策略连配置也依赖已登记能力，示例先启动 Worker。一次逻辑触发使用稳定 requestId，超时重试复用它及原参数；新的业务运行使用新的请求身份。
 
-**5. 查询结果并正确退出。** `triggerJob` 返回表示已受理；通过 `findRun`、`queryWorkItems`、`queryAttempts` 查看运行、分片和尝试。当前分片持久视图仍为过渡类型 `JobWorkItem`，不要根据 workKey 猜测片号。Server 的恢复扫描需要显式启动。关闭时停止 Worker 领取、等待业务和回报收敛，关闭 Server 扫描并等待退出；发送 shutdown 不等于业务已停止。
+**5. 查询结果并正确退出。** `triggerJob` 返回表示已受理。通过 `findRun`、`queryWorkItems`、`queryAttempts` 查看运行、分片和尝试。当前分片持久视图仍为过渡类型 `JobWorkItem`，不要根据 workKey 猜测片号。直接组装 Server 时需显式启动恢复扫描，关闭时停止扫描并等待退出。
+
+直接使用 Java Worker 时，先调用 `shutdown()` 或 `shutdown(reportGrace)`，再等待 `awaitTermination(timeout)` 返回 `true`，最后关闭宿主提供的通信客户端。即使在声明第一个 Handler 时关闭，Worker 也会等该调用返回后才确认退出，后续绑定不会继续声明。若等待返回 `false`，保留客户端并稍后再次等待。请为通信请求配置有限超时，回报宽限不能强制结束声明或业务调用。关闭后的实例不能重新启动。见[启动与关闭用例](tests/src/test/java/com/wind/tianshu/WorkerStatusTests.java)。
 
 人工核实后，可信管理宿主可调用 `queryWorkItemResolutions(workItemId, afterVersion, limit)` 查看动作、原因、依据引用、操作人、首次处置时间及当时工作快照。首屏传 `0`，后续页用上一页末条 `result().version()`；按版本升序，版本不要求连续。同一请求重放不追加记录，后续核实不覆盖旧快照；核实执行风险不把原 UNKNOWN 或 Attempt 改为成功。查询不可用时抛错，不能按无历史处理。可编译用例见 [WorkItemResolutionHistoryTests](tests/src/test/java/com/wind/tianshu/WorkItemResolutionHistoryTests.java)。此能力同时提供管理HTTP/网页入口；访问范围由宿主确认，操作人字段本身不构成认证。
 

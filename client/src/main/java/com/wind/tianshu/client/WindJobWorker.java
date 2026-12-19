@@ -86,15 +86,16 @@ public final class WindJobWorker {
     private final AtomicInteger stoppedExecutionPools = new AtomicInteger();
     private final AtomicBoolean statusQueued = new AtomicBoolean();
     private final AtomicBoolean statusFinished = new AtomicBoolean();
-    private volatile boolean observing;
+    private volatile boolean started;
     // 只有取得轮询权的线程访问去重记录，业务线程退出不能提前抹掉重放保护。
     private final Map<String, Long> seen = new HashMap<>();
-    private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closing = new AtomicBoolean();
     private final AtomicBoolean claimingStopped = new AtomicBoolean();
     private final Map<String, ClaimBackoff> claimBackoffs = new HashMap<>();
     private final CountDownLatch terminated = new CountDownLatch(1);
     private final Object lock = new Object();
+    // 启动声明运行在调用方线程，和领取一样在 lock 下登记，通信在锁外进行。
+    private boolean starting;
     // 下列领取状态由 lock 保护。一个未确认请求预留一个位置，移交给执行器后由尝试身份占用。
     private final Set<String> activeAttempts = new HashSet<>();
     private @Nullable ClaimWorkRequest pending;
@@ -199,23 +200,42 @@ public final class WindJobWorker {
         };
     }
 
+    /**
+     * 同步声明全部处理器，成功后才启动领取和实例观察。声明失败时保留已提交的能力，未关闭时可重试。
+     * 关闭不会中断在途声明，声明返回后停止启动，不再声明其余处理器。
+     *
+     * @throws IllegalStateException 正在启动、已经启动或已请求关闭
+     * @throws SchedulerException 声明被拒绝或结果未确认
+     */
     public void start() {
-        if (closing.get() || !started.compareAndSet(false, true)) {
-            throw new IllegalStateException("执行器已启动或关闭");
+        synchronized (lock) {
+            if (starting || started || closing.get()) {
+                throw new IllegalStateException("执行器已启动或关闭");
+            }
+            starting = true;
         }
         try {
-            capabilities.forEach((key, capability) -> scheduler.declareHandler(application, key, capability));
+            for (var entry : capabilities.entrySet()) {
+                checkStartupOpen();
+                scheduler.declareHandler(application, entry.getKey(), entry.getValue());
+            }
             synchronized (lock) {
-                if (closing.get()) {
-                    throw new IllegalStateException("执行器已关闭");
-                }
-                observing = true;
+                checkStartupOpen();
+                started = true;
                 pollingTask = controlPool.scheduleWithFixedDelay(this::poll, 0, pollNanos, TimeUnit.NANOSECONDS);
                 statusTask = observationPool.scheduleWithFixedDelay(this::requestStatus, 0, statusIntervalNanos, TimeUnit.NANOSECONDS);
             }
-        } catch (RuntimeException failure) {
-            started.set(false);
-            throw failure;
+        } finally {
+            synchronized (lock) {
+                starting = false;
+            }
+            finishIfIdle();
+        }
+    }
+
+    private void checkStartupOpen() {
+        if (closing.get()) {
+            throw new IllegalStateException("执行器已关闭");
         }
     }
 
@@ -251,7 +271,7 @@ public final class WindJobWorker {
     }
 
     /**
-     * 等待业务、控制、回报及观察资源实际退出；超时不证明业务或远端请求已经停止。
+     * 等待在途启动声明结束，以及业务、控制、回报和观察资源实际退出。超时不证明业务或远端请求已经停止。
      *
      * @param timeout 本次等待的非负总时限
      * @return 所有自有执行资源均已退出时为 true；忽略中断的在途调用会继续阻止退出成功
@@ -284,7 +304,7 @@ public final class WindJobWorker {
 
     /** 生命周期信号只合并成一个待发观察，容量变化由周期快照承接，不按任务建立上报队列。 */
     private void requestStatus() {
-        if (!observing || statusFinished.get() || !statusQueued.compareAndSet(false, true)) {
+        if (!started || statusFinished.get() || !statusQueued.compareAndSet(false, true)) {
             return;
         }
         try {
@@ -336,7 +356,7 @@ public final class WindJobWorker {
         if (stoppedExecutionPools.incrementAndGet() != 3) {
             return;
         }
-        if (observing) {
+        if (started) {
             requestStatus();
         } else {
             statusFinished.set(true);
@@ -892,7 +912,7 @@ public final class WindJobWorker {
             return;
         }
         synchronized (lock) {
-            if (polling || !activeAttempts.isEmpty()) {
+            if (starting || polling || !activeAttempts.isEmpty()) {
                 return;
             }
             pending = null;

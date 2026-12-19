@@ -11,6 +11,7 @@ import com.wind.tianshu.enums.WorkerPhase;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.WorkerObservation;
@@ -24,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -34,6 +36,8 @@ import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -317,6 +321,78 @@ class WorkerStatusTests extends AbstractJdbcTests {
         }
     }
 
+    /** Server 已接受第一项声明但响应未返回。关闭应立即停止接纳新声明，退出须等在途声明结束。 */
+    @Test
+    void testShutdownDuringDeclarationWaitsAndSkipsRemainingBindings() throws Exception {
+        CompletableFuture<String> declared = new CompletableFuture<>();
+        CountDownLatch releaseResponse = new CountDownLatch(1);
+        SchedulerClient client = mock(SchedulerClient.class, delegatesTo(server));
+        doAnswer(invocation -> {
+            String handler = invocation.getArgument(1);
+            server.declareHandler(invocation.getArgument(0), handler, invocation.getArgument(2));
+            declared.complete(handler);
+            assertTrue(releaseResponse.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(client).declareHandler(anyString(), anyString(), any());
+        WindJobWorker worker = workerWithTwoBindings(client);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            try {
+                var startup = pool.submit(worker::start);
+                String first = declared.get(5, TimeUnit.SECONDS);
+                var duplicate = pool.submit(worker::start);
+                var rejected = assertThrows(ExecutionException.class, () -> duplicate.get(2, TimeUnit.SECONDS));
+                assertInstanceOf(IllegalStateException.class, rejected.getCause());
+                JobRun run = server.triggerJob(createJob(first).key(), "trigger", null);
+                pool.submit(() -> worker.shutdown()).get(2, TimeUnit.SECONDS);
+                assertFalse(worker.awaitTermination(Duration.ofMillis(150)), "声明仍占用通信资源时不能确认退出");
+                releaseResponse.countDown();
+                var failure = assertThrows(ExecutionException.class, () -> startup.get(5, TimeUnit.SECONDS));
+                assertInstanceOf(IllegalStateException.class, failure.getCause());
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
+
+                String other = first.equals("scan") ? "archive" : "scan";
+                assertNull(createJob(other).handlerCapability(), "关闭后不应再向 Server 声明其余处理器");
+                assertTrue(server.queryWorkers(APPLICATION, null, 1).isEmpty());
+                var work = server.queryWorkItems(run.runId(), null, 1).getFirst();
+                assertTrue(server.queryAttempts(work.workItemId(), 0, 1).isEmpty());
+                assertThrows(IllegalStateException.class, worker::start);
+            } finally {
+                releaseResponse.countDown();
+                worker.shutdown();
+                assertTrue(worker.awaitTermination(Duration.ofSeconds(5)));
+            }
+        }
+    }
+
+    /** 直接接入在部分声明失败后可显式重试，全部绑定就绪才对外报告可执行。 */
+    @Test
+    void testRetryStartupAfterPartialDeclarationFailure() throws Exception {
+        SchedulerClient client = mock(SchedulerClient.class, delegatesTo(server));
+        AtomicInteger declarations = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (declarations.incrementAndGet() == 2) {
+                throw new SchedulerException(SchedulerError.UNAVAILABLE, "声明暂不可用");
+            }
+            server.declareHandler(invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2));
+            return null;
+        }).when(client).declareHandler(anyString(), anyString(), any());
+        WindJobWorker worker = workerWithTwoBindings(client);
+        try {
+            assertEquals(SchedulerError.UNAVAILABLE, assertThrows(SchedulerException.class, worker::start).getError());
+            assertTrue(server.queryWorkers(APPLICATION, null, 1).isEmpty());
+            worker.start();
+            var running = awaitStatus(value -> value.status().phase() == WorkerPhase.RUNNING);
+            assertEquals(Map.of("scan", CAPABILITY, "archive", CAPABILITY), running.status().handlerCapabilities());
+            assertEquals(CAPABILITY, createJob("scan").handlerCapability());
+            assertEquals(CAPABILITY, createJob("archive").handlerCapability());
+            assertThrows(IllegalStateException.class, worker::start);
+        } finally {
+            worker.shutdown();
+            assertTrue(worker.awaitTermination(Duration.ofSeconds(5)));
+        }
+        assertEquals(WorkerPhase.STOPPED, server.queryWorkers(APPLICATION, null, 1).getFirst().status().phase());
+    }
+
     /** 声明仍在途时关闭，不启动观察或遗留线程；启动失败后仍可完成资源收尾。 */
     @Test
     void testShutdownDuringFailedStartupDoesNotStartObservation() throws Exception {
@@ -341,9 +417,11 @@ class WorkerStatusTests extends AbstractJdbcTests {
             var startup = starter.submit(worker::start);
             assertTrue(declarationEntered.await(5, TimeUnit.SECONDS));
             worker.shutdown();
+            assertFalse(worker.awaitTermination(Duration.ofMillis(150)), "声明失败返回前仍在使用通信资源");
             assertFalse(observationEntered.await(1, TimeUnit.SECONDS), "绑定未完整声明前不能启动观察线程");
             releaseDeclaration.countDown();
-            assertThrows(ExecutionException.class, () -> startup.get(5, TimeUnit.SECONDS));
+            var failure = assertThrows(ExecutionException.class, () -> startup.get(5, TimeUnit.SECONDS));
+            assertEquals(SchedulerError.UNAVAILABLE, assertInstanceOf(SchedulerException.class, failure.getCause()).getError());
             assertTrue(worker.awaitTermination(Duration.ofSeconds(3)));
         } finally {
             releaseDeclaration.countDown();
@@ -364,10 +442,20 @@ class WorkerStatusTests extends AbstractJdbcTests {
                 Duration.ofMillis(25), Duration.ofMillis(100), Duration.ofMillis(10), Duration.ofMillis(25));
     }
 
+    private WindJobWorker workerWithTwoBindings(SchedulerClient client) {
+        var scan = new HandlerBinding<String>("scan", CAPABILITY, value -> value, (parameters, execution) -> { });
+        var archive = new HandlerBinding<String>("archive", CAPABILITY, value -> value, (parameters, execution) -> { });
+        return new WindJobWorker(client, APPLICATION, "worker", List.of(scan, archive), 1,
+                Duration.ofMillis(25), Duration.ofMillis(100), Duration.ofMillis(10));
+    }
+
     private JobRun trigger() {
-        JobKey key = new JobKey(APPLICATION, "status-job");
-        server.createJob(key, "scan", "input", new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofSeconds(20), null), JobDefinitionState.ENABLED);
-        return server.triggerJob(key, "trigger", null);
+        return server.triggerJob(createJob("scan").key(), "trigger", null);
+    }
+
+    private JobDefinition createJob(String handler) {
+        var policy = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofSeconds(20), null);
+        return server.createJob(new JobKey(APPLICATION, "status-" + handler), handler, "input", policy, JobDefinitionState.ENABLED);
     }
 
     private WorkerObservation awaitStatus(Predicate<WorkerObservation> condition) throws InterruptedException {
