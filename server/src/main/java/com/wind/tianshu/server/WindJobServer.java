@@ -430,6 +430,11 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
         return reconcileOpenRuns(afterRunId, pageSize, null);
     }
 
+    /** 宿主启动和就绪采样只验证候选页可读。单条快照的处理结果由恢复扫描独立报告。 */
+    public void checkStorage() {
+        recovery.queryRecoveryCandidates(null, 1);
+    }
+
     private @Nullable String reconcileOpenRuns(@Nullable String afterRunId, int pageSize, @Nullable ScanRound round) {
         if (pageSize < 1) {
             throw new IllegalArgumentException("分页大小必须为正数");
@@ -440,8 +445,8 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
         if (round != null) {
             round.clearTarget();
         }
-        List<JobRun> runs = recovery.queryOpenRuns(afterRunId, pageSize);
-        for (JobRun run : runs) {
+        List<JobRunRecovery.Candidate> runs = recovery.queryRecoveryCandidates(afterRunId, pageSize);
+        for (var run : runs) {
             if (reconciliationStopped) {
                 return null;
             }
@@ -449,7 +454,7 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
                 round.examine(run.jobKey(), run.runId());
             }
             try {
-                recovery.reconcileRun(run, pageSize, () -> reconciliationStopped);
+                recovery.reconcileRun(run.load(), pageSize, () -> reconciliationStopped);
             } catch (SchedulerException failure) {
                 if (!isolatedRunFailure(failure.getError())) {
                     throw failure;

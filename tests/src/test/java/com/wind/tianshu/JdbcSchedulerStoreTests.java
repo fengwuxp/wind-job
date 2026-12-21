@@ -285,9 +285,9 @@ class JdbcSchedulerStoreTests {
         }
     }
 
-    /** 首次归档必须拒绝与持久身份错配的尝试快照，修复后仍能从原批次开始写入。 */
+    /** 归档、历史查询和开始许可都必须拒绝错配的尝试快照，修复后仍能从原批次开始写入。 */
     @ParameterizedTest
-    @ValueSource(strings = {"attemptId", "workItemId", "workerId"})
+    @ValueSource(strings = {"attemptId", "workItemId", "workerId", "attemptNumber"})
     void testArchiveRejectsMismatchedAttemptSnapshot(String field, @TempDir Path directory) throws Exception {
         try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source());
              AttemptLogArchive archive = archive(directory, store)) {
@@ -295,13 +295,20 @@ class JdbcSchedulerStoreTests {
             String attemptId = context.attemptId();
             String original = database.jdbc.queryForObject("SELECT snapshot FROM t_tianshu_attempt", String.class);
             ObjectNode snapshot = (ObjectNode) MAPPER.readTree(original);
-            snapshot.put(field, "other");
+            if (field.equals("attemptNumber")) {
+                snapshot.put(field, context.attemptNumber() + 1);
+            } else {
+                snapshot.put(field, "other");
+            }
             assertEquals(1, database.jdbc.update("UPDATE t_tianshu_attempt SET snapshot=?", MAPPER.writeValueAsString(snapshot)));
             ObjectNode body = MAPPER.createObjectNode().put("lastSequence", 0).put("finished", true);
             body.putArray("events");
             assertError(SchedulerError.STATE_CONFLICT, () -> archive.append(KEY.application(), "node", attemptId, 1, body));
+            assertError(SchedulerError.STATE_CONFLICT, () -> store.queryAttempts(context.shardRunId(), 0, 1));
+            assertError(SchedulerError.STATE_CONFLICT, () -> store.startAttempt(attemptId, "node", "start"));
 
             assertEquals(1, database.jdbc.update("UPDATE t_tianshu_attempt SET snapshot=?", original));
+            assertEquals(ExecutionAttemptState.GRANTED, store.findAttempt(attemptId).state());
             assertEquals("UNKNOWN", archive.query(KEY.application(), attemptId, 0, 10).path("state").stringValue());
             assertEquals(AttemptLogArchive.Outcome.ACCEPTED, archive.append(KEY.application(), "node", attemptId, 1, body));
             var page = archive.query(KEY.application(), attemptId, 0, 10);
@@ -458,6 +465,92 @@ class JdbcSchedulerStoreTests {
             server.report(new ReportExecutionRequest(active.attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null));
             assertEquals(JobWorkItemState.SUCCEEDED, first.findWorkItem(active.shardRunId()).state());
             assertEquals(JobRunState.CANCELLED, first.findRun(run.runId()).state());
+        }
+    }
+
+    /** 同一 Worker 的两片均已启动。尝试或工作快照错指第二片时，回报不能改写任一授权、分片或回执。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"attempt", "work"})
+    void testReportRejectsSnapshotFromAnotherActiveShard(String table) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            create(store, KEY, 2);
+            store.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var grants = store.claimShards(claim(KEY.application(), "worker", "both", 2), LEASE);
+            assertEquals(2, grants.size());
+            var first = grants.getFirst().context();
+            var second = grants.getLast().context();
+            store.startAttempt(first.attemptId(), "worker", "start-one");
+            store.startAttempt(second.attemptId(), "worker", "start-two");
+            var report = new ReportExecutionRequest(first.attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null);
+            var server = new WindJobServer(store, Clock.systemUTC(), LEASE);
+
+            boolean attempt = table.equals("attempt");
+            byte[] firstId = (attempt ? first.attemptId() : first.shardRunId()).getBytes(StandardCharsets.UTF_16BE);
+            byte[] secondId = (attempt ? second.attemptId() : second.shardRunId()).getBytes(StandardCharsets.UTF_16BE);
+            String select = "SELECT snapshot FROM t_tianshu_" + table + " WHERE " + table + "_id=?";
+            String update = "UPDATE t_tianshu_" + table + " SET snapshot=? WHERE " + table + "_id=?";
+            String original = database.jdbc.queryForObject(select, String.class, firstId);
+            String misplaced = database.jdbc.queryForObject(select, String.class, secondId);
+            assertEquals(1, database.jdbc.update(update, misplaced, firstId));
+            assertError(SchedulerError.STATE_CONFLICT, () -> server.report(report));
+            assertEquals(0, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='report'", Integer.class));
+            assertEquals(2, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_attempt a JOIN t_tianshu_work w "
+                    + "ON w.work_id=a.work_id AND w.current_attempt=a.attempt_id "
+                    + "WHERE a.state='ACTIVE' AND w.state='CLAIMED' AND a.finished_second IS NULL", Integer.class));
+
+            assertEquals(1, database.jdbc.update(update, original, firstId));
+            server.report(report);
+            assertEquals(ExecutionAttemptState.SUCCEEDED, store.findAttempt(first.attemptId()).state());
+            assertEquals(JobWorkItemState.SUCCEEDED, store.findWorkItem(first.shardRunId()).state());
+            assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(second.attemptId()).state());
+            assertEquals(JobWorkItemState.CLAIMED, store.findWorkItem(second.shardRunId()).state());
+            assertEquals(1, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='report' AND request_key=?",
+                    Integer.class, first.attemptId().getBytes(StandardCharsets.UTF_16BE)));
+        }
+    }
+
+    /** 锁定任务后不能沿错配的定义快照修改另一个任务。 */
+    @Test
+    void testStateChangeRejectsSnapshotFromAnotherJob() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            JobKey other = new JobKey(KEY.application(), "other");
+            create(store, KEY, 1);
+            var original = create(store, other, 1);
+            assertEquals(1, database.jdbc.update("UPDATE t_tianshu_job SET snapshot=? WHERE job_name=?",
+                    MAPPER.writeValueAsString(original), KEY.name().getBytes(StandardCharsets.UTF_16BE)));
+            assertError(SchedulerError.STATE_CONFLICT, () -> store.changeJobState(KEY, 1, JobDefinitionState.PAUSED));
+            assertEquals(2, database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_job WHERE state='ENABLED' AND version=1", Integer.class));
+            assertEquals(original, store.findJob(other));
+        }
+    }
+
+    /** 损坏的运行不得被授权，同应用其他任务仍可领取。修复后原分片保持原身份可继续执行。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"invalid-json", "handlerKey", "parameters", "scheduledAt", "acceptedAt", "executionPolicy"})
+    void testClaimContinuesPastDamagedRun(String damage) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            create(store, KEY, 1);
+            var broken = store.acceptShardRun(KEY, 1, "broken", Instant.EPOCH, null);
+            JobKey other = new JobKey(KEY.application(), "healthy");
+            create(store, other, 1);
+            var healthy = store.acceptShardRun(other, 1, "healthy", Instant.EPOCH, null);
+            byte[] id = broken.runId().getBytes(StandardCharsets.UTF_16BE);
+            String original = database.jdbc.queryForObject("SELECT snapshot FROM t_tianshu_run WHERE run_id=?", String.class, id);
+            String update = "UPDATE t_tianshu_run SET snapshot=? WHERE run_id=?";
+            String damaged = "{";
+            if (!damage.equals("invalid-json")) {
+                ObjectNode snapshot = (ObjectNode) MAPPER.readTree(original);
+                snapshot.remove(damage);
+                damaged = MAPPER.writeValueAsString(snapshot);
+            }
+            assertEquals(1, database.jdbc.update(update, damaged, id));
+            var grants = store.claimShards(claim(KEY.application(), "worker", "both", 2), LEASE);
+            assertEquals(1, grants.size());
+            assertEquals(healthy.runId(), grants.getFirst().context().runId());
+            assertEquals(1, database.count("t_tianshu_attempt"));
+            assertEquals(1, database.jdbc.update(update, original, id));
+            var recovered = store.claimShards(claim(KEY.application(), "worker", "retry", 1), LEASE);
+            assertEquals(broken.runId(), recovered.getFirst().context().runId());
         }
     }
 

@@ -566,8 +566,14 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         claimScan:
         while (true) {
             Iterator<JobWorkItem> candidates;
+            Map<String, JobRun> embeddedRuns = null;
             if (selectedWorks == null) {
-                candidates = readyWorks(request, now, afterWork).iterator();
+                List<JobWorkItem> page = readyWorks(request, now, afterWork);
+                if (page.isEmpty()) {
+                    break;
+                }
+                embeddedRuns = facts.candidateRuns(page);
+                candidates = page.iterator();
             } else {
                 candidates = selectedWorks.stream().map(id -> required(findWorkItem(id))).iterator();
             }
@@ -580,7 +586,11 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 if (work.state() != JobWorkItemState.READY || work.availableAt().isAfter(now)) {
                     continue;
                 }
-                JobRun run = required(findRun(work.runId()));
+                // 内嵌模式候选与授权同处串行事务。共享模式在锁后逐项重读，不能以预选结果授权。
+                JobRun run = embeddedRuns == null ? required(findRun(work.runId())) : embeddedRuns.get(work.runId());
+                if (run == null) {
+                    continue;
+                }
                 boolean applicationMatches = run.jobKey().application().equals(request.application());
                 boolean handlerMatches = request.handlerKeys().contains(run.handlerKey());
                 if (!applicationMatches || !handlerMatches || ExecutionTransitions.isStopped(run, now)) {
@@ -1022,10 +1032,15 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     @Override
     public List<JobRun> queryOpenRuns(@Nullable String afterRunId, int limit) {
+        return queryRecoveryCandidates(afterRunId, limit).stream().map(Candidate::load).toList();
+    }
+
+    @Override
+    public List<Candidate> queryRecoveryCandidates(@Nullable String afterRunId, int limit) {
         return atomic(() -> {
             requireState(limit > 0, "分页参数不合法");
             return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.RUN_COLUMNS + " FROM t_tianshu_run WHERE state='OPEN' AND run_id>? ORDER BY run_id LIMIT ?",
-                    facts.runRow, cursor(afterRunId), limit));
+                    (rs, row) -> facts.recoveryCandidate(rs), cursor(afterRunId), limit));
         });
     }
 
@@ -1135,7 +1150,10 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 if (selected.size() == CLAIM_PAGE_SIZE) {
                     return selected;
                 }
-                JobRun run = required(runs.get(work.runId()));
+                JobRun run = runs.get(work.runId());
+                if (run == null) {
+                    continue;
+                }
                 if (available == 0) {
                     // 只保留本页已选任务的后备片。并发夺走首片时可继续领取，不额外锁其它任务。
                     if (jobs.contains(run.jobKey())) {
@@ -1228,7 +1246,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     private List<JobWorkItem> readyWorks(ClaimWorkRequest request, Instant now, @Nullable JobWorkItem after) {
         Instant afterTime = after == null ? Instant.MIN : after.availableAt();
         byte[] afterId = after == null ? new byte[0] : identity(after.workItemId());
-        return facts.jdbc.query("SELECT w.snapshot,w.state,w.version,w.current_attempt,w.unresolved,w.available_second,w.available_nano FROM t_tianshu_work w "
+        return facts.jdbc.query("SELECT w.work_id,w.run_id,w.work_key,w.shard_index,w.snapshot,w.state,w.version,w.current_attempt,"
+                + "w.unresolved,w.available_second,w.available_nano FROM t_tianshu_work w "
                 + "JOIN t_tianshu_run r ON r.run_id=w.run_id WHERE r.application=? AND r.state='OPEN' AND w.state='READY' "
                 + "AND (w.available_second<? OR (w.available_second=? AND w.available_nano<=?)) "
                 + "AND (w.available_second,w.available_nano,w.work_id)>(?,?,?) "

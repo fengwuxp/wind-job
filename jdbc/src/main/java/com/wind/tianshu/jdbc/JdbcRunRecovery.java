@@ -96,7 +96,7 @@ final class JdbcRunRecovery {
 
     /** 借助不可变的归属链定位回报所属运行，写入前仍须锁定任务并重读运行状态。 */
     private @Nullable JobRun reportedRun(String attemptId) {
-        return facts.one(facts.jdbc.query("SELECT r.snapshot,r.state,r.version,r.cancel_second,r.cancel_nano FROM t_tianshu_attempt a "
+        return facts.one(facts.jdbc.query("SELECT r.run_id,r.application,r.job_name,r.snapshot,r.state,r.version,r.cancel_second,r.cancel_nano FROM t_tianshu_attempt a "
                 + "JOIN t_tianshu_work w ON w.work_id=a.work_id JOIN t_tianshu_run r ON r.run_id=w.run_id "
                 + "WHERE a.attempt_id=?", facts.runRow, identity(attemptId)));
     }

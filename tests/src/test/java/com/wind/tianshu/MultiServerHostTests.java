@@ -18,6 +18,7 @@ import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobSchedule;
 import com.wind.tianshu.model.JobSpec;
 import com.wind.tianshu.model.Sharding;
+import com.wind.tianshu.server.WindJobServer;
 import com.wind.tianshu.server.bootstrap.WindJobServerHost;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
@@ -27,6 +28,8 @@ import com.wind.tianshu.jdbc.JdbcSchedulerStore;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -42,8 +45,10 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -196,6 +201,62 @@ class MultiServerHostTests {
         }
     }
 
+    /** 首条开放运行损坏时，两台宿主都应能接流量、诊断坏行并收尾其他运行。修复后原运行可再次恢复。 */
+    @Test
+    void testDamagedRunDoesNotDisableBothHosts() throws Exception {
+        try (Database data = new Database(); HttpClient http = HttpClient.newHttpClient()) {
+            data.first.declareHandler(KEY.application(), "scan", CAPABILITY);
+            data.create(1, null);
+            data.first.acceptShardRun(KEY, 1, "one", Instant.EPOCH, null);
+            JobKey other = new JobKey(KEY.application(), "other");
+            data.first.createJob(other, "scan", "input", POLICY, JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
+            data.first.acceptShardRun(other, 1, "two", Instant.EPOCH, null);
+            var runs = data.first.queryOpenRuns(null, 2);
+            var broken = runs.getFirst();
+            var healthy = runs.getLast();
+            data.first.requestCancellation(broken.runId());
+            data.second.requestCancellation(healthy.runId());
+            byte[] key = broken.runId().getBytes(StandardCharsets.UTF_16BE);
+            String original = data.jdbc.queryForObject("SELECT snapshot FROM t_tianshu_run WHERE run_id=?", String.class, key);
+            assertEquals(1, data.jdbc.update("UPDATE t_tianshu_run SET snapshot='{' WHERE run_id=?", key));
+            try (WindJobServerHost first = host(data.first); WindJobServerHost second = host(data.second)) {
+                for (var node : List.of(first, second)) {
+                    JsonNode observation = awaitReconciliation(http, node, "PARTIAL");
+                    assertEquals(1, observation.required("rejected").asInt());
+                    JsonNode failure = observation.required("failure");
+                    assertEquals(broken.runId(), failure.required("runId").asString());
+                    assertEquals("STATE_CONFLICT", failure.required("code").asString());
+                    assertEquals(200, readiness(http, node));
+                }
+                await(() -> data.first.findRun(healthy.runId()).state() == JobRunState.CANCELLED);
+                assertEquals("OPEN", data.jdbc.queryForObject("SELECT state FROM t_tianshu_run WHERE run_id=?", String.class, key));
+                assertEquals(1, data.jdbc.update("UPDATE t_tianshu_run SET snapshot=? WHERE run_id=?", original, key));
+                await(() -> data.second.findRun(broken.runId()).state() == JobRunState.CANCELLED);
+                awaitReconciliation(http, first, "SUCCEEDED");
+                data.first.close();
+                await(() -> readiness(http, first) == 503);
+                assertEquals("UNAVAILABLE", awaitReconciliation(http, first, "FAILED").required("failure").required("code").asString());
+                assertEquals(200, readiness(http, second));
+            }
+        }
+    }
+
+    /** 整页只有坏快照也须返回物理游标。显式查询仍报告错误，不能把损坏伪装为空页或已完成。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "{}", "{"})
+    void testRecoveryCursorAdvancesAcrossDamagedRun(String snapshot) throws Exception {
+        try (Database data = new Database()) {
+            data.first.declareHandler(KEY.application(), "scan", CAPABILITY);
+            data.create(1, null);
+            var run = data.first.acceptShardRun(KEY, 1, "one", Instant.EPOCH, null);
+            assertEquals(1, data.jdbc.update("UPDATE t_tianshu_run SET snapshot=?", snapshot));
+            var server = new WindJobServer(data.second, Clock.systemUTC(), Duration.ofSeconds(30));
+            assertEquals(run.runId(), server.reconcileOpenRuns(null, 1));
+            assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class,
+                    () -> data.first.queryOpenRuns(null, 1)).getError());
+        }
+    }
+
     /** 借入 Store 在正常关闭和端口占用启动失败后仍可用；共享组装没有悄悄提供本地日志副本。 */
     @Test
     void testBorrowedStoreRemainsUsableAfterCloseAndBindFailure() throws Exception {
@@ -315,10 +376,37 @@ class MultiServerHostTests {
         return MAPPER.readTree(response.body()).required("result");
     }
 
+    private static int readiness(HttpClient http, WindJobServerHost host) {
+        try {
+            return http.send(HttpRequest.newBuilder(root(host).resolve("health/ready")).timeout(WAIT).GET().build(),
+                    HttpResponse.BodyHandlers.discarding()).statusCode();
+        } catch (IOException failure) {
+            throw new IllegalStateException(failure);
+        } catch (InterruptedException interruption) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interruption);
+        }
+    }
+
+    private static JsonNode awaitReconciliation(HttpClient http, WindJobServerHost host, String state) throws InterruptedException {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        JsonNode observation = scans(http, host).required("reconciliation");
+        while (!state.equals(observation.required("state").asString())) {
+            assertTrue(System.nanoTime() < deadline, "未观察到恢复状态 " + state + "，当前为 " + observation);
+            TimeUnit.MILLISECONDS.sleep(25);
+            observation = scans(http, host).required("reconciliation");
+        }
+        return observation;
+    }
+
     private static boolean scanned(HttpClient http, WindJobServerHost host) {
+        return scans(http, host).path("scheduling").path("finishedAt").isString();
+    }
+
+    private static JsonNode scans(HttpClient http, WindJobServerHost host) {
         try {
             var response = http.send(HttpRequest.newBuilder(root(host).resolve("management/v1/server/scans")).GET().timeout(WAIT).build(), HttpResponse.BodyHandlers.ofString());
-            return MAPPER.readTree(response.body()).path("result").path("scheduling").path("finishedAt").isString();
+            return MAPPER.readTree(response.body()).required("result");
         } catch (IOException failure) {
             throw new IllegalStateException(failure);
         } catch (InterruptedException interruption) {

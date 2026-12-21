@@ -207,6 +207,8 @@ Worker连接 `http://<host>:<port>/worker/v2/`，缺省无需凭据。GET `/heal
 
 扫描诊断使用 `GET /management/v1/server/scans`，无需查询参数，响应为v1信封，result固定包含scheduling和reconciliation。它只读本实例内存快照，不读取调度库；两项独立采样，重启后重新开始，不是持久审计或集群健康判断。后台尚未启动为NOT_STARTED，在途为RUNNING；完整遍历且无局部拒绝为SUCCEEDED，有隔离项但扫完为PARTIAL，整体异常为FAILED，因停止实际退出为INTERRUPTED。空轮也能成功，不代表受理过任务或完成业务。
 
+**就绪为 200 但恢复为 PARTIAL 时**，先核对 `reconciliation.failure` 的 `jobKey`、`runId` 和 `code`。正式 JDBC 的启动和就绪采样检查候选页能否读取，恢复扫描逐条核对运行快照。可定位的运行快照损坏会阻止该运行获得新授权，其他健康运行仍可领取和收尾。原批重放不会剔除异常分片后返回部分成功。应核实并恢复原持久事实，避免根据当前配置重建历史或直接重跑业务。修复后检查后续扫描和该运行的状态。数据库不可用仍会导致就绪检查失败。
+
 startedAt/finishedAt/lastSucceededAt来自Server观察时钟，不是Store授权时间；在途finishedAt为null，关闭请求或等待超时不伪报结束。finishedAt描述扫描处理阶段结束，失败回调可能尚未返回，线程实际退出仍需awaitTermination确认。examined是本轮已进入处理的任务/运行数，rejected是隔离拒绝数；failure只保存本轮最后一条code/type和适用jobKey/runId，不包含原始异常正文。读取诊断不会刷新成功时间；新轮次只保留自身状态，历史完整成功时间单独保留。HTTP200表示快照读取成功，即使某种扫描FAILED；方法不支持405，参数不支持400，未装配资源404，读取失败503。
 
 直接Java组装可使用WindJobServer四参构造器提供 `BiConsumer<ScanObservation, Throwable>`，接收已发布快照和原始失败原因；两种扫描可并发同步回调，必须快速有界，由宿主负责脱敏与保存。回调RuntimeException不会改变扫描分类或阻止后续目标处理；旧构造器及默认发行Host仅记录稳定摘要，不代表已接入原始日志设施。诊断仅覆盖后台完整轮次，直接调用单页扫描仍沿原异常/停止语义，不更新整轮观察。该接口与ready/live含义分开；共享HTTP线程池饱和时诊断请求也可能不可达。
@@ -428,7 +430,7 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 自定义 Store 升级时，请核对 `createJob(JobKey, JobSpec, JobDefinitionState)`。WindJobServer 的正式创建请求统一调用该入口。若只在六参重载中实现了额外逻辑，请将它移到完整配置入口。Java 方法签名保留，依赖具体类声明方法的反射或代理需单独验证。
 
-恢复优化没有给 `SchedulerStore` 新增必实现方法。内嵌和共享 JDBC 均实现可选的 [JobRunRecovery](core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java)。仅暴露 `SchedulerStore` 的代理或自定义实现仍按页遍历运行内全部工作，不能获得 JDBC 的候选过滤优化。
+恢复优化没有给 `SchedulerStore` 新增必实现方法。内嵌和共享 JDBC 均实现可选的 [JobRunRecovery](core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java)。旧实现可沿用默认的 `queryRecoveryCandidates`，它会先调用 `queryOpenRuns` 读取整页。需要隔离损坏的运行快照时，应从持久键建立候选，并把解析留到逐条处理时。仅暴露 `SchedulerStore` 的代理或自定义实现仍按页遍历全部工作，不具备 JDBC 的候选过滤及逐行解析能力。
 
 启用文件日志归档时，首次写入或查询尚未归档的尝试需要读取原执行归属。JDBC 通过可选的 [AttemptOwnerLookup](core/src/main/java/com/wind/tianshu/spi/AttemptOwnerLookup.java) 一次查回。原有 Store 或代理可继续提供 `findAttempt`、`findWorkItem`、`findRun`。这三项须支持历史尝试，不能只认当前授权。已有归档重开后沿用归档头中的应用、原 Worker 和保留期限。共享 JDBC 具备归属查询能力，shared 部署仍未提供跨节点日志归档。
 

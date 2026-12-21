@@ -48,8 +48,6 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private static final int PAGE_SIZE = 128;
 
-    private final SchedulerStore store;
-
     private final Runnable releaseStore;
 
     private final WindJobServer scheduler;
@@ -78,7 +76,6 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private WindJobServerHost(SchedulerStore store, HttpServer listener, int httpThreads, Duration shutdownTimeout,
                               @Nullable LogOptions logOptions, Runnable releaseStore) {
-        this.store = store;
         this.releaseStore = releaseStore;
         this.listener = listener;
         this.shutdownTimeout = shutdownTimeout;
@@ -222,7 +219,7 @@ public final class WindJobServerHost implements AutoCloseable {
         listener.createContext("/health/ready", exchange -> health(exchange, "/health/ready", true));
         listener.createContext("/", exchange -> respond(exchange, 404, "{\"status\":\"NOT_FOUND\"}"));
         // 初次真正读取成功后再对外接单，后续健康采样不在 HTTP 探针线程上执行。
-        store.queryOpenRuns(null, 1);
+        scheduler.checkStorage();
         lastHealthyAt = System.nanoTime();
         storageAvailable = true;
         scheduler.startScheduling(SCAN_INTERVAL, PAGE_SIZE);
@@ -245,7 +242,7 @@ public final class WindJobServerHost implements AutoCloseable {
             return;
         }
         try {
-            store.queryOpenRuns(null, 1);
+            scheduler.checkStorage();
             lastHealthyAt = System.nanoTime();
             storageAvailable = true;
         } catch (RuntimeException failure) {

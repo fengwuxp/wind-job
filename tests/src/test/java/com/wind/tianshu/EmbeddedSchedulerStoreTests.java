@@ -46,6 +46,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -88,6 +89,36 @@ class EmbeddedSchedulerStoreTests {
 
     @TempDir
     Path directory;
+
+    /** 同一临时库内的损坏运行不能拖住新领取，也不能导致重放只返回原授权中的健康部分。 */
+    @Test
+    void testDamagedRunIsIsolatedForNewClaimsOnly() throws Exception {
+        Path database = directory.resolve("scheduler");
+        try (EmbeddedSchedulerStore store = create(database);
+             var connection = DriverManager.getConnection("jdbc:h2:file:" + database.resolve("scheduler") + ";IFEXISTS=TRUE", "sa", "");
+             var damage = connection.prepareStatement("UPDATE t_tianshu_run SET snapshot='{' WHERE run_id=?")) {
+            JobKey other = new JobKey(KEY.application(), "healthy");
+            createJob(store, KEY, 2);
+            createJob(store, other, 2);
+            JobRun first = store.acceptShardRun(KEY, 1, "one", Instant.EPOCH, null);
+            JobRun second = store.acceptShardRun(other, 1, "two", Instant.EPOCH, null);
+            var request = claim("worker", "original", 3);
+            var original = store.claimShards(request, LEASE);
+            assertEquals(3, original.size());
+            long firstCount = original.stream().filter(item -> item.context().runId().equals(first.runId())).count();
+            String broken = firstCount == 1 ? first.runId() : second.runId();
+            damage.setBytes(1, broken.getBytes(StandardCharsets.UTF_16BE));
+            assertEquals(1, damage.executeUpdate());
+            assertError(SchedulerError.STATE_CONFLICT, () -> store.claimShards(request, LEASE));
+
+            JobKey fresh = new JobKey(KEY.application(), "fresh");
+            createJob(store, fresh, 2);
+            JobRun healthy = store.acceptShardRun(fresh, 1, "three", Instant.EPOCH, null);
+            var available = store.claimShards(claim("peer", "another", 3), LEASE);
+            assertEquals(2, available.size());
+            assertTrue(available.stream().allMatch(item -> item.context().runId().equals(healthy.runId())));
+        }
+    }
 
     /** 正常关闭后保留完整运行、分片和原领取批次；原始参数不相同的重放仍然冲突。 */
     @Test
