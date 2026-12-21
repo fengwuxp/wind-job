@@ -88,7 +88,7 @@ class EmbeddedBackupTests {
         Path backup = directory.resolve("backup");
         Path restored = directory.resolve("restored");
         JdbcTemplate business = businessDatabase();
-        StoredFacts saved;
+        BackupSnapshot saved;
         ReportExecutionRequest success;
         ReportExecutionRequest yielded;
         UpdateJobRequest update;
@@ -116,7 +116,7 @@ class EmbeddedBackupTests {
             store.reportAttempt(success);
             store.reportAttempt(yielded);
             assertEquals(3, business.queryForObject("SELECT SUM(processed_count) FROM pending_record", Integer.class));
-            saved = facts(store, run.runId());
+            saved = readBackupSnapshot(store, run.runId());
             assertEquals(JobRunState.OPEN, saved.run().state());
         }
 
@@ -125,12 +125,12 @@ class EmbeddedBackupTests {
         assertEquals(sourceBytes, fingerprints(backup));
         copyClosedDirectory(backup, restored);
         try (EmbeddedSchedulerStore store = open(restored)) {
-            assertEquals(saved, facts(store, saved.run().runId()));
+            assertEquals(saved, readBackupSnapshot(store, saved.run().runId()));
             assertEquals(saved.run(), store.acceptShardRun(KEY, 999, "original-trigger", Instant.MAX, null));
             assertEquals(saved.job(), store.updateJob(update));
             store.reportAttempt(success);
             store.reportAttempt(yielded);
-            assertEquals(saved, facts(store, saved.run().runId()));
+            assertEquals(saved, readBackupSnapshot(store, saved.run().runId()));
             assertEquals(1, store.queryRuns(KEY, null, 10).size());
             assertEquals(SchedulerError.REQUEST_CONFLICT, assertThrows(SchedulerException.class, () -> store.reportAttempt(
                     new ReportExecutionRequest(yielded.attemptId(), OLD_WORKER, ExecutionOutcome.STOPPED, yielded.detail()))).getError());
@@ -237,10 +237,10 @@ class EmbeddedBackupTests {
         return new ClaimWorkRequest(KEY.application(), worker, request, Map.of(HANDLER, CAPABILITY), capacity, true);
     }
 
-    private static StoredFacts facts(EmbeddedSchedulerStore store, String runId) {
+    private static BackupSnapshot readBackupSnapshot(EmbeddedSchedulerStore store, String runId) {
         List<JobWorkItem> works = store.queryWorkItems(runId, null, 10);
         List<ExecutionAttempt> attempts = works.stream().flatMap(work -> store.queryAttempts(work.workItemId(), 0, 10).stream()).toList();
-        return new StoredFacts(store.findJob(KEY), store.findRun(runId), works, attempts,
+        return new BackupSnapshot(store.findJob(KEY), store.findRun(runId), works, attempts,
                 store.queryJobChanges(KEY, 0, 10), store.queryJobStateChanges(KEY, 0, 10));
     }
 
@@ -287,7 +287,7 @@ class EmbeddedBackupTests {
         return EmbeddedSchedulerStore.open(path, MAPPER, new SpringCronScheduleCalculator());
     }
 
-    private record StoredFacts(JobDefinition job, JobRun run, List<JobWorkItem> works, List<ExecutionAttempt> attempts,
+    private record BackupSnapshot(JobDefinition job, JobRun run, List<JobWorkItem> works, List<ExecutionAttempt> attempts,
                                List<JobConfigurationChange> changes, List<JobStateChange> states) {
     }
 }

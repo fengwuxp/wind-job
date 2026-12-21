@@ -138,13 +138,13 @@ final class SharedJdbcDatabase implements JdbcStoreDatabase {
     @Override
     public void lockJob(JobKey key) {
         jdbc.queryForList("SELECT version FROM t_tianshu_job WHERE application=? AND job_name=? FOR UPDATE", Long.class,
-                JdbcFacts.identity(key.application()), JdbcFacts.identity(key.name()));
+                JdbcValueCodec.identity(key.application()), JdbcValueCodec.identity(key.name()));
     }
 
     @Override
     public void lockWorker(String application, String workerId) {
         jdbc.queryForList("SELECT observed_second FROM t_tianshu_worker WHERE application=? AND worker_id=? FOR UPDATE", Long.class,
-                JdbcFacts.identity(application), JdbcFacts.identity(workerId, 512));
+                JdbcValueCodec.identity(application), JdbcValueCodec.identity(workerId, 512));
     }
 
     @Override

@@ -50,23 +50,23 @@ class EmbeddedStoreMigrationTests {
     void testUpgradeCopyPreservesFactsReceiptAndSourceBytes() throws Exception {
         Path source = directory.resolve("source");
         Path target = directory.resolve("target");
-        LegacyEmbeddedDatabase.Facts facts;
+        LegacyEmbeddedDatabase.RunSnapshot originalRun;
         try (var old = new LegacyEmbeddedDatabase(source)) {
-            facts = old.addRun(KEY, "original", TIME, JobRunState.UNKNOWN);
+            originalRun = old.addRun(KEY, "original", TIME, JobRunState.UNKNOWN);
         }
         byte[] original = Files.readAllBytes(source.resolve("scheduler.mv.db"));
         EmbeddedSchedulerStore.upgradeCopy(source, target, MAPPER);
         assertArrayEquals(original, Files.readAllBytes(source.resolve("scheduler.mv.db")));
         try (var store = open(target)) {
-            assertEquals(facts.definition(), store.findJob(KEY));
-            assertEquals(facts.run(), store.findRun("original"));
-            assertEquals(facts.work(), store.findWorkItem(facts.work().workItemId()));
-            assertEquals(facts.attempt(), store.findAttempt(facts.attempt().attemptId()));
-            assertEquals(facts.run(), store.acceptShardRun(KEY, 999, facts.run().triggerId(), Instant.MAX, null));
-            assertEquals(List.of(facts.run()), store.queryRecentRuns(new JobRunQuery(KEY, JobRunState.UNKNOWN, TIME, TIME.plusNanos(1), null, null, 10)));
+            assertEquals(originalRun.definition(), store.findJob(KEY));
+            assertEquals(originalRun.run(), store.findRun("original"));
+            assertEquals(originalRun.work(), store.findWorkItem(originalRun.work().workItemId()));
+            assertEquals(originalRun.attempt(), store.findAttempt(originalRun.attempt().attemptId()));
+            assertEquals(originalRun.run(), store.acceptShardRun(KEY, 999, originalRun.run().triggerId(), Instant.MAX, null));
+            assertEquals(List.of(originalRun.run()), store.queryRecentRuns(new JobRunQuery(KEY, JobRunState.UNKNOWN, TIME, TIME.plusNanos(1), null, null, 10)));
         }
         try (var reopened = open(target)) {
-            assertEquals(facts.run(), reopened.findRun("original"));
+            assertEquals(originalRun.run(), reopened.findRun("original"));
             assertEquals(1, reopened.queryRuns(KEY, null, 10).size());
         }
         assertArrayEquals(original, Files.readAllBytes(source.resolve("scheduler.mv.db")));
@@ -138,11 +138,11 @@ class EmbeddedStoreMigrationTests {
             Path source = directory.resolve("source-" + wrongVersion);
             Path target = directory.resolve("target-" + wrongVersion);
             try (var old = new LegacyEmbeddedDatabase(source)) {
-                var facts = old.addRun(KEY, "original", TIME, JobRunState.FAILED);
+                var originalRun = old.addRun(KEY, "original", TIME, JobRunState.FAILED);
                 if (wrongVersion) {
                     old.jdbc().update("UPDATE t_tianshu_schema SET schema_version=99");
                 } else {
-                    ObjectNode changed = (ObjectNode) MAPPER.valueToTree(facts.run());
+                    ObjectNode changed = (ObjectNode) MAPPER.valueToTree(originalRun.run());
                     changed.put("runId", "different");
                     old.jdbc().update("UPDATE t_tianshu_run SET snapshot=?", MAPPER.writeValueAsString(changed));
                 }

@@ -51,10 +51,10 @@ class EmbeddedRerunMigrationTests {
     void testSchemaTwoCopyPreservesSourceDigestHistoryAndReceipts() throws Exception {
         Path source = directory.resolve("schema-two");
         Path target = directory.resolve("schema-three");
-        LegacyEmbeddedDatabase.Facts facts;
+        LegacyEmbeddedDatabase.RunSnapshot originalRun;
         Map<String, List<String>> originalJson;
         try (var old = new LegacyEmbeddedDatabase(source, 2)) {
-            facts = old.addRun(KEY, "original", TIME, JobRunState.FAILED);
+            originalRun = old.addRun(KEY, "original", TIME, JobRunState.FAILED);
             originalJson = snapshots(old.jdbc());
             assertFalse(MAPPER.readTree(originalJson.get("run").getFirst()).has("sourceRunId"));
         }
@@ -65,17 +65,17 @@ class EmbeddedRerunMigrationTests {
         assertArrayEquals(sourceDigest, sha256(source));
         assertEquals(3, version(target));
         try (var store = open(target)) {
-            assertEquals(facts.definition(), store.findJob(KEY));
-            assertEquals(facts.run(), store.findRun("original"));
+            assertEquals(originalRun.definition(), store.findJob(KEY));
+            assertEquals(originalRun.run(), store.findRun("original"));
             assertNull(store.findRun("original").sourceRunId());
             assertNull(store.findRunRerun("original"));
-            assertEquals(facts.work(), store.findWorkItem(facts.work().workItemId()));
-            assertEquals(facts.attempt(), store.findAttempt(facts.attempt().attemptId()));
-            assertEquals(facts.run(), store.acceptShardRun(KEY, 999, facts.run().triggerId(), Instant.MAX, null));
-            assertEquals(List.of(facts.run()), store.queryRecentRuns(new JobRunQuery(KEY, JobRunState.FAILED, TIME, TIME.plusNanos(1), null, null, 10)));
+            assertEquals(originalRun.work(), store.findWorkItem(originalRun.work().workItemId()));
+            assertEquals(originalRun.attempt(), store.findAttempt(originalRun.attempt().attemptId()));
+            assertEquals(originalRun.run(), store.acceptShardRun(KEY, 999, originalRun.run().triggerId(), Instant.MAX, null));
+            assertEquals(List.of(originalRun.run()), store.queryRecentRuns(new JobRunQuery(KEY, JobRunState.FAILED, TIME, TIME.plusNanos(1), null, null, 10)));
         }
         try (var reopened = open(target)) {
-            assertEquals(facts.run(), reopened.findRun("original"));
+            assertEquals(originalRun.run(), reopened.findRun("original"));
             assertEquals(1, reopened.queryRuns(KEY, null, 10).size());
         }
         try (var connection = DriverManager.getConnection(url(target), "sa", "")) {

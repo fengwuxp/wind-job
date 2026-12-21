@@ -73,11 +73,13 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
-import static com.wind.tianshu.jdbc.JdbcFacts.identity;
-import static com.wind.tianshu.jdbc.JdbcFacts.required;
+import static com.wind.tianshu.jdbc.JdbcStoreDatabase.required;
+import static com.wind.tianshu.jdbc.JdbcValueCodec.compositeKey;
+import static com.wind.tianshu.jdbc.JdbcValueCodec.cursor;
+import static com.wind.tianshu.jdbc.JdbcValueCodec.identity;
 
 /**
- * 内嵌与共享 JDBC 的同一套关系操作及调度规则；事务和资源生命周期由包内数据库边界负责。
+ * 内嵌与共享 JDBC 在此统一编排命令、锁和回执。每次操作只使用当前存储的事务和权威时间。
  * 本类型不单独暴露为接入入口，不复制 core 的执行与计划状态规则。
  *
  * @author wuxp
@@ -93,7 +95,15 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     private final JdbcStoreDatabase database;
 
-    private final JdbcFacts facts;
+    private final JdbcJobRepository definitions;
+
+    private final JdbcRunRepository runs;
+
+    private final JdbcExecutionRepository executions;
+
+    private final JdbcWorkerRepository workers;
+
+    private final JdbcRequestReceiptRepository receipts;
 
     private final JdbcRunRecovery recovery;
 
@@ -101,8 +111,14 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     AbstractJdbcSchedulerStore(JdbcStoreDatabase database, JsonMapper mapper, ScheduleCalculator calculator) {
         this.database = database;
-        this.facts = new JdbcFacts(database.jdbc(), mapper);
-        this.recovery = new JdbcRunRecovery(database, facts);
+        var codec = new JdbcValueCodec(mapper);
+        var jdbc = database.jdbc();
+        this.definitions = new JdbcJobRepository(jdbc, codec);
+        this.runs = new JdbcRunRepository(jdbc, codec);
+        this.executions = new JdbcExecutionRepository(jdbc, codec);
+        this.workers = new JdbcWorkerRepository(database, codec);
+        this.receipts = new JdbcRequestReceiptRepository(jdbc, codec);
+        this.recovery = new JdbcRunRecovery(database, runs, executions);
         this.scheduleCalculator = calculator;
     }
 
@@ -125,8 +141,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             jobKey(request.jobKey());
             identity(request.spec().handlerKey());
             identity(request.operatorId());
-            String receiptKey = key(request.jobKey().application(), request.jobKey().name(), request.requestId());
-            JobConfigurationChange receipt = facts.receipt("job_change", receiptKey, JobConfigurationChange.class);
+            String receiptKey = compositeKey(request.jobKey().application(), request.jobKey().name(), request.requestId());
+            JobConfigurationChange receipt = receipts.find("job_change", receiptKey, JobConfigurationChange.class);
             if (receipt != null) {
                 requireSameRequest(receipt.request(), request);
                 return receipt.after();
@@ -137,16 +153,16 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(before.sharding() != null, "旧任意工作定义不能隐式转成固定分片");
             JobSpec spec = request.spec();
             identity(spec.handlerKey());
-            HandlerCapability capability = facts.handler(before.key().application(), spec.handlerKey());
+            HandlerCapability capability = workers.findHandler(before.key().application(), spec.handlerKey());
             requireConfiguredCapability(spec.executionPolicy(), capability);
             ExecutionInputLimits.validate(before.key(), spec.handlerKey(), spec.parameters(), spec.sharding(), capability);
             Instant now = database.now();
             validateSchedule(spec.schedule(), now);
             JobDefinition after = new JobDefinition(before.key(), spec.handlerKey(), spec.parameters(), spec.executionPolicy(), before.state(),
                     before.version() + 1, spec.sharding(), capability, spec.schedule());
-            facts.saveJob(after);
+            definitions.save(after);
             resetSchedule(after, now);
-            facts.insertReceipt("job_change", receiptKey, jobKey(before.key()), after.version(), new JobConfigurationChange(request, before, after, now));
+            receipts.insert("job_change", receiptKey, jobKey(before.key()), after.version(), new JobConfigurationChange(request, before, after, now));
             return after;
         });
     }
@@ -155,31 +171,20 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     public List<JobDefinition> queryJobs(String application, @Nullable String afterName, int limit) {
         return atomic(() -> {
             requireState(limit > 0, "分页参数不合法");
-            return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.JOB_COLUMNS + " FROM t_tianshu_job WHERE application=? AND job_name>? ORDER BY job_name LIMIT ?",
-                    facts.jobRow, identity(application), cursor(afterName), limit));
+            return definitions.query(application, afterName, limit);
         });
     }
 
     @Override
     public List<JobConfigurationChange> queryJobChanges(JobKey key, long afterVersion, int limit) {
-        return atomic(() -> history("job_change", jobKey(key), afterVersion, limit, JobConfigurationChange.class));
+        return atomic(() -> receipts.history("job_change", jobKey(key), afterVersion, limit, JobConfigurationChange.class));
     }
 
     @Override
     public List<JobDefinition> queryDueJobs(@Nullable JobKey afterKey, int limit) {
         return atomic(() -> {
             requireState(limit > 0, "计划扫描分页必须为正数");
-            Instant now = database.now();
-            byte[] app = new byte[0];
-            byte[] name = new byte[0];
-            if (afterKey != null) {
-                app = identity(afterKey.application());
-                name = identity(afterKey.name());
-            }
-            return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.JOB_COLUMNS + " FROM t_tianshu_job WHERE state='ENABLED' "
-                    + "AND (pending_json IS NOT NULL OR next_second<? OR (next_second=? AND next_nano<=?)) "
-                    + "AND (application>? OR (application=? AND job_name>?)) ORDER BY application,job_name LIMIT ?",
-                    facts.jobRow, now.getEpochSecond(), now.getEpochSecond(), now.getNano(), app, app, name, limit));
+            return definitions.queryDue(afterKey, limit, database.now());
         });
     }
 
@@ -192,24 +197,24 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             if (job.schedule() == null || job.state() != JobDefinitionState.ENABLED) {
                 return null;
             }
-            Instant nextAt = required(facts.nextAt(key));
-            Fire pending = facts.pending(key);
+            Instant nextAt = required(definitions.nextAt(key));
+            Fire pending = definitions.pending(key);
             Instant now = database.now();
-            boolean capabilityMissing = facts.handler(key.application(), job.handlerKey()) == null;
-            boolean blocked = capabilityMissing || hasUnfinishedRun(key, null);
+            boolean capabilityMissing = workers.findHandler(key.application(), job.handlerKey()) == null;
+            boolean blocked = capabilityMissing || runs.hasUnfinishedRun(key, null);
             var decision = ScheduleTransitions.advance(job.schedule(), nextAt, pending, now, blocked, scheduleCalculator);
-            facts.schedule(key, decision.nextFireAt(), decision.pending());
+            definitions.schedule(key, decision.nextFireAt(), decision.pending());
             Fire fire = decision.dispatch();
             if (fire == null) {
                 return null;
             }
-            String identity = key(key.application(), key.name(), Long.toString(job.version()), fire.scheduledAt().toString());
-            String previous = facts.receipt("scheduled_trigger", identity, String.class);
+            String identity = compositeKey(key.application(), key.name(), Long.toString(job.version()), fire.scheduledAt().toString());
+            String previous = receipts.find("scheduled_trigger", identity, String.class);
             if (previous != null) {
                 return required(findRun(previous));
             }
             JobRun run = createShardRun(job, "schedule:" + job.version() + ":" + fire.scheduledAt(), fire.scheduledAt(), job.parameters(), now, fire.trigger());
-            facts.insertReceipt("scheduled_trigger", identity, "", 0, run.runId());
+            receipts.insert("scheduled_trigger", identity, "", 0, run.runId());
             return run;
         });
     }
@@ -222,7 +227,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 identity(handler);
                 identity(capability.contractId());
             });
-            WorkerStatus previous = facts.worker(status.application(), status.workerId());
+            WorkerStatus previous = workers.findStatus(status.application(), status.workerId());
             if (previous != null) {
                 if (status.sequence() < previous.sequence()) {
                     return true;
@@ -233,7 +238,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 }
                 requireState(previous.phase().allows(status.phase()), "实例阶段不能回退或复活");
             }
-            facts.putWorker(status, database.now(), previous != null);
+            workers.saveStatus(status, database.now(), previous != null);
             return true;
         });
     }
@@ -242,13 +247,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     public List<WorkerObservation> queryWorkers(String application, @Nullable String afterWorkerId, int limit) {
         return atomic(() -> {
             requireState(!application.isBlank() && limit > 0, "实例查询参数不合法");
-            byte[] after = new byte[0];
-            if (afterWorkerId != null) {
-                after = identity(afterWorkerId, 512);
-            }
-            return List.copyOf(facts.jdbc.query("SELECT status,observed_second,observed_nano FROM t_tianshu_worker WHERE application=? AND worker_id>? ORDER BY worker_id LIMIT ?",
-                    (rs, row) -> new WorkerObservation(facts.read(rs.getString(1), WorkerStatus.class),
-                            Instant.ofEpochSecond(rs.getLong(2), rs.getInt(3)), database.now()), identity(application), after, limit));
+            return workers.query(application, afterWorkerId, limit);
         });
     }
 
@@ -256,9 +255,9 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     public void declareHandler(String application, String handlerKey, HandlerCapability capability) {
         atomic(() -> {
             identity(capability.contractId());
-            HandlerCapability previous = facts.handler(application, handlerKey);
+            HandlerCapability previous = workers.findHandler(application, handlerKey);
             if (previous == null) {
-                facts.insertHandler(application, handlerKey, capability);
+                workers.insertHandler(application, handlerKey, capability);
             } else {
                 requireSameRequest(previous, capability);
             }
@@ -290,7 +289,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 }
                 return previous;
             }
-            HandlerCapability capability = facts.handler(key.application(), handlerKey);
+            HandlerCapability capability = workers.findHandler(key.application(), handlerKey);
             requireConfiguredCapability(executionPolicy, capability);
             if (sharding != null) {
                 ExecutionInputLimits.validate(key, handlerKey, parameters, sharding, capability);
@@ -298,7 +297,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             Instant now = database.now();
             validateSchedule(schedule, now);
             JobDefinition proposed = new JobDefinition(key, handlerKey, parameters, executionPolicy, initialState, 1L, sharding, capability, schedule);
-            facts.insertJob(proposed);
+            definitions.insert(proposed);
             resetSchedule(proposed, now);
             return proposed;
         });
@@ -321,8 +320,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             String target = jobKey(request.jobKey());
             identity(request.requestId());
             identity(request.operatorId());
-            String receiptKey = key(request.jobKey().application(), request.jobKey().name(), request.requestId());
-            JobStateChange previous = facts.receipt("job_state_change", receiptKey, JobStateChange.class);
+            String receiptKey = compositeKey(request.jobKey().application(), request.jobKey().name(), request.requestId());
+            JobStateChange previous = receipts.find("job_state_change", receiptKey, JobStateChange.class);
             if (previous != null) {
                 requireSameRequest(previous.request(), request);
                 return previous.after();
@@ -331,8 +330,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(before.version() == request.expectedVersion(), "定义版本已变化");
             Instant now = database.now();
             JobDefinition after = changeJobStateInTransaction(before, request.nextState(), now);
-            long sequence = nextControlSequence("job_state_change", target);
-            facts.insertReceipt("job_state_change", receiptKey, target, sequence,
+            long sequence = receipts.nextControlSequence("job_state_change", target);
+            receipts.insert("job_state_change", receiptKey, target, sequence,
                     new JobStateChange(sequence, request, before, after, now));
             return after;
         });
@@ -340,7 +339,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     @Override
     public List<JobStateChange> queryJobStateChanges(JobKey key, long afterSequence, int limit) {
-        return atomic(() -> history("job_state_change", jobKey(key), afterSequence, limit, JobStateChange.class));
+        return atomic(() -> receipts.history("job_state_change", jobKey(key), afterSequence, limit, JobStateChange.class));
     }
 
     private JobDefinition changeJobStateInTransaction(JobDefinition before, JobDefinitionState nextState, Instant now) {
@@ -350,7 +349,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         requireState(before.state() != JobDefinitionState.RETIRED, "退役定义不能恢复");
         JobDefinition after = new JobDefinition(before.key(), before.handlerKey(), before.parameters(), before.executionPolicy(),
                 nextState, before.version() + 1, before.sharding(), before.handlerCapability(), before.schedule());
-        facts.saveJob(after);
+        definitions.save(after);
         resetSchedule(after, now);
         return after;
     }
@@ -362,8 +361,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             JobKey key = request.definition().key();
             jobKey(key);
             identity(request.triggerId());
-            String triggerKey = key(key.application(), key.name(), request.triggerId());
-            String previousRunId = facts.receipt("trigger", triggerKey, String.class);
+            String triggerKey = compositeKey(key.application(), key.name(), request.triggerId());
+            String previousRunId = receipts.find("trigger", triggerKey, String.class);
             if (previousRunId != null) {
                 JobRun previous = required(findRun(previousRunId));
                 requireState(previous.sharding() == null, "触发身份已用于分片运行");
@@ -374,18 +373,17 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(current.version() == request.definition().version(), "定义版本已变化");
             requireState(current.state() == JobDefinitionState.ENABLED, "定义不允许新运行");
             HandlerCapability capability = capabilityForNewRun(current);
-            requireState(!hasUnsafeExecution(key, null), "旧执行尚未核实，不能开始新运行");
-            requireState(!exists("SELECT COUNT(*) FROM t_tianshu_run WHERE application=? AND job_name=? AND state='OPEN'", identity(key.application()), identity(key.name())),
-                    "任务已有未结束运行");
+            requireState(!runs.hasUnsafeExecution(key, null, database.now()), "旧执行尚未核实，不能开始新运行");
+            requireState(!runs.hasOpenRun(key), "任务已有未结束运行");
             JobRun run = new JobRun(UUID.randomUUID().toString(), key, current.version(), current.handlerKey(),
                     current.parameters(), current.executionPolicy(), request.triggerId(), request.scheduledAt(), database.now(), JobRunState.OPEN, null, 1L, null, capability);
-            facts.insertRun(run);
+            runs.insert(run);
             for (JobWorkInput input : request.workItems()) {
                 JobWorkItem work = new JobWorkItem(UUID.randomUUID().toString(), run.runId(), input.workKey(), input.parameters(),
                         JobWorkItemState.READY, null, false, database.now(), 1L);
-                facts.insertWork(work);
+                executions.insertWork(work);
             }
-            facts.insertReceipt("trigger", triggerKey, "", 0, run.runId());
+            receipts.insert("trigger", triggerKey, "", 0, run.runId());
             return run;
         });
     }
@@ -396,12 +394,12 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             database.lockJob(jobKey);
             jobKey(jobKey);
             identity(triggerId);
-            String triggerKey = key(jobKey.application(), jobKey.name(), triggerId);
-            String previousRunId = facts.receipt("trigger", triggerKey, String.class);
+            String triggerKey = compositeKey(jobKey.application(), jobKey.name(), triggerId);
+            String previousRunId = receipts.find("trigger", triggerKey, String.class);
             if (previousRunId != null) {
                 JobRun previous = required(findRun(previousRunId));
                 requireState(previous.sharding() != null, "触发身份已用于旧工作运行");
-                ShardTrigger receipt = required(facts.receipt("shard_trigger", triggerKey, ShardTrigger.class));
+                ShardTrigger receipt = required(receipts.find("shard_trigger", triggerKey, ShardTrigger.class));
                 if (!Objects.equals(receipt.parameters(), parameters)) {
                     throw new SchedulerException(SchedulerError.REQUEST_CONFLICT, "触发请求内容已变化");
                 }
@@ -411,8 +409,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(current.version() == expectedVersion && current.state() == JobDefinitionState.ENABLED, "定义版本或状态已变化");
             String effective = parameters == null ? current.parameters() : parameters;
             JobRun run = createShardRun(current, triggerId, scheduledAt, effective, database.now(), RunTriggerType.MANUAL);
-            facts.insertReceipt("trigger", triggerKey, "", 0, run.runId());
-            facts.insertReceipt("shard_trigger", triggerKey, "", 0, new ShardTrigger(expectedVersion, scheduledAt, parameters));
+            receipts.insert("trigger", triggerKey, "", 0, run.runId());
+            receipts.insert("shard_trigger", triggerKey, "", 0, new ShardTrigger(expectedVersion, scheduledAt, parameters));
             return run;
         });
     }
@@ -425,22 +423,22 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             identity(request.sourceRunId());
             identity(request.requestId());
             identity(request.operatorId());
-            String requestKey = key(request.jobKey().application(), request.jobKey().name(), request.requestId());
-            JobRunRerun previous = facts.receipt("rerun", requestKey, JobRunRerun.class);
+            String requestKey = compositeKey(request.jobKey().application(), request.jobKey().name(), request.requestId());
+            JobRunRerun previous = receipts.find("rerun", requestKey, JobRunRerun.class);
             if (previous != null) {
                 requireSameRequest(previous.request(), request);
                 return previous.run();
             }
             JobDefinition current = required(findJob(request.jobKey()));
             JobRun source = required(findRun(request.sourceRunId()));
-            HandlerCapability declared = facts.handler(source.jobKey().application(), source.handlerKey());
+            HandlerCapability declared = workers.findHandler(source.jobKey().application(), source.handlerKey());
             RerunTransitions.validateSource(request, current, source, declared);
-            requireState(!hasUnfinishedRun(request.jobKey(), null), "任务还有未收尾运行、授权或旧协议风险");
+            requireState(!runs.hasUnfinishedRun(request.jobKey(), null), "任务还有未收尾运行、授权或旧协议风险");
             Map<Integer, JobWorkItem> selected = new HashMap<>();
-            for (JobWorkItem work : facts.works(source.runId())) {
+            for (JobWorkItem work : executions.allWork(source.runId())) {
                 if (work.shard() != null && request.sourceShardVersions().containsKey(work.shard().index())) {
-                    RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), recentResolutions(work));
-                    requireState(attempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "来源分片仍有活动授权");
+                    RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), receipts.recentResolutions(work));
+                    requireState(executions.allAttempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "来源分片仍有活动授权");
                     requireState(selected.putIfAbsent(work.shard().index(), work) == null, "来源运行包含重复片号");
                 }
             }
@@ -450,36 +448,35 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             JobRun rerun = new JobRun(runId, source.jobKey(), source.definitionVersion(), source.handlerKey(),
                     source.parameters(), source.executionPolicy(), "rerun:" + runId, source.scheduledAt(), acceptedAt,
                     JobRunState.OPEN, null, 1L, source.sharding(), source.handlerCapability(), source.schedule(), RunTriggerType.RERUN, source.runId());
-            facts.insertRun(rerun);
+            runs.insert(rerun);
             for (JobWorkItem sourceWork : selected.values()) {
                 JobWorkItem work = new JobWorkItem(UUID.randomUUID().toString(), rerun.runId(), sourceWork.workKey(), sourceWork.parameters(),
                         JobWorkItemState.READY, null, false, acceptedAt, 1L, sourceWork.shard());
-                facts.insertWork(work);
+                executions.insertWork(work);
             }
-            facts.insertReceipt("rerun", requestKey, rerun.runId(), rerun.version(), new JobRunRerun(request, rerun, acceptedAt));
+            receipts.insert("rerun", requestKey, rerun.runId(), rerun.version(), new JobRunRerun(request, rerun, acceptedAt));
             return rerun;
         });
     }
 
     @Override
     public @Nullable JobRunRerun findRunRerun(String runId) {
-        return atomic(() -> facts.jdbc.query("SELECT receipt FROM t_tianshu_request WHERE operation='rerun' AND target_key=? ORDER BY result_version LIMIT 1",
-                (rs, row) -> facts.read(rs.getString(1), JobRunRerun.class), identity(runId)).stream().findFirst().orElse(null));
+        return atomic(() -> receipts.findRunRerun(runId));
     }
 
     private JobRun createShardRun(JobDefinition current, String triggerId, Instant scheduledAt, String parameters, Instant now, RunTriggerType trigger) {
-        requireState(!hasUnfinishedRun(current.key(), null), "任务还有未收尾运行、授权或旧协议风险");
+        requireState(!runs.hasUnfinishedRun(current.key(), null), "任务还有未收尾运行、授权或旧协议风险");
         HandlerCapability capability = capabilityForNewRun(current);
         requireState(capability != null, "正式分片受理前必须声明处理器能力");
         Sharding sharding = required(current.sharding());
         ExecutionInputLimits.validate(current.key(), current.handlerKey(), parameters, sharding, capability);
         JobRun run = new JobRun(UUID.randomUUID().toString(), current.key(), current.version(), current.handlerKey(), parameters,
                 current.executionPolicy(), triggerId, scheduledAt, now, JobRunState.OPEN, null, 1L, sharding, capability, current.schedule(), trigger);
-        facts.insertRun(run);
+        runs.insert(run);
         for (int index = 0; index < sharding.count(); index++) {
             JobWorkItem work = new JobWorkItem(UUID.randomUUID().toString(), run.runId(), Integer.toString(index), parameters,
                     JobWorkItemState.READY, null, false, now, 1L, new Shard(index, sharding.count(), sharding.parameters().get(index)));
-            facts.insertWork(work);
+            executions.insertWork(work);
         }
         return run;
     }
@@ -495,7 +492,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         if (job.schedule() != null && job.state() == JobDefinitionState.ENABLED) {
             nextAt = ScheduleTransitions.next(scheduleCalculator, job.schedule(), now);
         }
-        facts.schedule(job.key(), nextAt, null);
+        definitions.schedule(job.key(), nextAt, null);
     }
 
     @Override
@@ -531,11 +528,11 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         identity(request.application());
         identity(request.workerId(), 512);
         identity(request.requestId());
-        request.handlerKeys().forEach(JdbcFacts::identity);
+        request.handlerKeys().forEach(JdbcValueCodec::identity);
         request.handlerCapabilities().values().forEach(capability -> identity(capability.contractId()));
         requireState(shards || !request.startGated(), "旧工作协议不支持开始许可");
-        String requestKey = key(request.application(), request.workerId(), request.requestId());
-        ClaimReceipt previous = facts.receipt("claim", requestKey, ClaimReceipt.class);
+        String requestKey = compositeKey(request.application(), request.workerId(), request.requestId());
+        ClaimReceipt previous = receipts.find("claim", requestKey, ClaimReceipt.class);
         List<String> selectedWorks = prepareClaim(request, shards, requestKey, previous);
         Instant now = database.now();
         if (previous != null) {
@@ -568,11 +565,11 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             Iterator<JobWorkItem> candidates;
             Map<String, JobRun> embeddedRuns = null;
             if (selectedWorks == null) {
-                List<JobWorkItem> page = readyWorks(request, now, afterWork);
+                List<JobWorkItem> page = executions.queryReadyWork(request.application(), now, afterWork, CLAIM_PAGE_SIZE);
                 if (page.isEmpty()) {
                     break;
                 }
-                embeddedRuns = facts.candidateRuns(page);
+                embeddedRuns = runs.candidateRuns(page);
                 candidates = page.iterator();
             } else {
                 candidates = selectedWorks.stream().map(id -> required(findWorkItem(id))).iterator();
@@ -614,8 +611,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 if (hasBlockingExecution(run, now)) {
                     continue;
                 }
-                int attemptNumber = attemptCount(work.workItemId(), false) + 1;
-                if (budgetAttempts(work.workItemId()) >= run.executionPolicy().maxAttempts()) {
+                int attemptNumber = executions.countAttempts(work.workItemId()) + 1;
+                if (executions.countBudgetedAttempts(work.workItemId()) >= run.executionPolicy().maxAttempts()) {
                     continue;
                 }
                 Instant deadline = now.plus(run.executionPolicy().attemptTimeout());
@@ -636,7 +633,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                     if (inputBytes > ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES) {
                         ExecutionAttempt rejected = new ExecutionAttempt(attempt.attemptId(), work.workItemId(), attemptNumber, request.workerId(),
                                 ExecutionAttemptState.REJECTED, now, expiresAt, deadline, now, "执行输入超过资源预算，未授予执行许可");
-                        facts.insertAttempt(rejected);
+                        executions.insertAttempt(rejected);
                         JobWorkItemState state = JobWorkItemState.FAILED;
                         if (work.unresolvedExecution()) {
                             state = JobWorkItemState.UNKNOWN;
@@ -649,7 +646,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                     }
                     remainingBytes -= inputBytes;
                 }
-                facts.insertAttempt(attempt);
+                executions.insertAttempt(attempt);
                 saveWork(work, JobWorkItemState.CLAIMED, attempt.attemptId(), work.unresolvedExecution(), work.availableAt());
                 WorkContext context = new WorkContext(run.jobKey(), run.runId(), work.workItemId(), work.workKey(), attempt.attemptId(), attemptNumber, run.scheduledAt());
                 assignments.add(new ExecutionAssignment(context, run.handlerKey(), work.parameters(), expiresAt, deadline));
@@ -660,7 +657,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         }
         ClaimReceipt receipt = new ClaimReceipt(request, assignments, shards);
         if (!assignments.isEmpty()) {
-            facts.insertReceipt("claim", requestKey, "", 0, receipt);
+            receipts.insert("claim", requestKey, "", 0, receipt);
         }
         return receipt.assignments();
     }
@@ -686,7 +683,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 requireState(attempt.state() == ExecutionAttemptState.GRANTED, "授权无法开始");
                 ExecutionAttempt started = new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                         ExecutionAttemptState.ACTIVE, attempt.claimedAt(), attempt.leaseExpiresAt(), attempt.deadlineAt(), null, null, startRequestId);
-                facts.saveAttempt(started);
+                executions.saveAttempt(started);
             }
             return new LeaseRenewal(attempt.leaseExpiresAt(), false, now);
         });
@@ -701,7 +698,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             identity(releaseRequestId);
             requireState(!releaseRequestId.isBlank() && !reason.isBlank(), "释放请求身份和原因不能为空");
             ReleaseReceipt requested = new ReleaseReceipt(workerId, releaseRequestId, reason);
-            ReleaseReceipt previous = facts.receipt("release", attemptId, ReleaseReceipt.class);
+            ReleaseReceipt previous = receipts.find("release", attemptId, ReleaseReceipt.class);
             if (previous != null) {
                 requireSameRequest(previous, requested);
                 return true;
@@ -716,7 +713,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             endAttempt(attempt, ExecutionAttemptState.REJECTED, reason, now);
             Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.REJECTED, now);
             saveWork(work, nextState, null, work.unresolvedExecution(), availableAt);
-            facts.insertReceipt("release", attemptId, "", 0, requested);
+            receipts.insert("release", attemptId, "", 0, requested);
             return true;
         });
     }
@@ -737,7 +734,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             }
             ExecutionAttempt renewed = new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                     attempt.state(), attempt.claimedAt(), expiresAt, attempt.deadlineAt(), null, null, attempt.startRequestId());
-            facts.saveAttempt(renewed);
+            executions.saveAttempt(renewed);
             return new LeaseRenewal(expiresAt, ExecutionTransitions.isStopped(required(findRun(work.runId())), now), now);
         });
     }
@@ -762,7 +759,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         lockAttempt(request.attemptId());
         identity(request.workerId(), 512);
         identity(request.attemptId());
-        ReportExecutionRequest previous = facts.receipt("report", request.attemptId(), ReportExecutionRequest.class);
+        ReportExecutionRequest previous = receipts.find("report", request.attemptId(), ReportExecutionRequest.class);
         if (previous != null) {
             requireSameRequest(previous, request);
             return true;
@@ -777,13 +774,13 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             return false;
         }
         boolean unresolved = work.unresolvedExecution() || request.outcome() == ExecutionOutcome.UNCONFIRMED;
-        JobWorkItemState nextState = ExecutionTransitions.afterReport(run, work, request, budgetAttempts(work.workItemId()), recordedAt);
+        JobWorkItemState nextState = ExecutionTransitions.afterReport(run, work, request, executions.countBudgetedAttempts(work.workItemId()), recordedAt);
         requireState(expected == null || expected.nextState() == nextState, "后继状态与执行事实和策略不符");
         ExecutionAttemptState outcome = ExecutionTransitions.reportedAttemptState(request.outcome(), nextState);
         Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, outcome, recordedAt);
         endAttempt(attempt, outcome, request.detail(), recordedAt);
         saveWork(work, nextState, null, unresolved, availableAt);
-        facts.insertReceipt("report", attempt.attemptId(), "", 0, request);
+        receipts.insert("report", attempt.attemptId(), "", 0, request);
         return true;
     }
 
@@ -821,7 +818,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             saveWork(work, nextState, null, work.unresolvedExecution(), availableAt);
             return true;
         }
-        JobWorkItemState nextState = ExecutionTransitions.afterExpiry(run, budgetAttempts(work.workItemId()), recordedAt);
+        JobWorkItemState nextState = ExecutionTransitions.afterExpiry(run, executions.countBudgetedAttempts(work.workItemId()), recordedAt);
         requireState(expected == null || expected.nextState() == nextState, "过期后继与当前事实不符");
         endAttempt(attempt, ExecutionAttemptState.EXPIRED, "授权到期", recordedAt);
         Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.EXPIRED, recordedAt);
@@ -845,8 +842,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             identity(request.runId());
             identity(request.requestId());
             identity(request.operatorId());
-            String receiptKey = key(request.runId(), request.requestId());
-            JobRunCancellation previous = facts.receipt("run_cancellation", receiptKey, JobRunCancellation.class);
+            String receiptKey = compositeKey(request.runId(), request.requestId());
+            JobRunCancellation previous = receipts.find("run_cancellation", receiptKey, JobRunCancellation.class);
             if (previous != null) {
                 requireSameRequest(previous.request(), request);
                 return previous.after();
@@ -855,8 +852,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(before.version() == request.expectedVersion(), "运行版本已变化");
             Instant now = database.now();
             JobRun after = requestCancellationInTransaction(before, now);
-            long sequence = nextControlSequence("run_cancellation", request.runId());
-            facts.insertReceipt("run_cancellation", receiptKey, request.runId(), sequence,
+            long sequence = receipts.nextControlSequence("run_cancellation", request.runId());
+            receipts.insert("run_cancellation", receiptKey, request.runId(), sequence,
                     new JobRunCancellation(sequence, request, before, after, now));
             return after;
         });
@@ -864,14 +861,14 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     @Override
     public List<JobRunCancellation> queryRunCancellations(String runId, long afterSequence, int limit) {
-        return atomic(() -> history("run_cancellation", checked(runId), afterSequence, limit, JobRunCancellation.class));
+        return atomic(() -> receipts.history("run_cancellation", checked(runId), afterSequence, limit, JobRunCancellation.class));
     }
 
     private JobRun requestCancellationInTransaction(JobRun before, Instant now) {
         if (before.state() != JobRunState.OPEN || before.cancelRequestedAt() != null) {
             return before;
         }
-        return facts.saveRun(before, before.state(), now);
+        return runs.save(before, before.state(), now);
     }
 
     @Override
@@ -913,8 +910,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             identity(request.workItemId());
             identity(request.requestId());
             identity(request.operatorId());
-            String requestKey = key(request.workItemId(), request.requestId());
-            WorkItemResolution previous = facts.receipt("resolution", requestKey, WorkItemResolution.class);
+            String requestKey = compositeKey(request.workItemId(), request.requestId());
+            WorkItemResolution previous = receipts.find("resolution", requestKey, WorkItemResolution.class);
             if (previous != null) {
                 requireSameRequest(previous.request(), request);
                 return previous.result();
@@ -926,9 +923,9 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(!request.operatorId().isBlank(), "处置必须有可信操作人");
             if (request.action() == WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE) {
                 requireState(work.unresolvedExecution(), "没有待核实的执行风险");
-                requireState(work.state() != JobWorkItemState.CLAIMED && attempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "仍存在活动执行授权");
+                requireState(work.state() != JobWorkItemState.CLAIMED && executions.allAttempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "仍存在活动执行授权");
                 JobWorkItem result = saveWork(work, work.state(), null, false, work.availableAt());
-                facts.insertReceipt("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
+                receipts.insert("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
                 return result;
             }
             JobWorkItemState next;
@@ -936,7 +933,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             Instant availableAt = work.availableAt();
             switch (request.action()) {
                 case CONFIRM_SUCCEEDED, CONFIRM_FAILED -> next = ExecutionTransitions.afterBusinessConfirmation(
-                        run, work, request, recentResolutions(work));
+                        run, work, request, receipts.recentResolutions(work));
                 case RETRY -> {
                     requireState(work.state() == JobWorkItemState.BLOCKED, "仅处置待核实工作");
                     requireRetryBudget(run, work);
@@ -951,22 +948,14 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 default -> throw new IllegalArgumentException("不支持的处置动作");
             }
             JobWorkItem result = saveWork(work, next, null, unresolved, availableAt);
-            facts.insertReceipt("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
+            receipts.insert("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
             return result;
         });
     }
 
-    private List<WorkItemResolution> recentResolutions(JobWorkItem work) {
-        if (work.state() != JobWorkItemState.UNKNOWN) {
-            return List.of();
-        }
-        return List.copyOf(facts.jdbc.query("SELECT receipt FROM t_tianshu_request WHERE operation='resolution' AND target_key=? ORDER BY result_version DESC LIMIT 2",
-                (rs, row) -> facts.read(rs.getString(1), WorkItemResolution.class), identity(work.workItemId(), 1024)));
-    }
-
     @Override
     public List<WorkItemResolution> queryWorkItemResolutions(String workItemId, long afterVersion, int limit) {
-        return atomic(() -> history("resolution", checked(workItemId), afterVersion, limit, WorkItemResolution.class));
+        return atomic(() -> receipts.history("resolution", checked(workItemId), afterVersion, limit, WorkItemResolution.class));
     }
 
     @Override
@@ -1007,27 +996,27 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     @Override
     public @Nullable JobDefinition findJob(JobKey key) {
-        return atomic(() -> facts.job(key));
+        return atomic(() -> definitions.find(key));
     }
 
     @Override
     public @Nullable JobRun findRun(String runId) {
-        return atomic(() -> facts.run(runId));
+        return atomic(() -> runs.find(runId));
     }
 
     @Override
     public @Nullable JobWorkItem findWorkItem(String workItemId) {
-        return atomic(() -> facts.work(workItemId));
+        return atomic(() -> executions.findWork(workItemId));
     }
 
     @Override
     public @Nullable ExecutionAttempt findAttempt(String attemptId) {
-        return atomic(() -> facts.attempt(attemptId));
+        return atomic(() -> executions.findAttempt(attemptId));
     }
 
     @Override
     public @Nullable AttemptOwner findAttemptOwner(String attemptId) {
-        return atomic(() -> facts.attemptOwner(attemptId));
+        return atomic(() -> executions.findAttemptOwner(attemptId));
     }
 
     @Override
@@ -1039,8 +1028,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     public List<Candidate> queryRecoveryCandidates(@Nullable String afterRunId, int limit) {
         return atomic(() -> {
             requireState(limit > 0, "分页参数不合法");
-            return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.RUN_COLUMNS + " FROM t_tianshu_run WHERE state='OPEN' AND run_id>? ORDER BY run_id LIMIT ?",
-                    (rs, row) -> facts.recoveryCandidate(rs), cursor(afterRunId), limit));
+            return runs.queryRecoveryCandidates(afterRunId, limit);
         });
     }
 
@@ -1048,55 +1036,20 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     public List<JobRun> queryRuns(JobKey key, @Nullable String afterRunId, int limit) {
         return atomic(() -> {
             requireState(limit > 0, "分页参数不合法");
-            return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.RUN_COLUMNS + " FROM t_tianshu_run WHERE application=? AND job_name=? AND run_id>? ORDER BY run_id LIMIT ?",
-                    facts.runRow, identity(key.application()), identity(key.name()), cursor(afterRunId), limit));
+            return runs.query(key, afterRunId, limit);
         });
     }
 
     @Override
     public List<JobRun> queryRecentRuns(JobRunQuery query) {
-        return atomic(() -> {
-            StringBuilder sql = new StringBuilder("SELECT " + JdbcFacts.RUN_COLUMNS
-                    + " FROM t_tianshu_run WHERE application=? AND job_name=?");
-            List<Object> parameters = new ArrayList<>();
-            parameters.add(identity(query.jobKey().application()));
-            parameters.add(identity(query.jobKey().name()));
-            if (query.state() != null) {
-                sql.append(" AND state=?");
-                parameters.add(query.state().name());
-            }
-            if (query.acceptedFrom() != null) {
-                sql.append(" AND (accepted_second>? OR (accepted_second=? AND accepted_nano>=?))");
-                parameters.add(query.acceptedFrom().getEpochSecond());
-                parameters.add(query.acceptedFrom().getEpochSecond());
-                parameters.add(query.acceptedFrom().getNano());
-            }
-            if (query.acceptedUntil() != null) {
-                sql.append(" AND (accepted_second<? OR (accepted_second=? AND accepted_nano<?))");
-                parameters.add(query.acceptedUntil().getEpochSecond());
-                parameters.add(query.acceptedUntil().getEpochSecond());
-                parameters.add(query.acceptedUntil().getNano());
-            }
-            if (query.beforeAcceptedAt() != null) {
-                sql.append(" AND (accepted_second<? OR (accepted_second=? AND (accepted_nano<? OR (accepted_nano=? AND run_id<?))))");
-                parameters.add(query.beforeAcceptedAt().getEpochSecond());
-                parameters.add(query.beforeAcceptedAt().getEpochSecond());
-                parameters.add(query.beforeAcceptedAt().getNano());
-                parameters.add(query.beforeAcceptedAt().getNano());
-                parameters.add(identity(query.beforeRunId()));
-            }
-            sql.append(" ORDER BY accepted_second DESC,accepted_nano DESC,run_id DESC LIMIT ?");
-            parameters.add(query.limit());
-            return List.copyOf(facts.jdbc.query(sql.toString(), facts.runRow, parameters.toArray()));
-        });
+        return atomic(() -> runs.queryRecent(query));
     }
 
     @Override
     public List<JobWorkItem> queryWorkItems(String runId, @Nullable String afterWorkItemId, int limit) {
         return atomic(() -> {
             requireState(limit > 0, "分页参数不合法");
-            return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.WORK_COLUMNS + " FROM t_tianshu_work WHERE run_id=? AND work_id>? ORDER BY work_id LIMIT ?",
-                    facts.workRow, identity(runId), cursor(afterWorkItemId), limit));
+            return executions.queryWork(runId, afterWorkItemId, limit);
         });
     }
 
@@ -1104,8 +1057,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     public List<ExecutionAttempt> queryAttempts(String workItemId, int afterAttemptNumber, int limit) {
         return atomic(() -> {
             requireState(limit > 0 && afterAttemptNumber >= 0, "分页参数不合法");
-            return List.copyOf(facts.jdbc.query("SELECT " + JdbcFacts.ATTEMPT_COLUMNS + " FROM t_tianshu_attempt WHERE work_id=? AND attempt_number>? ORDER BY attempt_number LIMIT ?",
-                    facts.attemptRow, identity(workItemId), afterAttemptNumber, limit));
+            return executions.queryAttempts(workItemId, afterAttemptNumber, limit);
         });
     }
 
@@ -1126,7 +1078,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         }
         jobs.stream().sorted(Comparator.comparing(JobKey::application).thenComparing(JobKey::name)).forEach(database::lockJob);
         // 新出现的回执可能属于另一组任务。只重放本次已经锁齐的原回执，不能在当前事务临时扩锁。
-        if (previous == null && facts.receipt("claim", requestKey, ClaimReceipt.class) != null) {
+        if (previous == null && receipts.find("claim", requestKey, ClaimReceipt.class) != null) {
             throw new JdbcStoreDatabase.RetryTransaction();
         }
         return selected;
@@ -1140,17 +1092,17 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         int available = request.capacity();
         int remainingBytes = ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES;
         while (available > 0 && selected.size() < CLAIM_PAGE_SIZE) {
-            List<JobWorkItem> page = readyWorks(request, candidateTime, after);
+            List<JobWorkItem> page = executions.queryReadyWork(request.application(), candidateTime, after, CLAIM_PAGE_SIZE);
             if (page.isEmpty()) {
                 break;
             }
-            Map<String, JobRun> runs = facts.candidateRuns(page);
+            Map<String, JobRun> candidatesByRun = runs.candidateRuns(page);
             for (JobWorkItem work : page) {
                 after = work;
                 if (selected.size() == CLAIM_PAGE_SIZE) {
                     return selected;
                 }
-                JobRun run = runs.get(work.runId());
+                JobRun run = candidatesByRun.get(work.runId());
                 if (run == null) {
                     continue;
                 }
@@ -1194,21 +1146,21 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     private void lockRun(String runId) {
         if (database.shared()) {
-            JobRun owner = required(facts.run(runId));
+            JobRun owner = required(runs.find(runId));
             database.lockJob(owner.jobKey());
         }
     }
 
     private void lockWork(String workItemId) {
         if (database.shared()) {
-            JobWorkItem owner = required(facts.work(workItemId));
+            JobWorkItem owner = required(executions.findWork(workItemId));
             lockRun(owner.runId());
         }
     }
 
     private void lockAttempt(String attemptId) {
         if (database.shared()) {
-            ExecutionAttempt owner = required(facts.attempt(attemptId));
+            ExecutionAttempt owner = required(executions.findAttempt(attemptId));
             lockWork(owner.workItemId());
         }
     }
@@ -1217,76 +1169,21 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         return database.atomic(action);
     }
 
-    private <T> List<T> history(String operation, String target, long afterVersion, int limit, Class<T> type) {
-        requireState(afterVersion >= 0 && limit > 0, "历史分页参数不合法");
-        return List.copyOf(facts.jdbc.query("SELECT receipt FROM t_tianshu_request WHERE operation=? AND target_key=? AND result_version>? ORDER BY result_version LIMIT ?",
-                (rs, row)->facts.read(rs.getString(1), type), operation, identity(target, 1024), afterVersion, limit));
-    }
-
-    /**
-     * 当前适配由单活动实例串行执行；最大值读取、事实变化和回执插入都在同一原子门内。
-     */
-    private long nextControlSequence(String operation, String target) {
-        long previous = facts.jdbc.queryForObject(
-                "SELECT COALESCE(MAX(result_version), 0) FROM t_tianshu_request WHERE operation=? AND target_key=?",
-                Long.class, operation, identity(target, 1024));
-        return Math.addExact(previous, 1L);
-    }
-
-    private static byte[] cursor(@Nullable String value) {
-        return value == null ? new byte[0] : identity(value);
-    }
-
     private static String checked(String value) {
         identity(value);
         return value;
     }
 
-    /** 按可领取时间排队，未开始的工作重新入队后仍可立即接手。跨页时同一时刻的分片按工作标识续读。 */
-    private List<JobWorkItem> readyWorks(ClaimWorkRequest request, Instant now, @Nullable JobWorkItem after) {
-        Instant afterTime = after == null ? Instant.MIN : after.availableAt();
-        byte[] afterId = after == null ? new byte[0] : identity(after.workItemId());
-        return facts.jdbc.query("SELECT w.work_id,w.run_id,w.work_key,w.shard_index,w.snapshot,w.state,w.version,w.current_attempt,"
-                + "w.unresolved,w.available_second,w.available_nano FROM t_tianshu_work w "
-                + "JOIN t_tianshu_run r ON r.run_id=w.run_id WHERE r.application=? AND r.state='OPEN' AND w.state='READY' "
-                + "AND (w.available_second<? OR (w.available_second=? AND w.available_nano<=?)) "
-                + "AND (w.available_second,w.available_nano,w.work_id)>(?,?,?) "
-                + "ORDER BY w.available_second,w.available_nano,w.work_id LIMIT ?",
-                facts.workRow, identity(request.application()), now.getEpochSecond(), now.getEpochSecond(), now.getNano(),
-                afterTime.getEpochSecond(), afterTime.getNano(), afterId, CLAIM_PAGE_SIZE);
-    }
-
     private JobWorkItem saveWork(JobWorkItem work, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolved, Instant availableAt) {
         JobWorkItem result = new JobWorkItem(work.workItemId(), work.runId(), work.workKey(), work.parameters(), state,
                 currentAttemptId, unresolved, availableAt, work.version() + 1, work.shard());
-        facts.saveWork(result);
+        executions.saveWork(result);
         return result;
     }
 
     private void endAttempt(ExecutionAttempt attempt, ExecutionAttemptState state, @Nullable String detail, Instant recordedAt) {
-        facts.saveAttempt(new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
+        executions.saveAttempt(new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                 state, attempt.claimedAt(), attempt.leaseExpiresAt(), attempt.deadlineAt(), recordedAt, detail, attempt.startRequestId()));
-    }
-
-    private List<ExecutionAttempt> attempts(String workItemId) {
-        return facts.jdbc.query("SELECT " + JdbcFacts.ATTEMPT_COLUMNS + " FROM t_tianshu_attempt WHERE work_id=? ORDER BY attempt_number", facts.attemptRow, identity(workItemId));
-    }
-
-
-    private int budgetAttempts(String workItemId) {
-        return attemptCount(workItemId, true);
-    }
-
-    private int attemptCount(String workItemId, boolean budgetOnly) {
-        String sql = "SELECT COUNT(*) FROM t_tianshu_attempt WHERE work_id=?";
-        if (budgetOnly) {
-            sql += " AND state NOT IN ('REJECTED','YIELDED')";
-        }
-        return facts.jdbc.queryForObject(sql, Integer.class, identity(workItemId));
-    }
-
-    private boolean exists(String sql, Object... parameters) {
-        return facts.jdbc.queryForObject(sql, Long.class, parameters) != 0;
     }
 
     private void requireConfiguredCapability(ExecutionPolicy policy, @Nullable HandlerCapability capability) {
@@ -1298,7 +1195,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     }
 
     private @Nullable HandlerCapability capabilityForNewRun(JobDefinition definition) {
-        HandlerCapability declared = facts.handler(definition.key().application(), definition.handlerKey());
+        HandlerCapability declared = workers.findHandler(definition.key().application(), definition.handlerKey());
         HandlerCapability capability = definition.handlerCapability();
         if (capability != null) {
             requireState(capability.equals(declared), "处理器声明与定义不匹配");
@@ -1321,33 +1218,14 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         if (!local.supports(required(run.executionPolicy().recoveryMode()))) {
             return false;
         }
-        return expected.equals(facts.handler(run.jobKey().application(), run.handlerKey()));
-    }
-
-    /** 正式路径只阻挡未收尾轮次/授权，旧任意工作保留未核实风险门禁。 */
-    private boolean hasUnfinishedRun(JobKey key, @Nullable String excluded) {
-        return exists("SELECT COUNT(*) FROM t_tianshu_run r WHERE r.application=? AND r.job_name=? AND r.run_id<>? AND "
-                + "(r.state='OPEN' OR EXISTS(SELECT 1 FROM t_tianshu_work w WHERE w.run_id=r.run_id AND "
-                + "((r.sharded=FALSE AND w.unresolved=TRUE) OR EXISTS(SELECT 1 FROM t_tianshu_attempt a WHERE a.work_id=w.work_id AND a.state IN ('ACTIVE','GRANTED')))))",
-                identity(key.application()), identity(key.name()), cursor(excluded));
+        return expected.equals(workers.findHandler(run.jobKey().application(), run.handlerKey()));
     }
 
     private boolean hasBlockingExecution(JobRun run, Instant now) {
         if (run.sharding() != null) {
-            return hasUnfinishedRun(run.jobKey(), run.runId());
+            return runs.hasUnfinishedRun(run.jobKey(), run.runId());
         }
-        return hasUnsafeExecution(run.jobKey(), run.runId(), now);
-    }
-
-    private boolean hasUnsafeExecution(JobKey key, @Nullable String excluded) {
-        return hasUnsafeExecution(key, excluded, database.now());
-    }
-
-    private boolean hasUnsafeExecution(JobKey key, @Nullable String excluded, Instant now) {
-        return exists("SELECT COUNT(*) FROM t_tianshu_run r JOIN t_tianshu_work w ON w.run_id=r.run_id WHERE r.application=? AND r.job_name=? AND r.run_id<>? "
-                + "AND (w.unresolved=TRUE OR EXISTS(SELECT 1 FROM t_tianshu_attempt a WHERE a.work_id=w.work_id AND a.state IN ('ACTIVE','GRANTED') AND "
-                + "(a.lease_second<? OR (a.lease_second=? AND a.lease_nano<=?) OR a.deadline_second<? OR (a.deadline_second=? AND a.deadline_nano<=?))))",
-                identity(key.application()), identity(key.name()), cursor(excluded), now.getEpochSecond(), now.getEpochSecond(), now.getNano(), now.getEpochSecond(), now.getEpochSecond(), now.getNano());
+        return runs.hasUnsafeExecution(run.jobKey(), run.runId(), now);
     }
 
     private boolean current(String workerId, ExecutionAttempt attempt, JobWorkItem work) {
@@ -1375,7 +1253,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     private void requireRetryBudget(JobRun run, JobWorkItem work) {
         requireState(!ExecutionTransitions.isStopped(run, database.now()), "已停止运行不能重试");
-        requireState(budgetAttempts(work.workItemId()) < run.executionPolicy().maxAttempts(), "尝试预算已经耗尽");
+        requireState(executions.countBudgetedAttempts(work.workItemId()) < run.executionPolicy().maxAttempts(), "尝试预算已经耗尽");
     }
 
     private static Instant earlier(Instant left, Instant right) {
@@ -1404,15 +1282,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     private static String jobKey(JobKey jobKey) {
         identity(jobKey.application());
         identity(jobKey.name());
-        return key(jobKey.application(), jobKey.name());
-    }
-
-    private static String key(String... parts) {
-        StringBuilder result = new StringBuilder();
-        for (String part : parts) {
-            result.append(part.length()).append(':').append(part);
-        }
-        return result.toString();
+        return compositeKey(jobKey.application(), jobKey.name());
     }
 
     /**

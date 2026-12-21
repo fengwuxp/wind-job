@@ -148,9 +148,9 @@ final class EmbeddedStoreMigration {
                         requireSource(run != null && run.runId() != null && run.jobKey() != null && run.acceptedAt() != null,
                                 "运行快照缺少升级所需身份或受理时间");
                         requireSource(run.jobKey().application() != null && run.jobKey().name() != null, "运行快照缺少任务身份");
-                        boolean sameRun = Arrays.equals(runId, JdbcFacts.identity(run.runId()));
-                        boolean sameApplication = Arrays.equals(rows.getBytes("application"), JdbcFacts.identity(run.jobKey().application()));
-                        boolean sameJob = Arrays.equals(rows.getBytes("job_name"), JdbcFacts.identity(run.jobKey().name()));
+                        boolean sameRun = Arrays.equals(runId, JdbcValueCodec.identity(run.runId()));
+                        boolean sameApplication = Arrays.equals(rows.getBytes("application"), JdbcValueCodec.identity(run.jobKey().application()));
+                        boolean sameJob = Arrays.equals(rows.getBytes("job_name"), JdbcValueCodec.identity(run.jobKey().name()));
                         requireSource(sameRun && sameApplication && sameJob, "运行快照身份与关系事实不一致");
                         if (!backfill) {
                             boolean sameSecond = rows.getLong("accepted_second") == run.acceptedAt().getEpochSecond();

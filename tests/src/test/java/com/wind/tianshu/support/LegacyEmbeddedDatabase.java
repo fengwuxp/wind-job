@@ -71,7 +71,7 @@ public final class LegacyEmbeddedDatabase implements AutoCloseable {
     }
 
     /** 写入已知旧快照、对应关系事实和原触发回执，返回用于迁移前后比较的历史事实。 */
-    public Facts addRun(JobKey key, String runId, Instant acceptedAt, JobRunState state) {
+    public RunSnapshot addRun(JobKey key, String runId, Instant acceptedAt, JobRunState state) {
         JobDefinition definition = new JobDefinition(key, "scan", "old-input", POLICY, JobDefinitionState.ENABLED, 1,
                 new Sharding(1, Map.of()), CAPABILITY, null);
         if (jobs.add(key)) {
@@ -107,7 +107,7 @@ public final class LegacyEmbeddedDatabase implements AutoCloseable {
         jdbc.update("INSERT INTO t_tianshu_request VALUES(?,?,?,?,?)", "trigger", identity(requestKey), identity(""), 0L, MAPPER.writeValueAsString(runId));
         var receipt = MAPPER.createObjectNode().put("expectedVersion", 1).put("scheduledAt", acceptedAt.toString()).putNull("parameters");
         jdbc.update("INSERT INTO t_tianshu_request VALUES(?,?,?,?,?)", "shard_trigger", identity(requestKey), identity(""), 0L, MAPPER.writeValueAsString(receipt));
-        return new Facts(definition, run, work, attempt);
+        return new RunSnapshot(definition, run, work, attempt);
     }
 
     /** 原schema使用无损Java UTF-16标识；测试固定旧格式而不调用当前生产映射。 */
@@ -129,7 +129,7 @@ public final class LegacyEmbeddedDatabase implements AutoCloseable {
     }
 
     /** 同版历史快照，仅供公开查询及原请求重放断言。 */
-    public record Facts(JobDefinition definition, JobRun run, JobWorkItem work, ExecutionAttempt attempt) {
+    public record RunSnapshot(JobDefinition definition, JobRun run, JobWorkItem work, ExecutionAttempt attempt) {
     }
 
     @Override

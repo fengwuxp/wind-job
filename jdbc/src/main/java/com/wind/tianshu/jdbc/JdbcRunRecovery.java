@@ -14,9 +14,9 @@ import org.jspecify.annotations.Nullable;
 import java.time.Instant;
 import java.util.List;
 
-import static com.wind.tianshu.jdbc.JdbcFacts.identity;
-import static com.wind.tianshu.jdbc.JdbcFacts.required;
-import static com.wind.tianshu.jdbc.JdbcFacts.text;
+import static com.wind.tianshu.jdbc.JdbcStoreDatabase.required;
+import static com.wind.tianshu.jdbc.JdbcValueCodec.identity;
+import static com.wind.tianshu.jdbc.JdbcValueCodec.text;
 
 /**
  * JDBC 恢复候选与运行收尾。只读预选可以跳过无效写入，真正关闭时须在任务锁内重新汇总。
@@ -30,11 +30,14 @@ final class JdbcRunRecovery {
 
     private final JdbcStoreDatabase database;
 
-    private final JdbcFacts facts;
+    private final JdbcRunRepository runs;
 
-    JdbcRunRecovery(JdbcStoreDatabase database, JdbcFacts facts) {
+    private final JdbcExecutionRepository executions;
+
+    JdbcRunRecovery(JdbcStoreDatabase database, JdbcRunRepository runs, JdbcExecutionRepository executions) {
         this.database = database;
-        this.facts = facts;
+        this.runs = runs;
+        this.executions = executions;
     }
 
     List<RecoveryCandidate> candidates(JobRun run, byte[] after, int limit) {
@@ -43,7 +46,7 @@ final class JdbcRunRecovery {
 
     void tryClose(String runId, long version) {
         database.atomic(() -> {
-            if (hasPendingWork(runId)) {
+            if (executions.hasPendingWork(runId)) {
                 return false;
             }
             return closeRun(runId, version);
@@ -52,8 +55,8 @@ final class JdbcRunRecovery {
 
     void closeReportedRun(String attemptId) {
         database.atomic(() -> {
-            JobRun owner = required(reportedRun(attemptId));
-            if (owner.state() != JobRunState.OPEN || hasPendingWork(owner.runId())) {
+            JobRun owner = required(runs.findReportedRun(attemptId));
+            if (owner.state() != JobRunState.OPEN || executions.hasPendingWork(owner.runId())) {
                 return false;
             }
             database.lockJob(owner.jobKey());
@@ -64,52 +67,37 @@ final class JdbcRunRecovery {
     boolean closeRun(String runId, long expectedVersion) {
         return database.atomic(() -> {
             if (database.shared()) {
-                database.lockJob(required(facts.run(runId)).jobKey());
+                database.lockJob(required(runs.find(runId)).jobKey());
             }
             return closeLockedRun(runId, expectedVersion);
         });
     }
 
     private boolean closeLockedRun(String runId, long expectedVersion) {
-        JobRun run = required(facts.run(runId));
+        JobRun run = required(runs.find(runId));
         if (run.state() != JobRunState.OPEN) {
             return true;
         }
-        if (run.version() != expectedVersion || hasPendingWork(runId)) {
+        if (run.version() != expectedVersion || executions.hasPendingWork(runId)) {
             return false;
         }
         // 授权可能尚未回收，不能仅依据工作指针或租约时刻判断。
-        boolean authorized = facts.jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM t_tianshu_work w "
-                + "JOIN t_tianshu_attempt a ON a.work_id=w.work_id WHERE w.run_id=? AND a.state IN ('ACTIVE','GRANTED'))",
-                Boolean.class, identity(runId));
-        if (authorized) {
+        if (executions.hasActiveAuthorization(runId)) {
             return false;
         }
-        List<JobWorkItemState> states = facts.works(runId).stream().map(JobWorkItem::state).toList();
+        List<JobWorkItemState> states = executions.allWork(runId).stream().map(JobWorkItem::state).toList();
         JobRunState result = JobRunState.aggregate(states, true);
         if (result == JobRunState.OPEN) {
             return false;
         }
-        facts.saveRun(run, result, run.cancelRequestedAt());
+        runs.save(run, result, run.cancelRequestedAt());
         return true;
-    }
-
-    /** 借助不可变的归属链定位回报所属运行，写入前仍须锁定任务并重读运行状态。 */
-    private @Nullable JobRun reportedRun(String attemptId) {
-        return facts.one(facts.jdbc.query("SELECT r.run_id,r.application,r.job_name,r.snapshot,r.state,r.version,r.cancel_second,r.cancel_nano FROM t_tianshu_attempt a "
-                + "JOIN t_tianshu_work w ON w.work_id=a.work_id JOIN t_tianshu_run r ON r.run_id=w.run_id "
-                + "WHERE a.attempt_id=?", facts.runRow, identity(attemptId)));
-    }
-
-    private boolean hasPendingWork(String runId) {
-        return facts.jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM t_tianshu_work WHERE run_id=? "
-                + "AND state IN ('READY','CLAIMED','BLOCKED'))", Boolean.class, identity(runId));
     }
 
     /** 关联同时匹配工作和尝试。保留错误指针用于诊断，避免把坏记录过滤成正常等待。 */
     private List<RecoveryCandidate> recoveryCandidates(JobRun run, byte[] after, int limit, Instant now) {
         boolean stopped = ExecutionTransitions.isStopped(run, now);
-        return facts.jdbc.query("SELECT w.work_id,w.state,w.current_attempt,a.worker_id,a.state AS attempt_state "
+        return database.jdbc().query("SELECT w.work_id,w.state,w.current_attempt,a.worker_id,a.state AS attempt_state "
                 + "FROM t_tianshu_work w LEFT JOIN t_tianshu_attempt a ON a.attempt_id=w.current_attempt AND a.work_id=w.work_id "
                 + "WHERE w.run_id=? AND w.work_id>? AND ((w.state='READY' AND ?) OR "
                 + "(w.state='CLAIMED' AND (a.attempt_id IS NULL OR a.state NOT IN ('GRANTED','ACTIVE') "

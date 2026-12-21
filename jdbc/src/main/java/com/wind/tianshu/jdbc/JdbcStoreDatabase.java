@@ -1,10 +1,14 @@
 package com.wind.tianshu.jdbc;
 
+import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.JobKey;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -15,6 +19,19 @@ import java.util.function.Supplier;
  */
 @NullMarked
 interface JdbcStoreDatabase extends AutoCloseable {
+
+    /** 主键查询和限一条的查询允许缺行，也允许可空列值。 */
+    static <T> @Nullable T firstOrNull(List<T> values) {
+        return values.isEmpty() ? null : values.getFirst();
+    }
+
+    /** 对必须存在的持久记录或归属标识报告统一的领域错误。 */
+    static <T> T required(@Nullable T value) {
+        if (value == null) {
+            throw new SchedulerException(SchedulerError.NOT_FOUND, "指定对象不存在");
+        }
+        return value;
+    }
 
     JdbcTemplate jdbc();
 
