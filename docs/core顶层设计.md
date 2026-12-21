@@ -352,7 +352,7 @@ sequenceDiagram
 | Worker → Server：分配与开始 | claimShards、startAttempt | 保留；容量先预留、请求重放、完整能力匹配、开始许可与释放互斥。旧任意工作 claim 不作为新的 HTTP 接入目标 |
 | Worker → Server：执行与收尾 | renew、report、releaseNotStarted | 保留；停止意图通过 renew 返回。release 仅用于已知未开始的授权，不能用来表示在途让出；结果未知不改报成功/失败 |
 | 管理者 → Server：定义与计划 | createJob、updateJob、pause/resume/retire | 已由 WindJobScheduler 承接；计划作为配置的一部分原子修改，不另建管理权威；更新审计已实现，旧启停操作者审计未统一 |
-| 管理者 → Server：运行控制 | triggerJob、rerun、cancelRun、resolveShardRun | 沿第 4.2 节；rerun 与目标命名迁移待实现，现有 resolveWorkItem 为过渡接口。管理入口的可信操作者和权限由宿主提供，不由 Worker 声明字段授予 |
+| 管理者 → Server：运行控制 | triggerJob、rerun、cancelRun、resolveWorkItem | 历史重跑已实现，见第 6.17 节。分片核实沿用 resolveWorkItem。管理入口的操作者和权限由宿主确认，Worker 的声明身份不授予管理权限 |
 | 管理/开发 → Server：事实与观察 | queryJobs/queryRuns/queryShardRuns/queryAttempts、queryWorkers/queryHandlers（含候选），按执行身份查询日志 | 查询归属、时间范围、排序和分页明确；实例/处理器视图复用接入事实，完整日志由日志设施承接。是否需要独立日志适配接口由真实后端消费决定 |
 | Server 内部：自动推进 | 到期扫描、受理、过期回收、汇总、清理 | 属于内部运行驱动，不让业务或控制台调用一串底层步骤才产生正确结果 |
 
@@ -511,11 +511,39 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 
 
 ### 6.1 规则只有一个实现责任
 
-不把 SchedulerStore 变成泛型 CRUD，也不在每个数据库适配器复制恢复规则。当前正式 core 提供具体、可测试的 ExecutionTransitions；Store 的语义化操作在事务中加载事实、调用规则、条件提交。调度运行时只决定何时检查和发出什么事实输入，H2 仅为这些规则的测试适配。
+运行时决定何时扫描、发起哪个操作。Store 在事务中锁定归属、读取持久事实、取得权威时间并条件提交。core 的 `ExecutionTransitions` 统一停止判定、回报后继、尝试终态和重新可领取时间。正式内嵌与共享 JDBC 共用 `JdbcSchedulerStoreSupport`，测试用 `H2SchedulerStore` 单独模拟存储，三者使用同一套核心规则。
+
+#### SchedulerStore 的能力和调用方
+
+按 Java 方法签名计，现有 44 个入口中，35 个用于下列主流程。它们共享同一原子存储边界，分组用于说明职责，不拆出新的存储服务。
+
+| 消费者与目的 | 入口 | 数量 |
+| --- | --- | ---: |
+| 管理端配置、查询和审计 | createJob(JobSpec)、updateJob、findJob、queryJobs、queryJobChanges、changeJobState(请求)、queryJobStateChanges | 7 |
+| Server 推进计划、显式触发及重跑 | queryDueJobs、acceptScheduledRun、acceptShardRun、acceptRerun、findRunRerun | 5 |
+| Worker 声明能力、管理端观察实例 | declareHandler、reportWorkerStatus、queryWorkers | 3 |
+| Server 授权、回收和收尾 | claimShards、startAttempt、releaseNotStarted、renew、reportAttempt、expireAttempt(两参)、stopWorkItem(单参)、closeRun | 8 |
+| 管理端取消、核实与查询处置记录 | requestCancellation(请求)、queryRunCancellations、resolveWorkItem、queryWorkItemResolutions | 4 |
+| 扫描、管理查询及日志归属核对 | findRun、findWorkItem、findAttempt、queryOpenRuns、queryRuns、queryRecentRuns、queryWorkItems、queryAttempts | 8 |
+
+其余 9 个签名各有不同的保留原因。
+
+| 范围 | 现有消费者与保留理由 | 变更条件 |
+| --- | --- | --- |
+| 固定分片创建，1 个 | Store 六参 createJob 供 Java 调用方直接创建无计划定义，默认组装 JobSpec，适配器少实现一个入口 | 保留签名。自定义实现若只在六参入口处理创建逻辑，需要核对 WindJobServer 现在直调的 JobSpec 入口 |
+| 无请求身份的治理，2 个 | changeJobState(三参)、requestCancellation(runId) 仍由 Java 启停、退役及取消调用。它们没有操作者或原请求，不能补造审计 | 调用方迁移到带请求身份的治理命令后再评估退役 |
+| 旧任意工作，3 个 | Store 五参 createJob、acceptRun、claim 支持逐工作输入。旧 Java 领取仍经 WindJobServer 转发，HTTP v2 只支持 claimShards | 核实旧生产者与执行者迁移、未收尾工作和回执保留要求后再评估。不能根据 workKey 推断分片 |
+| 旧版本和后继断言，3 个 | 下表中的旧 Java 调用方与兼容测试。正式回报与恢复扫描无需计算后继 | 核实外部制品、存储实现与版本发布边界后再评估，保留旧历史和重放能力 |
+
+普通任务通过 `WindJobScheduler` 五参创建得到一片，六参创建显式指定分片，两者默认委托完整配置入口。**Store 五参创建仍表示旧任意工作**，其 sharding 为 null。正式创建的空白处理器或缺失分片配置由 JobSpec 拒绝，旧定义不自动修改。原签名保留，依赖具体类声明方法的反射调用需要单独验证。
+
+持久化模型也有独立消费者。当前 `JobWorkItem` 同时承载旧工作和正式分片。正式分片领取的持久回执仍保存 `ExecutionAssignment` 和 `WorkContext`，再按工作身份还原分片响应。即使将来移除旧 Java 入口，也必须能读取这些回执。未安排构造器删除、字段改名或存量迁移。
 
 正式 `reportAttempt(request)` 接收真实回报，规则根据失败分类、当前取消、预算、期限与旧尝试决定结果；调用者不提供 READY/FAILED/BLOCKED/UNKNOWN。`expireAttempt(attemptId, workerId)` 在提交边界核对权威时间与当前授权；`requestCancellation(runId)` 保存取消意图，恢复扫描通过 `stopWorkItem(workItemId)` 处理待执行工作。Server 已仅使用这些事实与意图入口；业务可重试性由回报明确表达，不能由期望的后继状态反推。
 
-2026-11-01 核对本仓库及 wind-middleware、wind-integration 后，三个带版本/nextState 的写入口在已知范围内只剩测试消费；外部制品与部署消费者尚未核实。当前将其标为 Deprecated（forRemoval=false），保留签名及 H2 原子实现；常规测试迁移到正式入口，只在明确的兼容用例中传旧参数。
+#### 带版本和后继断言的旧入口
+
+三个入口在仓内仅见测试直接调用，接口与存储实现均标为 Deprecated（forRemoval=false）。`ExecutionTransitions.ExpectedTransition` 将运行版本、工作版本和后继断言放在一起，仅供两套存储实现执行兼容检查。正式入口不提供这组条件。首次写入且其余前提成立时，缺失或不匹配的断言均报 STATE_CONFLICT。已接受的相同回报优先重放。该条件不参与序列化，随这三个入口一起退役。
 
 | 保留的兼容入口 | 新调用入口 | 仍须保留的旧承诺 |
 | --- | --- | --- |
@@ -523,7 +551,7 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 
 | `expireAttempt(attemptId, workerId, runVersion, workVersion, nextState)` | 两参数 `expireAttempt` | 原子复核版本、当前归属及最新到期时间；后继只能与核心计算结果一致 |
 | `stopWorkItem(workItemId, runVersion, workVersion, nextState)` | 单参数 `stopWorkItem` | 版本不符返回 false；READY 且版本符合但运行未停止时旧入口抛 STATE_CONFLICT，正式入口返回 false |
 
-兼容方法不得以“事务外查版本，再转调正式方法”替代，也不得静默忽略 nextState。移除前须核实实际消费者/存储适配的迁移及版本发布边界，并保持旧任意工作、回执和未知历史的数据处理能力；Java 方法退役不等于数据迁移。当前未移除方法，因此生产 JDBC 仍须在实施前明确其兼容交付范围，不能以弃用标记宣称已经免除实现义务。
+版本复核和条件提交必须在同一事务。开始许可前到期的授权记录 REJECTED，安全让出记录 YIELDED，两者回到 READY 时立即排队且不占用失败预算。普通失败或 ACTIVE 过期后，允许恢复的工作仍须等待冻结的 retryDelay。覆盖见[共享 JDBC](../tests/src/test/java/com/wind/tianshu/JdbcSchedulerStoreTests.java)、[内嵌文件](../tests/src/test/java/com/wind/tianshu/EmbeddedSchedulerStoreTests.java)和[模拟 Store](../tests/src/test/java/com/wind/tianshu/SchedulerStoreContractTests.java)。
 
 适配器负责“原子地执行正确规则”，核心规则负责“什么变化合法”。不能先在事务外决定状态，再在数据库里无条件写入。公开支持类只在 H2 验证确实需要跨模块复用时落地，不先新建可插拔规则 SPI。
 
@@ -661,7 +689,7 @@ SchedulerClient 继续隔离通信；HTTP DTO、鉴权、版本与错误映射�
 | starts | attemptId、requestId | LeaseRenewal；只发开始许可，不证明业务已经开始 |
 | releases | attemptId、requestId、reason | null 确认 |
 | renewals | attemptId | LeaseRenewal，含 Store 时间和停止意图 |
-| reports | attemptId、outcome、detail、retryable | null 确认 |
+| reports | attemptId、outcome、detail、retryable，可选 yieldRequested（默认 false，仅 STOPPED 可请求安全让出） | null 确认 |
 
 成功响应为 version + result；失败使用对应 HTTP 状态及 version + error，不返回原始异常信息。400/413/415/426 表示输入/大小/类型/版本不符，404 表示路由或资源不存在，409 表示领域冲突或授权失效，503 表示结果无法确认；可选认证钩子抛出 ACCESS_DENIED 映射为 403。Client 可识别外围 401/403，但不登录或刷新身份。归属不匹配沿用 EXECUTION_EXPIRED；未知响应由 Worker 保留原身份重放，不重执行业务。
 

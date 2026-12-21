@@ -43,7 +43,8 @@ import java.util.List;
  * 所有到期判断使用存储侧一致时间；瞬时错误使用 SchedulerException，不能伪装成条件不满足。
  * 存储不包含业务执行代码，不跨 Handler 调用持有事务；请求去重须保留内容与原结果。
  * 带后继状态参数的三项方法仅为旧调用方保留；新调用使用 reportAttempt 及不带版本/后继参数的回收、停止入口。
- * 兼容入口仍须实现其原子条件，不能先查版本再转调，也不能忽略旧参数；实际消费者迁移确认后再评估移除。
+ * 兼容入口在首次推进时必须核对版本和后继。缺失或错误的后继断言在版本与执行条件满足时报告 STATE_CONFLICT。
+ * 不能先查版本再转调，也不能忽略旧参数。实际消费者迁移确认后再评估移除。
  *
  * @author wuxp
  * @since 2026-10-13
@@ -104,7 +105,8 @@ public interface SchedulerStore {
     List<WorkerObservation> queryWorkers(String application, @Nullable String afterWorkerId, int limit);
 
     /**
-     * 创建任务执行定义，初始版本由存储生成；不附带 Cron 或工作生成策略。
+     * 旧任意工作协议的创建入口，分片配置为 null，工作范围由 {@link #acceptRun} 显式给出。
+     * 普通任务应通过 WindJobScheduler 创建单片定义，不能把旧定义推断为单片。
      * 相同身份和相同内容重复创建返回已有定义，已有内容不同则报告冲突，不能覆盖。
      *
      * @param key 应用内稳定任务身份
@@ -117,10 +119,13 @@ public interface SchedulerStore {
     JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState);
 
     /**
-     * 创建具有固定分片配置的定义。相同内容重放返回原定义，不同内容报告冲突。
-     * 此重载不会把旧任意工作定义转换为分片定义。
+     * 创建无周期计划的固定分片定义，分片配置必填。委托完整配置入口执行校验和原子创建，
+     * 相同内容重放返回原定义，不同内容报告冲突，不转换旧任意工作定义。
      */
-    JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState, Sharding sharding);
+    default JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
+                                    JobDefinitionState initialState, Sharding sharding) {
+        return createJob(key, new JobSpec(handlerKey, parameters, executionPolicy, sharding, null), initialState);
+    }
 
     /**
      * 使用当前持久定义受理运行并在同一事务中冻结配置、有效参数和完整分片集合。
@@ -215,7 +220,8 @@ public interface SchedulerStore {
     JobRun acceptRun(AcceptJobRunRequest request);
 
     /**
-     * 原子保存领取请求及授权批次；筛选可领取工作、创建尝试、递增代次须一起提交。
+     * 旧任意工作协议的领取入口。原子保存领取请求及授权批次，筛选可领取工作、创建尝试、递增代次须一起提交。
+     * 固定分片使用 {@link #claimShards}，两种协议不能用同一请求身份相互重放。
      * 必须复核运行未停止、工作可领取、剩余预算和同一任务的其他运行是否存在未核实执行，不能仅依赖先前查询。
      * 当前无法核实新旧处理器的跨运行安全能力时，对其他运行的未解除风险保守阻断；不限制同一运行内的安全恢复。
      * 已授予工作的相同请求仅在批次内所有授权仍有效、仍属当前工作且其他运行无未知执行风险时返回原授权，重放不延长租约；
@@ -244,6 +250,7 @@ public interface SchedulerStore {
      * 原子确认执行事实并根据冻结策略及当前事实决定工作后继。相同回报重放返回原结果，分类变化须冲突。
      * 同一原子操作的授权、状态与重试校验共用一次存储时间样本。
      * 首次回报须持有有效授权；不可重试的失败不能自动重试。异常或停止不代表外部副作用已回滚。
+     * 安全让出后立即可领，不占用失败预算。普通重试按运行快照中的 retryDelay 等待。
      *
      * @param request 执行事实，失败是否可重试由执行者明确报告
      */
@@ -254,7 +261,7 @@ public interface SchedulerStore {
      * 首次提交的 nextState 必须与提供者决策一致；不再允许调用方自行选择后继。
      * 首次确认须同时核对有效授权、运行和工作版本；READY 后继仅在未停止且预算、期限允许时成立。
      * FAILED/CANCELLED 后继不能隐藏任何相关未核实执行，未知须保留风险；正式分片不再继续本轮时以 UNKNOWN 收尾，旧任意工作仍按原规则 BLOCKED；不得改写历史尝试。
-     * READY 的可领取时间由提交边界按当前存储时间与运行快照的 retryDelay 计算，调用方不传绝对时间。
+     * READY 的可领取时间由提交边界计算，安全让出和普通重试遵循 {@link #reportAttempt} 的规则。
      *
      * @param request 回报事实
      * @param expectedRunVersion 本次策略判断依据的运行版本
@@ -270,6 +277,8 @@ public interface SchedulerStore {
 
     /**
      * 原子回收过期的当前尝试，依据持久事实及冻结策略决定后继；未到期或非当前授权时返回 false。
+     * 开始许可前的 GRANTED 到期记为 REJECTED，不占失败预算，若回到 READY 则立即可领。
+     * ACTIVE 到期记为 EXPIRED，允许自动恢复时遵守 retryDelay，否则正式分片进入 UNKNOWN、旧任意工作进入 BLOCKED。
      * 未确认执行始终保留风险，重复扫描不改变结果或延迟时间。
      *
      * @param attemptId 被回收的尝试身份
@@ -280,10 +289,8 @@ public interface SchedulerStore {
 
     /**
      * 过渡入口：首次提交时所给后继必须等于提供者根据当前事实计算的结果。
-     * 原子回收已过期的当前尝试并保留 EXPIRED 历史；提交时重新检查当前到期条件，避免覆盖并发续租。
-     * 按冻结策略推进 READY、BLOCKED 或 UNKNOWN；正式分片不再按冻结策略继续本轮时为 UNKNOWN。
-     * 旧任意工作在预算耗尽或运行停止时仍保持 BLOCKED；安全重试或终结本轮均不清除旧尝试的未核实事实。
-     * READY 的可领取时间与回收结果在同一提交边界内根据冻结 retryDelay 生成。
+     * 提交时重新检查当前到期条件，避免覆盖并发续租。尝试历史、预算及可领取时间同
+     * {@link #expireAttempt(String, String)}，回收不会清除更早的未核实执行风险。
      *
      * @param attemptId 被回收的尝试身份
      * @param workerId 原获授权的进程身份

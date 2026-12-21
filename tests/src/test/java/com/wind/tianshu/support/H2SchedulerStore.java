@@ -14,6 +14,7 @@ import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.spi.model.WorkContext;
 import com.wind.tianshu.support.ExecutionTransitions;
+import com.wind.tianshu.support.ExecutionTransitions.ExpectedTransition;
 import com.wind.tianshu.support.RerunTransitions;
 import com.wind.tianshu.support.ExecutionInputLimits;
 import com.wind.tianshu.model.JobDefinition;
@@ -249,11 +250,6 @@ public final class H2SchedulerStore implements SchedulerStore {
     @Override
     public JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState) {
         return createJobInternal(key, handlerKey, parameters, executionPolicy, initialState, null, null);
-    }
-
-    @Override
-    public JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState, Sharding sharding) {
-        return createJobInternal(key, handlerKey, parameters, executionPolicy, initialState, sharding, null);
     }
 
     private JobDefinition createJobInternal(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState,
@@ -536,7 +532,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             JobRun run = required(findRun(work.runId()));
             boolean applicationMatches = run.jobKey().application().equals(request.application());
             boolean handlerMatches = request.handlerKeys().contains(run.handlerKey());
-            if (!applicationMatches || !handlerMatches || stopped(run, now)) {
+            if (!applicationMatches || !handlerMatches || ExecutionTransitions.isStopped(run, now)) {
                 continue;
             }
             if (!supportsBinding(run, work, request)) {
@@ -612,7 +608,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
             requireValidCurrent(workerId, attempt, work, now);
             JobRun run = required(findRun(work.runId()));
-            requireState(!stopped(run, now), "运行已停止，不能发放开始许可");
+            requireState(!ExecutionTransitions.isStopped(run, now), "运行已停止，不能发放开始许可");
             requireState(!hasBlockingExecution(run, now), "同任务还有未收尾运行、授权或旧协议风险");
             if (attempt.state() == ExecutionAttemptState.ACTIVE) {
                 requireState(attempt.startRequestId() != null, "旧协议授权不能使用开始许可");
@@ -645,7 +641,8 @@ public final class H2SchedulerStore implements SchedulerStore {
             JobRun run = required(findRun(work.runId()));
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, now);
             endAttempt(attempt, ExecutionAttemptState.REJECTED, reason, now);
-            saveWork(work, nextState, null, work.unresolvedExecution(), nextState == JobWorkItemState.READY ? now : work.availableAt());
+            Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.REJECTED, now);
+            saveWork(work, nextState, null, work.unresolvedExecution(), availableAt);
             insert("release", attemptId, requested);
             return true;
         });
@@ -666,95 +663,89 @@ public final class H2SchedulerStore implements SchedulerStore {
             ExecutionAttempt renewed = new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                     attempt.state(), attempt.claimedAt(), expiresAt, attempt.deadlineAt(), null, null, attempt.startRequestId());
             save("attempt", attempt.attemptId(), renewed);
-            return new LeaseRenewal(expiresAt, stopped(required(findRun(work.runId())), now), now);
+            return new LeaseRenewal(expiresAt, ExecutionTransitions.isStopped(required(findRun(work.runId())), now), now);
         });
     }
 
     @Override
     public void reportAttempt(ReportExecutionRequest request) {
         atomic(() -> {
-            completeAttemptInTransaction(request, null, null, null);
+            completeAttemptInTransaction(request, null);
             return true;
         });
     }
 
+    @Deprecated(since = "1.0.0", forRemoval = false)
     @Override
     public boolean completeAttempt(ReportExecutionRequest request, long expectedRunVersion, long expectedWorkVersion,
                                    JobWorkItemState nextState) {
-        return atomic(() -> completeAttemptInTransaction(request, expectedRunVersion, expectedWorkVersion, nextState));
+        var expected = new ExpectedTransition(expectedRunVersion, expectedWorkVersion, nextState);
+        return atomic(() -> completeAttemptInTransaction(request, expected));
     }
 
-    private boolean completeAttemptInTransaction(ReportExecutionRequest request, @Nullable Long expectedRunVersion,
-                                                 @Nullable Long expectedWorkVersion, @Nullable JobWorkItemState expectedState) {
-            ReportExecutionRequest previous = read("report", request.attemptId(), ReportExecutionRequest.class);
-            if (previous != null) {
-                requireSameRequest(previous, request);
-                return true;
-            }
-            ExecutionAttempt attempt = required(findAttempt(request.attemptId()));
-            JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            JobRun run = required(findRun(work.runId()));
-            Instant recordedAt = clock.instant();
-            requireValidCurrent(request.workerId(), attempt, work, recordedAt);
-            requireState(attempt.state() == ExecutionAttemptState.ACTIVE, "尚未获得开始许可");
-            if ((expectedRunVersion != null && run.version() != expectedRunVersion)
-                    || (expectedWorkVersion != null && work.version() != expectedWorkVersion)) {
-                return false;
-            }
-            boolean unresolved = work.unresolvedExecution() || request.outcome() == ExecutionOutcome.UNCONFIRMED;
-            JobWorkItemState nextState = ExecutionTransitions.afterReport(run, work, request, budgetAttempts(work.workItemId()), recordedAt);
-            requireState(expectedState == null || expectedState == nextState, "后继状态与执行事实和策略不符");
-            ExecutionAttemptState outcome = switch (request.outcome()) {
-                case SUCCEEDED -> ExecutionAttemptState.SUCCEEDED;
-                case FAILED -> ExecutionAttemptState.FAILED;
-                case STOPPED -> nextState == JobWorkItemState.READY ? ExecutionAttemptState.YIELDED : ExecutionAttemptState.CANCELLED;
-                case UNCONFIRMED -> ExecutionAttemptState.UNCONFIRMED;
-            };
-            endAttempt(attempt, outcome, request.detail(), recordedAt);
-            Instant availableAt = recordedAt;
-            if (outcome != ExecutionAttemptState.YIELDED) {
-                availableAt = nextAvailability(run, work, nextState, recordedAt);
-            }
-            saveWork(work, nextState, null, unresolved, availableAt);
-            insert("report", attempt.attemptId(), request);
+    private boolean completeAttemptInTransaction(ReportExecutionRequest request, @Nullable ExpectedTransition expected) {
+        ReportExecutionRequest previous = read("report", request.attemptId(), ReportExecutionRequest.class);
+        if (previous != null) {
+            requireSameRequest(previous, request);
             return true;
+        }
+        ExecutionAttempt attempt = required(findAttempt(request.attemptId()));
+        JobWorkItem work = required(findWorkItem(attempt.workItemId()));
+        JobRun run = required(findRun(work.runId()));
+        Instant recordedAt = clock.instant();
+        requireValidCurrent(request.workerId(), attempt, work, recordedAt);
+        requireState(attempt.state() == ExecutionAttemptState.ACTIVE, "尚未获得开始许可");
+        if (expected != null && !expected.matchesVersions(run, work)) {
+            return false;
+        }
+        boolean unresolved = work.unresolvedExecution() || request.outcome() == ExecutionOutcome.UNCONFIRMED;
+        JobWorkItemState nextState = ExecutionTransitions.afterReport(run, work, request, budgetAttempts(work.workItemId()), recordedAt);
+        requireState(expected == null || expected.nextState() == nextState, "后继状态与执行事实和策略不符");
+        ExecutionAttemptState outcome = ExecutionTransitions.reportedAttemptState(request.outcome(), nextState);
+        Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, outcome, recordedAt);
+        endAttempt(attempt, outcome, request.detail(), recordedAt);
+        saveWork(work, nextState, null, unresolved, availableAt);
+        insert("report", attempt.attemptId(), request);
+        return true;
     }
 
     @Override
     public boolean expireAttempt(String attemptId, String workerId) {
-        return atomic(() -> expireAttemptInTransaction(attemptId, workerId, null, null, null));
+        return atomic(() -> expireAttemptInTransaction(attemptId, workerId, null));
     }
 
+    @Deprecated(since = "1.0.0", forRemoval = false)
     @Override
     public boolean expireAttempt(String attemptId, String workerId, long expectedRunVersion, long expectedWorkVersion,
                                  JobWorkItemState nextState) {
-        return atomic(() -> expireAttemptInTransaction(attemptId, workerId, expectedRunVersion, expectedWorkVersion, nextState));
+        var expected = new ExpectedTransition(expectedRunVersion, expectedWorkVersion, nextState);
+        return atomic(() -> expireAttemptInTransaction(attemptId, workerId, expected));
     }
 
-    private boolean expireAttemptInTransaction(String attemptId, String workerId, @Nullable Long expectedRunVersion,
-                                               @Nullable Long expectedWorkVersion, @Nullable JobWorkItemState expectedState) {
+    private boolean expireAttemptInTransaction(String attemptId, String workerId, @Nullable ExpectedTransition expected) {
         ExecutionAttempt attempt = required(findAttempt(attemptId));
         JobWorkItem work = required(findWorkItem(attempt.workItemId()));
         JobRun run = required(findRun(work.runId()));
-        if ((expectedRunVersion != null && run.version() != expectedRunVersion)
-                || (expectedWorkVersion != null && work.version() != expectedWorkVersion)) {
+        if (expected != null && !expected.matchesVersions(run, work)) {
             return false;
         }
         Instant recordedAt = clock.instant();
-        if (!current(workerId, attempt, work) || (attempt.leaseExpiresAt().isAfter(recordedAt) && attempt.deadlineAt().isAfter(recordedAt))) {
+        if (!current(workerId, attempt, work) || validTime(attempt, recordedAt)) {
             return false;
         }
         if (attempt.state() == ExecutionAttemptState.GRANTED) {
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, recordedAt);
-            requireState(expectedState == null || nextState == expectedState, "过期后继与当前事实不符");
+            requireState(expected == null || expected.nextState() == nextState, "过期后继与当前事实不符");
             endAttempt(attempt, ExecutionAttemptState.REJECTED, "授权在开始许可前到期", recordedAt);
-            saveWork(work, nextState, null, work.unresolvedExecution(), nextState == JobWorkItemState.READY ? recordedAt : work.availableAt());
+            Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.REJECTED, recordedAt);
+            saveWork(work, nextState, null, work.unresolvedExecution(), availableAt);
             return true;
         }
         JobWorkItemState nextState = ExecutionTransitions.afterExpiry(run, budgetAttempts(work.workItemId()), recordedAt);
-        requireState(expectedState == null || nextState == expectedState, "过期后继与当前事实不符");
+        requireState(expected == null || expected.nextState() == nextState, "过期后继与当前事实不符");
         endAttempt(attempt, ExecutionAttemptState.EXPIRED, "授权到期", recordedAt);
-        saveWork(work, nextState, null, true, nextAvailability(run, work, nextState, recordedAt));
+        Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.EXPIRED, recordedAt);
+        saveWork(work, nextState, null, true, availableAt);
         return true;
     }
 
@@ -806,28 +797,31 @@ public final class H2SchedulerStore implements SchedulerStore {
 
     @Override
     public boolean stopWorkItem(String workItemId) {
-        return atomic(() -> stopWorkItemInTransaction(workItemId, null, null, null));
+        return atomic(() -> stopWorkItemInTransaction(workItemId, null));
     }
 
+    @Deprecated(since = "1.0.0", forRemoval = false)
     @Override
     public boolean stopWorkItem(String workItemId, long expectedRunVersion, long expectedWorkVersion, JobWorkItemState nextState) {
-        return atomic(() -> stopWorkItemInTransaction(workItemId, expectedRunVersion, expectedWorkVersion, nextState));
+        var expected = new ExpectedTransition(expectedRunVersion, expectedWorkVersion, nextState);
+        return atomic(() -> stopWorkItemInTransaction(workItemId, expected));
     }
 
-    private boolean stopWorkItemInTransaction(String workItemId, @Nullable Long expectedRunVersion, @Nullable Long expectedWorkVersion,
-                                              @Nullable JobWorkItemState expectedState) {
+    private boolean stopWorkItemInTransaction(String workItemId, @Nullable ExpectedTransition expected) {
         JobWorkItem work = required(findWorkItem(workItemId));
         JobRun run = required(findRun(work.runId()));
-        if ((expectedRunVersion != null && run.version() != expectedRunVersion)
-                || (expectedWorkVersion != null && work.version() != expectedWorkVersion) || work.state() != JobWorkItemState.READY) {
+        if (work.state() != JobWorkItemState.READY) {
+            return false;
+        }
+        if (expected != null && !expected.matchesVersions(run, work)) {
             return false;
         }
         Instant recordedAt = clock.instant();
-        if (expectedState == null && !stopped(run, recordedAt)) {
+        if (expected == null && !ExecutionTransitions.isStopped(run, recordedAt)) {
             return false;
         }
         JobWorkItemState nextState = ExecutionTransitions.afterStop(run, work, recordedAt);
-        requireState(expectedState == null || nextState == expectedState, "停止结果与历史执行事实不符");
+        requireState(expected == null || expected.nextState() == nextState, "停止结果与历史执行事实不符");
         saveWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
         return true;
     }
@@ -1143,18 +1137,6 @@ public final class H2SchedulerStore implements SchedulerStore {
         return false;
     }
 
-    private boolean stopped(JobRun run) {
-        return stopped(run, clock.instant());
-    }
-
-    private static boolean stopped(JobRun run, Instant now) {
-        if (run.state() != JobRunState.OPEN || run.cancelRequestedAt() != null) {
-            return true;
-        }
-        Duration timeout = run.executionPolicy().runTimeout();
-        return timeout != null && !run.acceptedAt().plus(timeout).isAfter(now);
-    }
-
     private boolean current(String workerId, ExecutionAttempt attempt, JobWorkItem work) {
         boolean ownerMatches = attempt.workerId().equals(workerId);
         boolean active = hasAuthorization(attempt) && work.state() == JobWorkItemState.CLAIMED;
@@ -1165,16 +1147,8 @@ public final class H2SchedulerStore implements SchedulerStore {
         return attempt.state() == ExecutionAttemptState.ACTIVE || attempt.state() == ExecutionAttemptState.GRANTED;
     }
 
-    private boolean validTime(ExecutionAttempt attempt) {
-        return validTime(attempt, clock.instant());
-    }
-
     private static boolean validTime(ExecutionAttempt attempt, Instant now) {
         return attempt.leaseExpiresAt().isAfter(now) && attempt.deadlineAt().isAfter(now);
-    }
-
-    private void requireValidCurrent(String workerId, ExecutionAttempt attempt, JobWorkItem work) {
-        requireValidCurrent(workerId, attempt, work, clock.instant());
     }
 
     private void requireValidCurrent(String workerId, ExecutionAttempt attempt, JobWorkItem work, Instant now) {
@@ -1187,15 +1161,8 @@ public final class H2SchedulerStore implements SchedulerStore {
     }
 
     private void requireRetryBudget(JobRun run, JobWorkItem work) {
-        requireState(!stopped(run, clock.instant()), "已停止运行不能重试");
+        requireState(!ExecutionTransitions.isStopped(run, clock.instant()), "已停止运行不能重试");
         requireState(budgetAttempts(work.workItemId()) < run.executionPolicy().maxAttempts(), "尝试预算已经耗尽");
-    }
-
-    private static Instant nextAvailability(JobRun run, JobWorkItem work, JobWorkItemState nextState, Instant recordedAt) {
-        if (nextState == JobWorkItemState.READY) {
-            return recordedAt.plus(run.executionPolicy().retryDelay());
-        }
-        return work.availableAt();
     }
 
     private static Instant earlier(Instant left, Instant right) {

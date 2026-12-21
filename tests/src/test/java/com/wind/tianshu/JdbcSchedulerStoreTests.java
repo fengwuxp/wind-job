@@ -96,6 +96,142 @@ class JdbcSchedulerStoreTests {
 
     private static final JobKey KEY = new JobKey("billing", "shared");
 
+    /** 普通任务和固定分片的便捷入口都应拒绝无法绑定的空白处理器，不能留下无法执行的定义。 */
+    @Test
+    void testJobCreationRejectsBlankHandlerBeforePersisting() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            WindJobScheduler scheduler = new WindJobServer(store, Clock.systemUTC(), LEASE);
+            var sharding = new Sharding(2, Map.of());
+            assertThrows(IllegalArgumentException.class, () -> scheduler.createJob(KEY, " ", "input", POLICY, JobDefinitionState.ENABLED));
+            assertThrows(IllegalArgumentException.class, () -> scheduler.createJob(KEY, " ", "input", POLICY, JobDefinitionState.ENABLED, sharding));
+            assertThrows(IllegalArgumentException.class, () -> store.createJob(KEY, " ", "input", POLICY, JobDefinitionState.ENABLED, sharding));
+            assertNull(store.findJob(KEY));
+        }
+    }
+
+    /** 缺失分片配置不得把正式创建请求降级成旧任意工作。 */
+    @Test
+    void testMissingShardingCannotCreateLegacyDefinition() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            WindJobScheduler scheduler = new WindJobServer(store, Clock.systemUTC(), LEASE);
+            assertThrows(NullPointerException.class, () -> scheduler.createJob(KEY, "scan", "input", POLICY, JobDefinitionState.ENABLED, null));
+            assertThrows(NullPointerException.class, () -> store.createJob(KEY, "scan", "input", POLICY, JobDefinitionState.ENABLED, null));
+            assertNull(store.findJob(KEY));
+        }
+    }
+
+    /** 调度器默认一片，存储五参入口保留旧工作语义。同一身份重放不能改写既有分片和输入。 */
+    @Test
+    void testCreationOverloadsPreserveDefinitionAndLegacyWorkScope() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore store = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            WindJobScheduler scheduler = new WindJobServer(store, Clock.systemUTC(), LEASE);
+            store.declareHandler(KEY.application(), "scan", CAPABILITY);
+            var ordinary = scheduler.createJob(KEY, "scan", "input", POLICY, JobDefinitionState.ENABLED);
+            var single = new Sharding(1, Map.of());
+            assertEquals(single, ordinary.sharding());
+            assertEquals(ordinary, peer.createJob(KEY, new JobSpec("scan", "input", POLICY, single, null), JobDefinitionState.ENABLED));
+            var run = scheduler.triggerJob(KEY, "trigger", null);
+            assertEquals(1, peer.queryWorkItems(run.runId(), null, 2).size());
+
+            JobKey batch = new JobKey(KEY.application(), "batch");
+            var sharding = new Sharding(2, Map.of(1, "east"));
+            var fixed = peer.createJob(batch, "scan", "input", POLICY, JobDefinitionState.ENABLED, sharding);
+            assertEquals(fixed, scheduler.createJob(batch, "scan", "input", POLICY, JobDefinitionState.ENABLED, sharding));
+            assertEquals(sharding, scheduler.triggerJob(batch, "trigger", null).sharding());
+            assertError(SchedulerError.REQUEST_CONFLICT,
+                    () -> scheduler.createJob(batch, "scan", "input", POLICY, JobDefinitionState.ENABLED));
+
+            JobKey legacy = new JobKey(KEY.application(), "legacy");
+            var original = peer.createJob(legacy, "scan", "input", POLICY, JobDefinitionState.ENABLED);
+            assertNull(original.sharding());
+            assertError(SchedulerError.REQUEST_CONFLICT,
+                    () -> scheduler.createJob(legacy, "scan", "input", POLICY, JobDefinitionState.ENABLED));
+            assertError(SchedulerError.STATE_CONFLICT, () -> scheduler.triggerJob(legacy, "trigger", null));
+            assertEquals(original, scheduler.findJob(legacy));
+        }
+    }
+
+    /** 旧回报不能缺省后继断言。安全让出可跨节点立即续做，旧回执重放不能覆盖新授权。 */
+    @Test
+    @SuppressWarnings("deprecation")
+    void testConditionalYieldPreservesBudgetAndReplaysBeforeCheckingVersions() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            var capability = new HandlerCapability("batch-v1", RecoveryMode.NONE, true);
+            var policy = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ofHours(1), Duration.ofMinutes(1), null);
+            first.declareHandler(KEY.application(), "scan", capability);
+            first.createJob(KEY, "scan", "data", policy, JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
+            var run = first.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var handlers = Map.of("scan", capability);
+            var request = ClaimWorkRequest.withStartPermit(KEY.application(), "one", "first", handlers, 1);
+            var grant = first.claimShards(request, LEASE).getFirst();
+            String attemptId = grant.context().attemptId();
+            first.startAttempt(attemptId, "one", "start");
+            var work = peer.findWorkItem(grant.context().shardRunId());
+            var report = new ReportExecutionRequest(attemptId, "one", ExecutionOutcome.STOPPED, "已让出", false, true);
+
+            assertFalse(peer.completeAttempt(report, run.version(), work.version() + 1, JobWorkItemState.READY));
+            assertError(SchedulerError.STATE_CONFLICT, () -> peer.completeAttempt(report, run.version(), work.version(), null));
+            assertEquals(ExecutionAttemptState.ACTIVE, first.findAttempt(attemptId).state());
+            assertTrue(first.completeAttempt(report, run.version(), work.version(), JobWorkItemState.READY));
+            assertEquals(ExecutionAttemptState.YIELDED, peer.findAttempt(attemptId).state());
+            var resumed = peer.claimShards(ClaimWorkRequest.withStartPermit(KEY.application(), "two", "next", handlers, 1), LEASE).getFirst();
+            assertEquals(work.workItemId(), resumed.context().shardRunId());
+            assertEquals(2, resumed.context().attemptNumber());
+            assertTrue(peer.completeAttempt(report, -1, -1, JobWorkItemState.CANCELLED));
+            assertTrue(peer.completeAttempt(report, -1, -1, null), "已受理的相同回报优先重放，不重新核对旧断言");
+            assertEquals(resumed.context().attemptId(), first.findWorkItem(work.workItemId()).currentAttemptId());
+        }
+    }
+
+    /** 未取得开始许可的授权过期后保留拒绝历史。即便失败重试有延迟，原片也可以立即接手。 */
+    @Test
+    @SuppressWarnings("deprecation")
+    void testConditionalExpiryOfUnstartedGrantDoesNotDelayNextClaim() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            var policy = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ofHours(1), Duration.ofMinutes(1), null);
+            first.declareHandler(KEY.application(), "scan", CAPABILITY);
+            first.createJob(KEY, "scan", "data", policy, JobDefinitionState.ENABLED, new Sharding(1, Map.of()));
+            var run = first.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var grant = first.claimShards(claim(KEY.application(), "one", "first", 1), Duration.ofMillis(100)).getFirst();
+            String attemptId = grant.context().attemptId();
+            var work = peer.findWorkItem(grant.context().shardRunId());
+            await(() -> !database.now().isBefore(grant.leaseExpiresAt()));
+
+            assertFalse(peer.expireAttempt(attemptId, "one", run.version() + 1, work.version(), JobWorkItemState.READY));
+            assertError(SchedulerError.STATE_CONFLICT, () -> peer.expireAttempt(attemptId, "one", run.version(), work.version(), null));
+            assertEquals(ExecutionAttemptState.GRANTED, first.findAttempt(attemptId).state());
+            assertTrue(first.expireAttempt(attemptId, "one", run.version(), work.version(), JobWorkItemState.READY));
+            var rejected = peer.findAttempt(attemptId);
+            assertEquals(ExecutionAttemptState.REJECTED, rejected.state());
+            assertEquals(rejected.finishedAt(), peer.findWorkItem(work.workItemId()).availableAt());
+            var next = peer.claimShards(claim(KEY.application(), "two", "next", 1), LEASE).getFirst();
+            assertEquals(work.workItemId(), next.context().shardRunId());
+            assertEquals(2, next.context().attemptNumber());
+        }
+    }
+
+    /** 停止入口保留版本和后继断言，缺失断言不能切换到无条件入口。 */
+    @Test
+    @SuppressWarnings("deprecation")
+    void testConditionalStopRejectsMissingSuccessorWithoutChangingReadyWork() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            create(first, KEY, 1);
+            var run = first.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var work = first.queryWorkItems(run.runId(), null, 1).getFirst();
+            var cancelled = peer.requestCancellation(run.runId());
+            assertFalse(first.stopWorkItem(work.workItemId(), run.version(), work.version(), JobWorkItemState.CANCELLED));
+            assertError(SchedulerError.STATE_CONFLICT,
+                    () -> first.stopWorkItem(work.workItemId(), cancelled.version(), work.version(), null));
+            assertEquals(work, peer.findWorkItem(work.workItemId()));
+            assertTrue(peer.stopWorkItem(work.workItemId()));
+            assertEquals(JobWorkItemState.CANCELLED, first.findWorkItem(work.workItemId()).state());
+        }
+    }
+
     /** 不同连接竞争同请求，跨实例读取同一完整运行和授权回执；续租与成功回报仍保持原尝试。 */
     @Test
     void testIndependentInstancesReplayConcurrentTriggerAndClaim() throws Exception {

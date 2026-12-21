@@ -6,7 +6,6 @@ import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionAttempt;
-import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
@@ -15,7 +14,6 @@ import com.wind.tianshu.model.JobRunRerun;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkItemResolution;
-import com.wind.tianshu.model.Sharding;
 import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.model.WorkerObservation;
 import com.wind.tianshu.model.JobSpec;
@@ -168,17 +166,6 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
     @Override
     public List<JobRunCancellation> queryRunCancellations(String runId, long afterSequence, int limit) {
         return store.queryRunCancellations(runId, afterSequence, limit);
-    }
-
-    @Override
-    public JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState) {
-        return createJob(key, handlerKey, parameters, executionPolicy, initialState, new Sharding(1, Map.of()));
-    }
-
-    @Override
-    public JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
-                                   JobDefinitionState initialState, Sharding sharding) {
-        return store.createJob(key, handlerKey, parameters, executionPolicy, initialState, sharding);
     }
 
     @Override

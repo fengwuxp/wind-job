@@ -25,6 +25,7 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * 供业务和管理调用方使用的调度能力。调用方必须处于可信应用作用域，失败使用 SchedulerException 明确区分。
@@ -78,7 +79,7 @@ public interface WindJobScheduler {
     List<WorkerObservation> queryWorkers(String application, @Nullable String afterWorkerId, int limit);
 
     /**
-     * 创建任务执行定义，初始版本由存储生成；默认使用单个逻辑分片。
+     * 创建无周期计划的普通任务，默认使用单个逻辑分片。处理器和参数按 {@link JobSpec} 校验。
      * 相同身份和相同内容重复创建返回已有定义，已有内容不同则报告冲突，不能覆盖。
      *
      * @param key 应用内稳定任务身份
@@ -88,10 +89,19 @@ public interface WindJobScheduler {
      * @param initialState ENABLED 或 PAUSED，不接受直接创建退役定义
      * @return 已持久化的定义，新建时版本为 1
      */
-    JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState);
+    default JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
+                                    JobDefinitionState initialState) {
+        return createJob(key, handlerKey, parameters, executionPolicy, initialState, new Sharding(1, Map.of()));
+    }
 
-    /** 创建固定分片任务定义；不同的已有定义内容应报告冲突。 */
-    JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy, JobDefinitionState initialState, Sharding sharding);
+    /**
+     * 创建无周期计划的固定分片任务，分片配置必填。配置校验、重复创建和冲突语义同
+     * {@link #createJob(JobKey, JobSpec, JobDefinitionState)}。
+     */
+    default JobDefinition createJob(JobKey key, String handlerKey, String parameters, ExecutionPolicy executionPolicy,
+                                    JobDefinitionState initialState, Sharding sharding) {
+        return createJob(key, new JobSpec(handlerKey, parameters, executionPolicy, sharding, null), initialState);
+    }
 
     /**
      * 显式受理一轮运行；先识别已受理请求，再检查首次受理的启停和并发前提。

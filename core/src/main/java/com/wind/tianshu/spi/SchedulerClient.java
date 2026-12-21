@@ -34,7 +34,8 @@ public interface SchedulerClient {
     void reportWorkerStatus(WorkerStatus status);
 
     /**
-     * 领取能够立即执行的工作。已经授予工作的相同请求返回原批授权，包括原到期点；过期不能隐式换一批工作。
+     * 供旧 Java 调用方领取任意工作。HTTP v2 不支持此入口，返回 STATE_CONFLICT，固定分片使用 {@link #claimShards}。
+     * 已经授予工作的相同请求返回原批授权，包括原到期点；过期不能隐式换一批工作。
      * 非空批次的请求内容冲突应拒绝；重放时须检查全部授权仍有效且仍属于原工作，以及同任务其他运行的未知执行风险，
      * 授权失效则整个批次报告 EXECUTION_EXPIRED，其他运行存在未知执行风险时报告 STATE_CONFLICT；
      * 均不返回缩减批次或新授权。

@@ -341,6 +341,8 @@ Worker 默认只记录任务、运行、分片、尝试身份及异常类型，�
 
 **4. 由管理入口建立任务并触发。** 使用 `WindJobScheduler.createJob` 指定默认参数、执行策略和分片，再使用 `triggerJob` 受理运行。创建是管理动作，不应照搬成每次业务应用启动都覆盖配置；示例每次从空库建立任务。NONE 策略允许在应用启动前保存定义；正式运行受理仍必须已有兼容处理能力，人工触发缺少声明时返回 STATE_CONFLICT。高恢复策略连配置也依赖已登记能力，示例先启动 Worker。一次逻辑触发使用稳定 requestId，超时重试复用它及原参数；新的业务运行使用新的请求身份。
 
+Java 接入建议优先传 `JobSpec`。仅手动触发时也可用 `WindJobScheduler` 的五参重载创建普通单片任务，或用六参重载指定 `Sharding`。两种便捷调用均使用同一配置校验，处理器标识不能空白，显式分片配置不能传 null。底层 `SchedulerStore` 的五参重载只供旧任意工作协议使用。
+
 **5. 查询结果并正确退出。** `triggerJob` 返回表示已受理。通过 `findRun`、`queryWorkItems`、`queryAttempts` 查看运行、分片和尝试。当前分片持久视图仍为过渡类型 `JobWorkItem`，不要根据 workKey 猜测片号。直接组装 Server 时需显式启动恢复扫描，关闭时停止扫描并等待退出。
 
 直接使用 Java Worker 时，先调用 `shutdown()` 或 `shutdown(reportGrace)`，再等待 `awaitTermination(timeout)` 返回 `true`，最后关闭宿主提供的通信客户端。即使在声明第一个 Handler 时关闭，Worker 也会等该调用返回后才确认退出，后续绑定不会继续声明。若等待返回 `false`，保留客户端并稍后再次等待。请为通信请求配置有限超时，回报宽限不能强制结束声明或业务调用。关闭后的实例不能重新启动。见[启动与关闭用例](tests/src/test/java/com/wind/tianshu/WorkerStatusTests.java)。
@@ -422,7 +424,9 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 自定义 SchedulerClient、SchedulerStore 实现需补齐 `reportWorkerStatus`；Store 及调度查询实现还需提供 `queryWorkers`。这是新增抽象方法的兼容变化，仓库内实现已同步；保留旧 Worker 构造器不等于外部实现无需升级。旧 HTTP Server 不支持 status 时会明确返回失败，Worker 记录观察失败并继续业务，不伪造在线结果。
 
-存储适配和调度驱动的状态操作以 `reportAttempt(request)`、`expireAttempt(attemptId, workerId)`、`stopWorkItem(workItemId)` 为主入口。调用方报告执行事实或提交恢复对象，Store 在事务内读取当前事实并应用核心规则。带版本和 nextState 的三个旧写入口已标为 Deprecated，仍保留其原子版本条件、后继断言及回报重放语义；外部消费者未核实，当前不删除。新调用无需先算状态；存储实现不能以忽略旧参数或事务外查版本的转调冒充兼容。详情见[核心设计第 6.1 节](docs/core顶层设计.md#61-规则只有一个实现责任)。本次未改变旧数据、HTTP 报文或业务 Handler 接入。
+自定义 Store 升级时，请核对 `createJob(JobKey, JobSpec, JobDefinitionState)`。WindJobServer 的正式创建请求统一调用该入口。若只在六参重载中实现了额外逻辑，请将它移到完整配置入口。Java 方法签名保留，依赖具体类声明方法的反射或代理需单独验证。
+
+存储适配和调度驱动使用 `reportAttempt(request)`、`expireAttempt(attemptId, workerId)`、`stopWorkItem(workItemId)`。带版本和 nextState 的三个旧写入口已标为 Deprecated。首次推进且版本和执行条件满足时，缺失或错误的后继断言都会返回 STATE_CONFLICT。相同的已受理回报优先重放。见[核心设计第 6.1 节](docs/core顶层设计.md#61-规则只有一个实现责任)。
 
 旧 `/worker/v1/` 路径不再提供，v2 拒绝旧版本消息；旧认证实现及认证 Store 方法已移除，但没有自动删除旧身份、运行或回执数据。仓库内调用方已迁移，外部旧 Client 需在排空或核实在途运行后协调升级，不自动混用两种接入语义。
 
