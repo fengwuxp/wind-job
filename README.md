@@ -117,7 +117,9 @@ Worker与Console使用稳定服务地址；K8s默认可提供Service寻址，其
 
 共享适配由调用方提供调度专用 `DataSource`：先在新的专用数据库显式执行 [shared-schema.sql](jdbc/src/main/resources/com/wind/tianshu/jdbc/shared-schema.sql)，再调用 `JdbcSchedulerStore.open(dataSource, mapper, calculator)`。目标 MySQL 使用 InnoDB/DYNAMIC/16KB页；测试H2必须配置MODE=MySQL，以匹配语句取时。open只核对共享格式标记，不建表、不清理、不自动升级；DDL部分失败保留现场，不能补造完成标记强行打开。原内嵌schema3和数据目录不自动迁入共享库。
 
-共享Store复用现有调度规则，公共调用以独立 READ_COMMITTED 事务提交；支持Spring外层事务和已知TransactionAwareDataSourceProxy，调度提交不提交业务事务，业务回滚不撤销已返回的授权。任务状态写入先锁任务，再重新读取与取数据库时间；不同任务不共用全局锁。claim预选至多128个适用工作，按稳定任务顺序锁齐后复核；capacity是领取上限，返回批次可以较小。原批请求始终返回原集合或明确失效，不因预选上限缩减已授予回执。
+共享 Store 的公共调用以独立的 READ_COMMITTED 事务提交，支持 Spring 外层事务和已有的 TransactionAwareDataSourceProxy。调度提交不会提交业务事务，业务回滚也不会撤销已返回的授权。
+
+共享领取按就绪顺序跨页匹配处理器。Worker 有一个空位时，通常只锁首个可领取分片所属的任务。批量领取还受文本预算限制，后续放不进本批的正常任务留给下一次领取。旧数据中单片输入超限的任务仍需加锁记录拒绝。各节点以相同顺序锁齐本批涉及的任务，再取数据库时间、复核并发放授权。竞争下实际领取数可以少于请求容量，原请求重放仍返回原授权集合或明确报告失效。见[共享 JDBC 并发测试](tests/src/test/java/com/wind/tianshu/JdbcSchedulerStoreTests.java)。
 
 连接池、连接获取超时及JDBC网络超时由组合根提供；共享Store不创建全局池也不关闭外部DataSource。先关闭Host并确认其实际退出，再关闭Store，最后由调用方释放连接池。提交响应不明返回UNAVAILABLE，按原请求核对；不自动换身份重试业务。共享回执保留完整二进制键，合法最大2072字节不截断；JSON参数沿原非ASCII转义文本方式保真。
 

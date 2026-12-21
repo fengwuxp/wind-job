@@ -27,6 +27,8 @@ import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.AbstractDataSource;
@@ -36,6 +38,7 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
@@ -135,6 +138,63 @@ class JdbcSchedulerStoreTests {
             assertTrue(second.closeRun(run.runId(), second.findRun(run.runId()).version()));
             assertEquals(JobRunState.SUCCEEDED, first.findRun(run.runId()).state());
             assertEquals(2, database.count("t_tianshu_attempt"));
+        }
+    }
+
+    /** 串行完成时每片回报都尝试收尾。只统计公开收尾操作的数据库请求量，不依赖具体 SQL 或私有实现。 */
+    @Test
+    void testSerialShardCompletionKeepsRunOpenUntilLastReportWithBoundedQueries() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore worker = open(database.source()); JdbcSchedulerStore observer = open(database.source())) {
+            database.jdbc.execute("SET QUERY_STATISTICS TRUE");
+            double small = completeSerially(database, worker, observer, 4);
+            double large = completeSerially(database, worker, observer, 32);
+            assertTrue(small > 0 && large > 0, "应采集到数据库执行统计");
+            assertTrue(large <= small * 2, "分片数增加八倍后，每次收尾平均 SQL 数从 " + small + " 增至 " + large);
+        }
+    }
+
+    private static double completeSerially(Database database, JdbcSchedulerStore worker, JdbcSchedulerStore observer, int count) {
+        JobKey key = new JobKey(KEY.application(), "serial-" + count);
+        create(worker, key, count);
+        var run = worker.acceptShardRun(key, 1, "trigger", Instant.EPOCH, null);
+        long statements = 0;
+        for (int index = 0; index < count; index++) {
+            var request = claim(key.application(), "worker", key.name() + "-" + index, 1);
+            var assignment = worker.claimShards(request, LEASE).getFirst();
+            String attempt = assignment.context().attemptId();
+            worker.startAttempt(attempt, "worker", "start-" + index);
+            worker.reportAttempt(new ReportExecutionRequest(attempt, "worker", ExecutionOutcome.SUCCEEDED, null));
+            long before = database.statementCount();
+            boolean closed = observer.closeRun(run.runId(), run.version());
+            statements += database.statementCount() - before;
+            boolean last = index == count - 1;
+            assertEquals(last, closed);
+            assertEquals(last ? JobRunState.SUCCEEDED : JobRunState.OPEN, worker.findRun(run.runId()).state());
+        }
+        var completed = observer.findRun(run.runId());
+        assertTrue(worker.closeRun(run.runId(), run.version()));
+        assertEquals(completed, observer.findRun(run.runId()), "重复收尾不改写已提交的终态");
+        return (double) statements / count;
+    }
+
+    /** 模拟遗留的未回收授权。即便工作已被标成终态且不再指向该授权，也必须阻止整轮关闭。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCloseRunRejectsOutstandingAuthorizationWithoutCurrentPointer(boolean started) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            create(store, KEY, 1);
+            var run = store.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var grant = store.claimShards(claim(KEY.application(), "worker", "claim", 1), LEASE).getFirst();
+            if (started) {
+                store.startAttempt(grant.context().attemptId(), "worker", "start");
+            }
+            assertEquals(1, database.jdbc.update("UPDATE t_tianshu_work SET state='SUCCEEDED', current_attempt=NULL WHERE run_id=?",
+                    run.runId().getBytes(StandardCharsets.UTF_16BE)));
+            assertFalse(store.closeRun(run.runId(), run.version()));
+            assertEquals(JobRunState.OPEN, store.findRun(run.runId()).state());
+            assertEquals(started ? ExecutionAttemptState.ACTIVE : ExecutionAttemptState.GRANTED,
+                    store.findAttempt(grant.context().attemptId()).state());
         }
     }
 
@@ -377,6 +437,92 @@ class JdbcSchedulerStoreTests {
             var shortWork = store.queryWorkItems(shortRun.runId(), null, 1).getFirst();
             assertEquals(JobWorkItemState.READY, shortWork.state());
             assertEquals(ExecutionAttemptState.REJECTED, store.queryAttempts(shortWork.workItemId(), 0, 1).getFirst().state());
+        }
+    }
+
+    /** 容量或批次字节预算只够先就绪的 A 时，B 的任务锁不能阻塞 A 的领取和跨节点重放。 */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void testSingleClaimDoesNotWaitForLaterJobsLock(int capacity) throws Exception {
+        JobKey other = new JobKey(KEY.application(), "later");
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source());
+             var pool = Executors.newSingleThreadExecutor(); Connection blocker = database.source().getConnection()) {
+            create(first, KEY, 1);
+            create(first, other, 1);
+            String parameters = capacity == 1 ? "small" : "中".repeat(24 * 1024);
+            var earlier = first.acceptShardRun(KEY, 1, "first", Instant.EPOCH, parameters);
+            await(() -> database.now().isAfter(earlier.acceptedAt()));
+            var later = first.acceptShardRun(other, 1, "later", Instant.EPOCH, parameters);
+            var request = claim(KEY.application(), "worker", "claim", capacity);
+            lockJob(blocker, other);
+            try {
+                var granted = pool.submit(() -> first.claimShards(request, LEASE)).get(2, TimeUnit.SECONDS);
+                assertEquals(1, granted.size());
+                assertEquals(earlier.runId(), granted.getFirst().context().runId());
+                var replay = pool.submit(() -> peer.claimShards(request, LEASE)).get(2, TimeUnit.SECONDS);
+                assertEquals(1, replay.size());
+                assertEquals(granted.getFirst().context(), replay.getFirst().context());
+                assertEquals(granted.getFirst().leaseExpiresAt(), replay.getFirst().leaseExpiresAt());
+            } finally {
+                blocker.rollback();
+            }
+            var next = peer.claimShards(claim(KEY.application(), "peer", "next", 1), LEASE).getFirst();
+            assertEquals(later.runId(), next.context().runId());
+            assertEquals(1, next.context().attemptNumber());
+        }
+    }
+
+    /** 一个 Worker 只领一片；两节点预选相同的首片时，锁后仍可接手同一运行的另一片。 */
+    @Test
+    void testClaimCanUseAnotherShardOfLockedRunAfterContention() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA)) {
+            var delayed = new PausingDataSource(database.source(), "SELECT version FROM t_tianshu_job", false);
+            try (JdbcSchedulerStore first = open(delayed); JdbcSchedulerStore peer = open(database.source());
+                 var pool = Executors.newSingleThreadExecutor()) {
+                create(peer, KEY, 2);
+                peer.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+                var pending = pool.submit(() -> first.claimShards(claim(KEY.application(), "first", "first", 1), LEASE));
+                try {
+                    assertTrue(delayed.paused.await(5, TimeUnit.SECONDS));
+                    var winner = peer.claimShards(claim(KEY.application(), "peer", "peer", 1), LEASE).getFirst();
+                    delayed.release.countDown();
+                    var remaining = pending.get(5, TimeUnit.SECONDS).getFirst();
+                    assertNotEquals(winner.context().shardRunId(), remaining.context().shardRunId());
+                    assertEquals(2, database.count("t_tianshu_attempt"));
+                } finally {
+                    delayed.release.countDown();
+                }
+            }
+        }
+    }
+
+    /** 首片来自旧库且输入超限，拒绝它不占容量，正常任务在同一请求中获得唯一授权。 */
+    @Test
+    void testSingleClaimSkipsOversizedLegacyInputAndReplaysHealthyGrant() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            create(store, KEY, 1);
+            var old = store.acceptShardRun(KEY, 1, "old", Instant.EPOCH, null);
+            var work = store.queryWorkItems(old.runId(), null, 1).getFirst();
+            String oversized = "中".repeat(50_000);
+            ObjectNode runJson = (ObjectNode) MAPPER.valueToTree(old);
+            ObjectNode workJson = (ObjectNode) MAPPER.valueToTree(work);
+            database.jdbc.update("UPDATE t_tianshu_run SET snapshot=? WHERE run_id=?",
+                    runJson.put("parameters", oversized).toString(), old.runId().getBytes(StandardCharsets.UTF_16BE));
+            database.jdbc.update("UPDATE t_tianshu_work SET snapshot=? WHERE work_id=?",
+                    workJson.put("parameters", oversized).toString(), work.workItemId().getBytes(StandardCharsets.UTF_16BE));
+            JobKey other = new JobKey(KEY.application(), "healthy");
+            create(store, other, 1);
+            store.acceptShardRun(other, 1, "new", Instant.EPOCH, null);
+
+            var request = claim(KEY.application(), "worker", "one", 1);
+            var grant = store.claimShards(request, LEASE).getFirst();
+            assertEquals(other, grant.context().jobKey());
+            assertEquals(grant.context(), store.claimShards(request, LEASE).getFirst().context());
+            assertEquals(JobWorkItemState.FAILED, store.findWorkItem(work.workItemId()).state());
+            var history = store.queryAttempts(work.workItemId(), 0, 10);
+            assertEquals(1, history.size());
+            assertEquals(ExecutionAttemptState.REJECTED, history.getFirst().state());
         }
     }
 
@@ -911,6 +1057,10 @@ class JdbcSchedulerStoreTests {
 
         private int count(String table) {
             return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
+        }
+
+        private long statementCount() {
+            return jdbc.queryForObject("SELECT COALESCE(SUM(EXECUTION_COUNT), 0) FROM INFORMATION_SCHEMA.QUERY_STATISTICS", Long.class);
         }
 
         private Instant now() {

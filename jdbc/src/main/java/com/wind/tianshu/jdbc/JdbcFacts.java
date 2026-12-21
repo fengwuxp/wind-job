@@ -25,7 +25,10 @@ import tools.jackson.databind.json.JsonMapper;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** 固定关系映射：SQL 列维护查询与可变状态，JSON 保存配置和原请求；不提供通用记录仓库。 */
 @NullMarked
@@ -155,6 +158,18 @@ final class JdbcFacts {
 
     @Nullable JobRun run(String id) {
         return one(jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_tianshu_run WHERE run_id=?", runRow, identity(id)));
+    }
+
+    /** 只供非空候选页预选使用。同一运行可能有很多片，冻结的整轮参数每页只读取一次。 */
+    Map<String, JobRun> candidateRuns(List<JobWorkItem> page) {
+        Object[] ids = page.stream().map(JobWorkItem::runId).distinct().map(JdbcFacts::identity).toArray();
+        String placeholders = String.join(",", Collections.nCopies(ids.length, "?"));
+        var runs = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_tianshu_run WHERE run_id IN (" + placeholders + ")", runRow, ids);
+        Map<String, JobRun> result = new HashMap<>();
+        for (JobRun run : runs) {
+            result.put(run.runId(), run);
+        }
+        return result;
     }
 
     void insertRun(JobRun value) {
