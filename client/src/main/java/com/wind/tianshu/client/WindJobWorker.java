@@ -10,6 +10,7 @@ import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.spi.SchedulerClient;
+import com.wind.tianshu.spi.WorkerOperations;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.LeaseRenewal;
@@ -66,7 +67,7 @@ public final class WindJobWorker {
 
     private static final long MAX_RETRY_NANOS = TimeUnit.SECONDS.toNanos(1);
 
-    private final SchedulerClient scheduler;
+    private final WorkerOperations scheduler;
     private final String application;
     private final String workerId;
     private final Map<String, HandlerBinding<?>> bindings;
@@ -106,10 +107,17 @@ public final class WindJobWorker {
     private @Nullable ScheduledFuture<?> statusTask;
     private long statusSequence;
 
+    /** 仅依赖正式 Worker 协议。默认使用十秒观察周期，日志与执行诊断可通过完整构造器配置。 */
+    public WindJobWorker(WorkerOperations scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
+                         int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin) {
+        this(scheduler, application, workerId, handlers, capacity, pollInterval, renewInterval, safetyMargin,
+                Duration.ofSeconds(10), WindJobWorker::logFailure, null);
+    }
+
     /** 使用独立的十秒观察周期；该周期不改变执行租约或任务轮询间隔。 */
     public WindJobWorker(SchedulerClient scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
                          int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin) {
-        this(scheduler, application, workerId, handlers, capacity, pollInterval, renewInterval, safetyMargin, Duration.ofSeconds(10));
+        this((WorkerOperations) scheduler, application, workerId, handlers, capacity, pollInterval, renewInterval, safetyMargin);
     }
 
     /**
@@ -148,6 +156,17 @@ public final class WindJobWorker {
      * @param logs 可选的执行日志采集器；日志的关闭和上传由宿主独立管理，不参与业务回报
      */
     public WindJobWorker(SchedulerClient scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
+                         int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin, Duration statusInterval,
+                         BiConsumer<JobContext, Throwable> failureObserver, @Nullable WindJobLogs logs) {
+        this((WorkerOperations) scheduler, application, workerId, handlers, capacity, pollInterval, renewInterval, safetyMargin,
+                statusInterval, failureObserver, logs);
+    }
+
+    /**
+     * 用正式分片协议组装 Worker。各时间间隔和容量须为正数，安全余量可为零。
+     * 诊断回调须快速且有界，日志采集器和通信资源由调用方关闭。
+     */
+    public WindJobWorker(WorkerOperations scheduler, String application, String workerId, List<HandlerBinding<?>> handlers,
                          int capacity, Duration pollInterval, Duration renewInterval, Duration safetyMargin, Duration statusInterval,
                          BiConsumer<JobContext, Throwable> failureObserver, @Nullable WindJobLogs logs) {
         if (application.isBlank() || workerId.isBlank() || capacity < 1 || handlers.isEmpty()

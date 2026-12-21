@@ -4,6 +4,7 @@ import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.spi.AttemptOwnerLookup;
 import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.spi.ShardedJobStore;
 import com.wind.tianshu.spi.model.AttemptOwner;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -97,9 +98,15 @@ public final class AttemptLogArchive implements AutoCloseable {
         ACCEPTED, LIMITED, EXPIRED
     }
 
-    /** 创建或恢复独占归档目录。只借用存储的原始归属查询，存储的生命周期由宿主管理。 */
+    /** 保留已有 Java 入口。存储归属与日志文件分别管理。 */
     public AttemptLogArchive(Path directory, Duration retention, long maxAttemptBytes, long maxTotalBytes,
                              SchedulerStore store, Clock clock, JsonMapper mapper) {
+        this(directory, retention, maxAttemptBytes, maxTotalBytes, (ShardedJobStore) store, clock, mapper);
+    }
+
+    /** 创建或恢复独占归档目录。只借用存储的原始归属查询，存储的生命周期由宿主管理。 */
+    public AttemptLogArchive(Path directory, Duration retention, long maxAttemptBytes, long maxTotalBytes,
+                             ShardedJobStore store, Clock clock, JsonMapper mapper) {
         if (retention.isZero() || retention.isNegative() || maxAttemptBytes < 2048 || maxTotalBytes < ROOT_BYTES
                 || maxAttemptBytes > maxTotalBytes - ROOT_BYTES) {
             throw new IllegalArgumentException("日志保留期和预算不合法");

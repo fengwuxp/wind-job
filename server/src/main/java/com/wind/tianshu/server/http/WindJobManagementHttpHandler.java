@@ -3,6 +3,7 @@ package com.wind.tianshu.server.http;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.wind.tianshu.WindJobScheduler;
+import com.wind.tianshu.WindJobManagement;
 import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.MisfirePolicy;
@@ -54,7 +55,7 @@ import java.util.function.Supplier;
 
 /**
  * 可信内网的管理 HTTP v1，提供任务治理、持久明细和 Worker 最近上报查询，默认不鉴权。
- * 应用路径是声明范围；复核 Run/工作归属不构成身份认证。所有调度语义交给 WindJobScheduler。
+ * 应用路径是声明范围；复核 Run/工作归属不构成身份认证。所有调度语义交给 WindJobManagement。
  * 列表使用排他游标，默认 50、最多 100 条；HTTP 创建及重跑选择最多 1024 片，请求与响应各不超过 1 MiB。
  * 标识限 256 个 UTF-16 单元，Worker 归属游标限 512，均须为合法 Unicode；业务参数原文保留。
  *
@@ -70,7 +71,7 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
 
     private static final int MAX_SHARD_COUNT = 1024;
 
-    private final WindJobScheduler scheduler;
+    private final WindJobManagement scheduler;
 
     private final @Nullable Supplier<Map<String, ScanObservation>> scans;
 
@@ -88,11 +89,21 @@ public final class WindJobManagementHttpHandler implements HttpHandler {
         this(scheduler, null);
     }
 
+    /** 保留已有 Java 构造签名，HTTP 只调用正式分片协议。 */
+    public WindJobManagementHttpHandler(WindJobScheduler scheduler, @Nullable Supplier<Map<String, ScanObservation>> scans) {
+        this((WindJobManagement) scheduler, scans);
+    }
+
+    /** 使用正式分片协议，不需要配置旧 Java 调用能力。 */
+    public WindJobManagementHttpHandler(WindJobManagement scheduler) {
+        this(scheduler, null);
+    }
+
     /**
      * @param scheduler 已装配的管理能力，默认可信内网
      * @param scans 可选的本实例扫描快照读取器；应只读内存且不阻塞，缺省不提供扫描诊断资源
      */
-    public WindJobManagementHttpHandler(WindJobScheduler scheduler, @Nullable Supplier<Map<String, ScanObservation>> scans) {
+    public WindJobManagementHttpHandler(WindJobManagement scheduler, @Nullable Supplier<Map<String, ScanObservation>> scans) {
         this.scheduler = scheduler;
         this.scans = scans;
     }

@@ -9,6 +9,7 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.HandlerCapability;
 import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.spi.SchedulerClient;
+import com.wind.tianshu.spi.WorkerOperations;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
@@ -43,7 +44,7 @@ public final class WindJobHttpHandler implements HttpHandler {
 
     private static final String PREFIX = "/worker/v2/";
 
-    private final SchedulerClient scheduler;
+    private final WorkerOperations scheduler;
 
     private final @Nullable WorkerRequestAuthenticator authenticator;
 
@@ -55,8 +56,18 @@ public final class WindJobHttpHandler implements HttpHandler {
         this(scheduler, null);
     }
 
-    /** @param authenticator 可选的宿主认证能力；null 表示使用可信内网的声明身份，不提供认证保证 */
+    /** 保留已有 Java 构造签名，HTTP 只调用正式分片协议。 */
     public WindJobHttpHandler(SchedulerClient scheduler, @Nullable WorkerRequestAuthenticator authenticator) {
+        this((WorkerOperations) scheduler, authenticator);
+    }
+
+    /** 使用正式分片协议，不需要配置旧 Java 调用能力。 */
+    public WindJobHttpHandler(WorkerOperations scheduler) {
+        this(scheduler, null);
+    }
+
+    /** @param authenticator 可选的宿主认证能力；null 表示使用可信内网的声明身份，不提供认证保证 */
+    public WindJobHttpHandler(WorkerOperations scheduler, @Nullable WorkerRequestAuthenticator authenticator) {
         this.scheduler = scheduler;
         this.authenticator = authenticator;
     }

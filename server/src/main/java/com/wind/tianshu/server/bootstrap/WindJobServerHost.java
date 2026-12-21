@@ -5,7 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.jdbc.EmbeddedSchedulerStore;
-import com.wind.tianshu.server.WindJobServer;
+import com.wind.tianshu.server.WindJobRuntime;
 import com.wind.tianshu.server.bootstrap.WindJobServerOptions.LogOptions;
 import com.wind.tianshu.server.http.WindJobHttpHandler;
 import com.wind.tianshu.server.http.WindJobManagementHttpHandler;
@@ -13,6 +13,7 @@ import com.wind.tianshu.server.http.WindJobLogHttpHandler;
 import com.wind.tianshu.server.logging.AttemptLogArchive;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
 import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.spi.ShardedJobStore;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.json.JsonMapper;
@@ -50,7 +51,7 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private final Runnable releaseStore;
 
-    private final WindJobServer scheduler;
+    private final WindJobRuntime scheduler;
 
     private final HttpServer listener;
 
@@ -74,12 +75,12 @@ public final class WindJobServerHost implements AutoCloseable {
 
     private boolean closed;
 
-    private WindJobServerHost(SchedulerStore store, HttpServer listener, int httpThreads, Duration shutdownTimeout,
+    private WindJobServerHost(ShardedJobStore store, HttpServer listener, int httpThreads, Duration shutdownTimeout,
                               @Nullable LogOptions logOptions, Runnable releaseStore) {
         this.releaseStore = releaseStore;
         this.listener = listener;
         this.shutdownTimeout = shutdownTimeout;
-        this.scheduler = new WindJobServer(store, Clock.systemDefaultZone(), LEASE_DURATION);
+        this.scheduler = new WindJobRuntime(store, Clock.systemDefaultZone(), LEASE_DURATION);
         this.httpExecutor = new ThreadPoolExecutor(httpThreads, httpThreads, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(httpThreads * 4), Thread.ofPlatform().name("tianshu-http-", 0).factory(),
                 new ThreadPoolExecutor.AbortPolicy());
@@ -96,7 +97,7 @@ public final class WindJobServerHost implements AutoCloseable {
         }
     }
 
-    private static @Nullable WindJobLogHttpHandler createLogs(SchedulerStore store, @Nullable LogOptions options) {
+    private static @Nullable WindJobLogHttpHandler createLogs(ShardedJobStore store, @Nullable LogOptions options) {
         if (options == null) {
             return null;
         }
@@ -128,6 +129,12 @@ public final class WindJobServerHost implements AutoCloseable {
                 options.shutdownTimeout(), options.logs(), store::close);
     }
 
+    /** 兼容原 Java 宿主入口。借入的存储仍由调用方关闭。 */
+    public static WindJobServerHost start(SchedulerStore borrowedStore, InetSocketAddress address, int httpThreads,
+                                         Duration shutdownTimeout) {
+        return start((ShardedJobStore) borrowedStore, address, httpThreads, shutdownTimeout);
+    }
+
     /**
      * 使用调用方提供的存储启动独立监听、扫描和健康采样，不打开本地数据库或日志目录。
      * 存储及其连接池由调用方持有；启动失败或关闭宿主均不关闭存储。
@@ -140,7 +147,7 @@ public final class WindJobServerHost implements AutoCloseable {
      * @return 已启动的宿主，调用方负责关闭
      * @throws SchedulerException 存储、监听或启动失败
      */
-    public static WindJobServerHost start(SchedulerStore borrowedStore, InetSocketAddress address, int httpThreads,
+    public static WindJobServerHost start(ShardedJobStore borrowedStore, InetSocketAddress address, int httpThreads,
                                          Duration shutdownTimeout) {
         if (httpThreads < 1 || httpThreads > 256) {
             throw new IllegalArgumentException("HTTP 线程数必须在 1 至 256 之间");
@@ -153,7 +160,7 @@ public final class WindJobServerHost implements AutoCloseable {
     }
 
     // 包内组合根可移交自有存储；只有宿主本地任务实际退出后才调用释放动作。
-    static WindJobServerHost start(SchedulerStore store, InetSocketAddress address, int httpThreads,
+    static WindJobServerHost start(ShardedJobStore store, InetSocketAddress address, int httpThreads,
                                            Duration shutdownTimeout, @Nullable LogOptions logOptions,
                                            Runnable releaseStore) {
         HttpServer listener;

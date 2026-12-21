@@ -6,13 +6,13 @@ import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.spi.AttemptOwnerLookup;
-import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.spi.ShardedJobStore;
 import com.wind.tianshu.spi.model.AttemptOwner;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 /**
- * 兼容仅暴露 SchedulerStore 的存储和代理。沿不可变归属逐级核对，避免错属对象写入归档头。
+ * 兼容仅暴露 ShardedJobStore 的存储和代理。沿不可变归属逐级核对，避免错属对象写入归档头。
  * 已有接入方均能直接提供归属查询后可移除。
  *
  * @author wuxp
@@ -21,9 +21,9 @@ import org.jspecify.annotations.Nullable;
 @NullMarked
 final class StoreAttemptOwnerLookup implements AttemptOwnerLookup {
 
-    private final SchedulerStore store;
+    private final ShardedJobStore store;
 
-    StoreAttemptOwnerLookup(SchedulerStore store) {
+    StoreAttemptOwnerLookup(ShardedJobStore store) {
         this.store = store;
     }
 

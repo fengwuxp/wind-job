@@ -18,9 +18,13 @@ import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobSchedule;
 import com.wind.tianshu.model.JobSpec;
 import com.wind.tianshu.model.Sharding;
+import com.wind.tianshu.model.request.CancelJobRunRequest;
+import com.wind.tianshu.server.WindJobRuntime;
 import com.wind.tianshu.server.WindJobServer;
 import com.wind.tianshu.server.bootstrap.WindJobServerHost;
 import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.spi.ShardedJobStore;
+import com.wind.tianshu.spi.WorkerOperations;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
@@ -92,6 +96,64 @@ class MultiServerHostTests {
     private static final ExecutionPolicy POLICY = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofMinutes(1), null);
     private static final Duration WAIT = Duration.ofSeconds(10);
     private static final String TRIGGER = "/management/v1/applications/billing/jobs/multi-server/runs";
+
+    /** 直接组装时，管理端创建普通任务，Worker 仅依赖分片协议，观察端仅凭查询能力确认结果。 */
+    @Test
+    void testWorkerUsesOnlyShardedOperations() throws Exception {
+        try (Database data = new Database()) {
+            var runtime = new WindJobRuntime(mock(ShardedJobStore.class, delegatesTo(data.first)), Clock.systemUTC(), Duration.ofSeconds(30));
+            WindJobManagement management = runtime;
+            WindJobQueries queries = runtime;
+            WorkerOperations operations = runtime;
+            var processed = new CopyOnWriteArrayList<String>();
+            var handler = new HandlerBinding<String>("scan", CAPABILITY, value -> value, (value, execution) -> processed.add(value));
+            var worker = new WindJobWorker(operations, KEY.application(), "local", List.of(handler), 1,
+                    Duration.ofMillis(25), Duration.ofSeconds(1), Duration.ofMillis(50));
+            try {
+                worker.start();
+                management.createJob(KEY, "scan", "default", POLICY, JobDefinitionState.ENABLED);
+                var run = management.triggerJob(KEY, "batch", "2026-12-21");
+                await(() -> queries.findRun(run.runId()).state() == JobRunState.SUCCEEDED);
+                assertEquals(List.of("2026-12-21"), processed);
+                assertEquals(1, queries.queryWorkItems(run.runId(), null, 10).size());
+            } finally {
+                worker.shutdown();
+                assertTrue(worker.awaitTermination(WAIT));
+            }
+        }
+    }
+
+    /** 正式提供者只暴露分片契约。调用真实共享 JDBC，跨节点重放、回报和恢复不依赖旧 Java 入口。 */
+    @Test
+    void testShardedProviderServesManagementAndWorkersWithoutLegacyOperations() throws Exception {
+        try (Database data = new Database(); HttpClient http = HttpClient.newHttpClient()) {
+            ShardedJobStore provider = mock(ShardedJobStore.class, delegatesTo(data.first));
+            try (var first = WindJobServerHost.start(provider, new InetSocketAddress("127.0.0.1", 0), 4, Duration.ofSeconds(2));
+                 var second = host(data.second);
+                 var client = new HttpSchedulerClient(root(first).resolve("worker/v2/"), KEY.application(), Duration.ofSeconds(3))) {
+                client.declareHandler(KEY.application(), "scan", CAPABILITY);
+                provider.createJob(KEY, new JobSpec("scan", "input", POLICY, new Sharding(1, Map.of()), null), JobDefinitionState.ENABLED);
+                JsonNode accepted = trigger(http, first);
+                assertEquals(accepted, trigger(http, second));
+                var request = ClaimWorkRequest.withStartPermit(KEY.application(), client.workerId(), "claim", Map.of("scan", CAPABILITY), 1);
+                var grant = client.claimShards(request).getFirst().context();
+                assertEquals(accepted.required("runId").asString(), grant.runId());
+                assertEquals(grant, client.claimShards(request).getFirst().context());
+                client.startAttempt(grant.attemptId(), client.workerId(), "start");
+                var report = new ReportExecutionRequest(grant.attemptId(), client.workerId(), ExecutionOutcome.SUCCEEDED, "done");
+                client.report(report);
+                client.report(report);
+                assertEquals(JobRunState.SUCCEEDED, data.second.findRun(grant.runId()).state());
+                assertEquals(1, provider.queryAttempts(grant.shardRunId(), 0, 10).size());
+                second.close();
+                var pending = provider.acceptShardRun(KEY, 1, "next", Instant.EPOCH, null);
+                provider.requestCancellation(new CancelJobRunRequest(pending.runId(), pending.version(), "cancel", "operator", "停止待执行任务"));
+                await(() -> data.second.findRun(pending.runId()).state() == JobRunState.CANCELLED);
+                assertEquals(1, provider.queryRunCancellations(pending.runId(), 0, 10).size());
+            }
+            assertEquals(2, provider.queryRuns(KEY, null, 10).size());
+        }
+    }
 
     /** A 已提交领取但回执被截断；同一 Client 到 B 重放原授权，之后续租和回报仍属于原尝试。 */
     @Test

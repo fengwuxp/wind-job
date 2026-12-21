@@ -1,13 +1,15 @@
 package com.wind.tianshu.server;
 
+import com.wind.tianshu.WindJobQueries;
 import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobWorkItem;
+import com.wind.tianshu.spi.JobExecutionStore;
 import com.wind.tianshu.spi.JobRunRecovery;
-import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.spi.ShardedJobStore;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -24,22 +26,25 @@ import java.util.function.BooleanSupplier;
 @NullMarked
 final class StoreJobRunRecovery implements JobRunRecovery {
 
-    private final SchedulerStore store;
+    private final JobExecutionStore executions;
 
-    StoreJobRunRecovery(SchedulerStore store) {
-        this.store = store;
+    private final WindJobQueries queries;
+
+    StoreJobRunRecovery(ShardedJobStore store) {
+        this.executions = store;
+        this.queries = store;
     }
 
     @Override
     public List<JobRun> queryOpenRuns(@Nullable String afterRunId, int limit) {
-        return store.queryOpenRuns(afterRunId, limit);
+        return executions.queryOpenRuns(afterRunId, limit);
     }
 
     @Override
     public void reconcileRun(JobRun run, int pageSize, BooleanSupplier stopping) {
         String afterWorkItemId = null;
         while (!stopping.getAsBoolean()) {
-            List<JobWorkItem> works = store.queryWorkItems(run.runId(), afterWorkItemId, pageSize);
+            List<JobWorkItem> works = queries.queryWorkItems(run.runId(), afterWorkItemId, pageSize);
             if (works.isEmpty()) {
                 break;
             }
@@ -48,7 +53,7 @@ final class StoreJobRunRecovery implements JobRunRecovery {
                     return;
                 }
                 if (work.state() == JobWorkItemState.CLAIMED && work.currentAttemptId() != null) {
-                    ExecutionAttempt attempt = store.findAttempt(work.currentAttemptId());
+                    ExecutionAttempt attempt = executions.findAttempt(work.currentAttemptId());
                     if (stopping.getAsBoolean()) {
                         return;
                     }
@@ -58,9 +63,9 @@ final class StoreJobRunRecovery implements JobRunRecovery {
                     if (!work.workItemId().equals(attempt.workItemId())) {
                         throw new SchedulerException(SchedulerError.STATE_CONFLICT, "当前执行尝试不属于该工作");
                     }
-                    store.expireAttempt(attempt.attemptId(), attempt.workerId());
+                    executions.expireAttempt(attempt.attemptId(), attempt.workerId());
                 } else if (work.state() == JobWorkItemState.READY) {
-                    store.stopWorkItem(work.workItemId());
+                    executions.stopWorkItem(work.workItemId());
                 }
             }
             afterWorkItemId = works.getLast().workItemId();
@@ -68,26 +73,26 @@ final class StoreJobRunRecovery implements JobRunRecovery {
         if (stopping.getAsBoolean()) {
             return;
         }
-        JobRun current = store.findRun(run.runId());
+        JobRun current = queries.findRun(run.runId());
         if (!stopping.getAsBoolean() && current != null) {
-            store.closeRun(current.runId(), current.version());
+            executions.closeRun(current.runId(), current.version());
         }
     }
 
     @Override
     public void closeReportedRun(String attemptId) {
-        ExecutionAttempt attempt = store.findAttempt(attemptId);
+        ExecutionAttempt attempt = executions.findAttempt(attemptId);
         if (attempt == null) {
             throw new SchedulerException(SchedulerError.NOT_FOUND, "执行尝试不存在");
         }
-        JobWorkItem work = store.findWorkItem(attempt.workItemId());
+        JobWorkItem work = queries.findWorkItem(attempt.workItemId());
         if (work == null) {
             throw new SchedulerException(SchedulerError.NOT_FOUND, "执行工作不存在");
         }
-        JobRun run = store.findRun(work.runId());
+        JobRun run = queries.findRun(work.runId());
         if (run == null) {
             throw new SchedulerException(SchedulerError.NOT_FOUND, "运行不存在");
         }
-        store.closeRun(run.runId(), run.version());
+        executions.closeRun(run.runId(), run.version());
     }
 }

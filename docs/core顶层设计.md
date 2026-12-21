@@ -42,10 +42,10 @@
 | 能力与现有提供者 | 谁表达什么意图 | 提供者负责的结果与不变量 | 消费者承担的责任／扩展边界 |
 | --- | --- | --- | --- |
 | 业务执行：`WindJobHandler`、数据流组合、`WindJobExecution` | 开发者处理一次运行中的一个逻辑片 | 普通/分片共用入口；给出冻结的片范围和协作停止；数据流在批次边界检查停止 | 业务取数、事务、持久进度及幂等归应用；返回前等待异步副作用收敛；不把停止请求当作强杀 |
-| 配置与治理：`WindJobScheduler`／`WindJobServer` | 管理API或Java调用方创建、更新、触发、取消、核实、重跑 | 受理返回身份；配置版本、输入快照、审计及恢复前提由提供者维护 | 调用方保留原请求与冲突草稿、提供真实操作依据；Console不得自行推导后继状态或写库 |
+| 配置与治理：`WindJobManagement`／`WindJobRuntime` | 管理API或Java调用方创建、更新、触发、取消、核实、重跑 | 受理返回身份；配置版本、输入快照、审计及恢复前提由提供者维护 | 调用方保留原请求与冲突草稿、提供真实操作依据；Console不得自行推导后继状态或写库 |
 | 调度驱动：Server计划与恢复扫描 | 宿主驱动到期候选与需要收尾的运行 | 扫描可重复；受理/授权最终交Store原子裁决；坏对象可定位，不把全局故障伪成空结果 | 稳定入口及部署摘流归平台；无需新增选主或注册中心来保证正确性 |
-| Worker执行通信：`SchedulerClient`、`WindJobWorker`、HTTP适配 | Worker预留容量后领取，报告开始请求、续租和完成事实 | 请求重放保留原身份；回报重试不重新调业务；本次Handler实际退出后才释放执行容量 | HTTP/K8s等通信和寻址实现留外围；实例上报是观察，不能授予或续期执行权 |
-| 原子事实：`SchedulerStore`、两种正式JDBC适配 | Server提交语义化命令或读取持久事实 | 当前条件、身份归属、版本、数据库时间和规则在原子边界复核；完整写齐Run/片/回执，保留历史 | 适配器兑现事务/唯一性/失败恢复；不接管业务事务或完整日志；外部数据库须验证方言与驱动行为 |
+| Worker执行通信：`WorkerOperations`、`WindJobWorker`、HTTP适配 | Worker预留容量后领取，报告开始请求、续租和完成事实 | 请求重放保留原身份；回报重试不重新调业务；本次Handler实际退出后才释放执行容量 | HTTP/K8s等通信和寻址实现留外围；实例上报是观察，不能授予或续期执行权 |
+| 调度存储：`ShardedJobStore`、两种正式JDBC适配 | Server提交语义化命令或读取持久事实 | 当前条件、身份归属、版本、数据库时间和规则在原子边界复核；完整写齐Run/片/回执，保留历史 | 适配器兑现事务/唯一性/失败恢复；不接管业务事务或完整日志；外部数据库须验证方言与驱动行为 |
 | 应用与服务生命周期：Starter、Host、bootstrap | 应用绑定已有Handler，部署者选择存储与启动方式 | 应用启动不覆盖管理配置；init与serve分离；资源按真实归属关闭，超时不伪报退出 | Starter不启动Server或库；默认文件仅单活动Server；共享库、池、网络与发布参数由组合根/部署方负责 |
 | 排障与日志：查询API、实例/扫描观察、`AttemptLogArchive`、Console | 运维按任务/运行/片/尝试找证据并操作 | 查同一份调度事实；日志副本有界、缺口可见且与业务结果隔离 | 业务核实依据由操作者承担；shared日志当前未装配，不以404或本地独占目录宣称日志HA |
 
@@ -113,9 +113,9 @@
 | 原类型 | 裁决 | 目标职责或替代 |
 | --- | --- | --- |
 | `WindJobHandler` | 保留责任并完善签名 | 同步完成一次分片执行；通过 WindJobExecution 消费上下文和协作控制 |
-| `WindJobScheduler` | 修改 | 统一受理定义、触发、治理和查询，补配置更新、本次参数、历史重跑 |
-| `SchedulerClient` | 修改 | 保留 claim/renew/report；补能力声明、空闲实例心跳与必要执行事实，方法形态由使用用例验证 |
-| `SchedulerStore` | 修改 | 保留语义化原子操作；移除由调用者指定后继状态的契约 |
+| `WindJobScheduler` | 兼容 | 正式管理使用 WindJobManagement，保留无请求身份的治理操作 |
+| `SchedulerClient` | 兼容 | WorkerOperations 负责分片执行协议，旧 Java 领取单独保留 |
+| `SchedulerStore` | 兼容 | 正式提供者实现 ShardedJobStore，旧工作、后继断言及无请求身份治理留在原接口 |
 | `JobKey` | 保留 | 应用内稳定任务名称 |
 | `JobDefinition` | 修改 | `key + spec + state + version`；承载完整当前定义 |
 | `ExecutionPolicy` | 修改 | 恢复方式、重试预算、间隔、期限、运行重叠规则；不承载线程池或节点地址 |
@@ -150,11 +150,11 @@
 | 边界 | 消费者要的结果 | 提供者负责 | 不承担 |
 | --- | --- | --- | --- |
 | `WindJobHandler<P>` | 根据业务参数处理当前逻辑片 | 业务读写、业务幂等、按片取数、明确完成/失败；消费 WindJobExecution 响应协作停止 | 领取、续约、数据库状态迁移 |
-| `WindJobScheduler` | 创建和修改任务、触发运行、查询和治理 | 请求幂等、配置版本、执行快照、治理规则、权限语义与审计要求 | HTTP 路由、网页状态、平台进程启停 |
-| `SchedulerClient` | Worker 获取执行机会并交付结果 | 应用与实例身份、通信错误、授权和回报契约 | 业务处理、注册中心树结构 |
-| `SchedulerStore` | 原子持有可恢复的调度事实 | 事务/条件更新、唯一性、权威时间、原子应用核心规则 | 通信、线程池、业务副作用事务 |
+| `WindJobManagement` | 创建和修改任务、触发运行、查询和治理 | 请求幂等、配置版本、执行快照、治理规则、权限语义与审计要求 | HTTP 路由、网页状态、平台进程启停 |
+| `WorkerOperations` | Worker 获取执行机会并交付结果 | 应用与实例身份、通信错误、授权和回报契约 | 业务处理、注册中心树结构 |
+| `ShardedJobStore` | 原子持有可恢复的调度事实 | 事务/条件更新、唯一性、权威时间、原子应用核心规则 | 通信、线程池、业务副作用事务 |
 
-`WindJobScheduler` 是对业务和管理端的用例承诺，不等同于后台计时线程。调用方表达创建、触发、修改、查询等意图，提供者负责受理全过程；计划解析、分片物化可以委托内部组件，不能要求业务调用方拼装。`SchedulerStore` 定性为原子调度状态存储；它承接提交与授权的一致性，不接管业务事务或完整日志。两者名称保留，职责不按方法数量机械拆分。
+`WindJobManagement` 承接业务和管理端的用例。调用方表达创建、触发、修改、查询等意图，提供者负责受理全过程；计划解析、分片物化可以委托内部组件，不能要求业务调用方拼装。`ShardedJobStore` 提供原子调度状态存储；它承接提交与授权的一致性，不接管业务事务或完整日志。兼容入口与当前职责见第 6.1 节。
 
 调度运行时负责时间扫描、到期恢复与协作编排；Worker 运行时负责处理器绑定、参数解码、容量、执行、续约和回报。默认分别装配调度服务与业务 Worker，逻辑边界不要求先新建 Maven 启动模块。
 
@@ -213,7 +213,7 @@ Worker 失败诊断使用可选的本地 BiConsumer<JobContext, Throwable> 构�
 | 按业务日期分片汇总 | 本次参数明确日期，Sharding 定义片范围，JobShardRun 可独立恢复 | 部分重跑保持原片号/总数；不拿 scheduledAt 自动代替业务日期 |
 | 增加业务任务或批处理方式 | 新绑定/Handler，或具体组合模板 | 无需改动执行授权协议和四种事实 |
 | 增加消息触发 | 消费消息后以稳定请求身份调用统一触发能力 | 复用受理幂等；新增日历等管理语义才扩展计划值 |
-| 更换部署、通信或持久化 | 运行时装配、SchedulerClient/SchedulerStore 适配 | 新适配必须满足同一原子契约，接口相同不代表语义已经兼容 |
+| 更换部署、通信或持久化 | 运行时装配、WorkerOperations/ShardedJobStore 适配 | 新适配必须满足同一原子契约，接口相同不代表语义已经兼容 |
 | 增加管理入口、日志或指标 | 复用治理/查询与外围观察能力 | 页面不是状态权威；观察失败不改变执行结果 |
 
 长期保持的是身份、快照、有效授权、结果与恢复语义，不要求每个实现可任意替换。固定分片不扩张为任意动态工作图，调度内核不承诺完整批处理事务或跨系统业务恰好一次。
@@ -308,7 +308,7 @@ JobRun 增加可空 sourceRunId，RunTriggerType 增加 RERUN；实际 JobWorkIt
 sequenceDiagram
     participant A as 业务应用内 Worker
     participant S as Server
-    participant D as SchedulerStore
+    participant D as ShardedJobStore
     participant M as 管理入口
     A->>S: 声明应用、进程身份、处理能力
     S->>D: 幂等声明能力，记录实例观察
@@ -513,9 +513,19 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描。readiness 
 
 运行时决定何时扫描、发起哪个操作。Store 在事务中锁定归属、读取持久事实、取得权威时间并条件提交。core 的 `ExecutionTransitions` 统一停止判定、回报后继、尝试终态和重新可领取时间。正式内嵌与共享 JDBC 共用 `AbstractJdbcSchedulerStore`，测试用 `H2SchedulerStore` 单独模拟存储，三者使用同一套核心规则。
 
-#### SchedulerStore 的能力和调用方
+#### 正式调度能力与存储提供者
 
-按 Java 方法签名计，`SchedulerStore` 仍有 43 个抽象方法和 1 个默认方法，其中 35 个用于下列主流程。该接口仍承担完整适配和旧调用兼容的成本。消费者可以按职责使用更小的契约，持久事实仍由同一存储裁决。
+`WindJobRuntime` 负责正式分片运行时。它以同一个 [ShardedJobStore](../core/src/main/java/com/wind/tianshu/spi/ShardedJobStore.java) 实例组装管理、Worker 与恢复流程。接口按调用方区分，不能把定义、执行和回执装到各自提交的存储中。
+
+| 调用方 | 依赖的契约 | 必须能够做什么 |
+| --- | --- | --- |
+| 查询端 | [WindJobQueries](../core/src/main/java/com/wind/tianshu/WindJobQueries.java) | 读取任务、运行、工作、尝试、实例及历史。14 个只读操作由管理和存储共用，不包含修改能力 |
+| 管理 HTTP 及 Java 管理方 | [WindJobManagement](../core/src/main/java/com/wind/tianshu/WindJobManagement.java) | 在查询之上提供 7 个管理操作与 2 个便捷创建方法。状态变更和取消有请求身份 |
+| Worker 及其 HTTP 适配 | [WorkerOperations](../core/src/main/java/com/wind/tianshu/spi/WorkerOperations.java) | 声明能力、上报状态、领取分片、申请开始许可、释放未开始授权、续租、回报，共 7 项 |
+| 执行与通用恢复 | [JobExecutionStore](../core/src/main/java/com/wind/tianshu/spi/JobExecutionStore.java) | 8 项授权及收尾操作，加单次尝试和开放运行两项查询。通用恢复还需从同一存储读取工作和运行 |
+| Host 和运行时 | ShardedJobStore | 自身声明 11 项定义、受理、治理与实例操作，继承上述 14 项查询和 10 项执行能力，合计 35 项 |
+
+35 项是当前全功能正式提供者的实现义务，包含 18 个状态操作和 17 个读取操作。按使用场景可核对为下列六组。
 
 | 消费者与目的 | 入口 | 数量 |
 | --- | --- | ---: |
@@ -526,7 +536,11 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描。readiness 
 | 管理端取消、核实与查询处置记录 | requestCancellation(请求)、queryRunCancellations、resolveWorkItem、queryWorkItemResolutions | 4 |
 | 扫描、管理查询及旧 Store 的日志归属核对 | findRun、findWorkItem、findAttempt、queryOpenRuns、queryRuns、queryRecentRuns、queryWorkItems、queryAttempts | 8 |
 
-其余 9 个签名各有不同的保留原因。
+#### 兼容入口及退役条件
+
+`SchedulerStore` 继承正式存储能力，额外保留 8 个抽象方法及 1 个便捷默认方法。既有完整实现仍兑现 43 个抽象方法。仅提供正式分片的新实现可以直接传给 Host 和运行时，无需实现这 8 项或提供抛错的替身。
+
+`WindJobServer` 继承正式运行时并保留完整 Java 门面。它通过 `WindJobScheduler` 保留四个无请求身份的管理方法，通过 `SchedulerClient` 保留旧领取方法。两个 HTTP 处理器只消费正式协议。旧构造器和方法描述符保留，反射和代理需注意声明位置已变化。
 
 | 范围 | 现有消费者与保留理由 | 变更条件 |
 | --- | --- | --- |
@@ -535,19 +549,26 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描。readiness 
 | 旧任意工作，3 个 | Store 五参 createJob、acceptRun、claim 支持逐工作输入。旧 Java 领取仍经 WindJobServer 转发，HTTP v2 只支持 claimShards | 核实旧生产者与执行者迁移、未收尾工作和回执保留要求后再评估。不能根据 workKey 推断分片 |
 | 旧版本和后继断言，3 个 | 下表中的旧 Java 调用方与兼容测试。正式回报与恢复扫描无需计算后继 | 核实外部制品、存储实现与版本发布边界后再评估，保留旧历史和重放能力 |
 
-普通任务通过 `WindJobScheduler` 五参创建得到一片，六参创建显式指定分片，两者默认委托完整配置入口。**Store 五参创建仍表示旧任意工作**，其 sharding 为 null。正式创建的空白处理器或缺失分片配置由 JobSpec 拒绝，旧定义不自动修改。原签名保留，依赖具体类声明方法的反射调用需要单独验证。
+普通任务通过 `WindJobManagement` 五参创建得到一片，六参创建显式指定分片，两者默认委托完整配置入口。**Store 五参创建仍表示旧任意工作**，其 sharding 为 null。正式创建的空白处理器或缺失分片配置由 JobSpec 拒绝，旧定义不自动修改。原签名保留，依赖具体类声明方法的反射调用需要单独验证。
 
 持久化模型也有独立消费者。当前 `JobWorkItem` 同时承载旧工作和正式分片。正式分片领取的持久回执仍保存 `ExecutionAssignment` 和 `WorkContext`，再按工作身份还原分片响应。即使将来移除旧 Java 入口，也必须能读取这些回执。未安排构造器删除、字段改名或存量迁移。
 
 正式 `reportAttempt(request)` 接收真实回报，规则根据失败分类、当前取消、预算、期限与旧尝试决定结果；调用者不提供 READY/FAILED/BLOCKED/UNKNOWN。`expireAttempt(attemptId, workerId)` 在提交边界核对权威时间与当前授权；`requestCancellation(runId)` 保存取消意图，恢复扫描通过 `stopWorkItem(workItemId)` 处理待执行工作。Server 已仅使用这些事实与意图入口；业务可重试性由回报明确表达，不能由期望的后继状态反推。
 
-#### 存储提供者的下一步收敛方案（待验证）
+#### JDBC 内部职责
 
-当前 `WindJobServer`、Host 和日志归档的装配入口仍要求完整 `SchedulerStore`。上表的正式流程包含 18 个状态操作和 17 个读取操作。其余 8 个抽象方法保留旧 Java 语义。35 是现有行为清单，只有新提供者能独立完成装配和运行，才能确认哪些操作必须由它实现。
+`AbstractJdbcSchedulerStore` 统一编排事务、加锁、权威取时、规则和回执。下列实现均在 jdbc 包内，共用当前事务和数据源。只有既有的 `JdbcStoreDatabase` 管理事务与资源生命周期，仓储不得为一条命令分别提交。
 
-1. 正式 Worker 只领取固定分片并申请开始许可。将旧任意工作的创建、受理、领取与三种带后继断言的写入留在兼容入口。已持久化的分片领取回执仍需能读取旧 `ExecutionAssignment` 和 `WorkContext`。
-2. 管理 HTTP 继续使用有请求身份的状态变更、取消和核实操作。Java 的无请求身份调用保留原有行为，不补造请求、操作者或审计记录。
-3. 验收以同一正式提供者接入 Host 和 Worker 为准，覆盖到期及手动受理、领取重放、回报、并发取消、失效恢复、历史查询。旧 Java 消费者和旧库重开须单独验证。不能靠默认抛错、返回空结果或把所有旧接口继承回来减少方法计数。
+| 组件 | 持有的实现责任 |
+| --- | --- |
+| JdbcJobRepository | 定义持久化、版本与状态映射、计划游标和到期查询 |
+| JdbcRunRepository | 运行快照、历史与恢复分页、准入互斥所需的运行查询 |
+| JdbcExecutionRepository | 工作与尝试的读写、授权归属、重试预算和待领取工作 |
+| JdbcWorkerRepository | 处理器声明、实例状态的读写和观察时间 |
+| JdbcRequestReceiptRepository | 原请求回执、治理序号、操作历史及重跑来源 |
+| JdbcValueCodec | 标识二进制编码、纳秒时间、复合键与 JSON 值的兼容转换 |
+
+`JdbcRunRecovery` 负责恢复候选联查及运行汇总关闭。它复用运行和执行仓储，真实写入仍须在同一原子边界复核。没有新增独立数据库、Spring 服务或仓储扩展接口。
 
 #### 持久身份与快照
 
@@ -555,7 +576,7 @@ JDBC 使用关系列定位记录、选择锁和更新目标。读取冻结快照
 
 #### 恢复扫描与回报后的收尾
 
-`WindJobServer` 负责周期、运行分页、停止和故障隔离。它通过 [JobRunRecovery](../core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java) 读取开放运行、恢复指定运行、尝试关闭已确认回报所属的运行。所有操作使用当前 Store 的事实。
+`WindJobRuntime` 负责周期、运行分页、停止和故障隔离。它通过 [JobRunRecovery](../core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java) 读取开放运行、恢复指定运行、尝试关闭已确认回报所属的运行。所有操作使用当前 Store 的事实。
 
 内嵌与共享 JDBC 的 `queryRecoveryCandidates` 先按持久运行标识排序，将本页身份与快照值一次读出。候选不持有结果集、事务或连接。启动及就绪采样只验证候选页可读。扫描先记下任务和运行，再逐项解析快照。解析失败、运行身份不一致或缺少必要执行字段时，只隔离该运行。即使一整页都损坏，也使用末条持久标识继续。扫描完成后报告 PARTIAL，修复后可在下一轮重试。直接查询 `queryOpenRuns` 仍完整核验并明确报错。旧恢复实现的默认候选查询沿用完整读取，无法定位的页级故障仍会中止扫描。
 
@@ -565,15 +586,15 @@ JDBC 使用关系列定位记录、选择锁和更新目标。读取冻结快照
 - 候选只用于减少无效操作。每次停止或过期仍按原有原子条件核对当前事实。停止信号在存储操作之间检查，避免在事务里调用宿主代码。扫描期间新发生的取消或到期允许下一轮处理。
 - 发现未结束工作可直接推迟收尾。真正关闭时，在同一原子边界内重读运行，核对版本、未结束工作和仍有效的授权，再汇总结果。不能凭时间推断在途业务已退出。
 
-`WindJobServer.report` 先通过 `reportAttempt` 提交尝试结果、工作后继和回执。提交失败或结果不明时仍向调用方报错。提交确认后同步发起独立收尾事务。仅此阶段的 `UNAVAILABLE` 会记录告警并返回回报成功，其他错误仍向外传播。此时运行可能保持 OPEN，继续阻止下一轮准入。存储恢复后可由任一 Server 的恢复扫描或相同回报重放补齐，无需再次调用 Handler。直接调用 `SchedulerStore.reportAttempt` 仍只负责第一阶段。
+`WindJobRuntime.report` 先通过 `reportAttempt` 提交尝试结果、工作后继和回执。提交失败或结果不明时仍向调用方报错。提交确认后同步发起独立收尾事务。仅此阶段的 `UNAVAILABLE` 会记录告警并返回回报成功，其他错误仍向外传播。此时运行可能保持 OPEN，继续阻止下一轮准入。存储恢复后可由任一 Server 的恢复扫描或相同回报重放补齐，无需再次调用 Handler。直接调用 `SchedulerStore.reportAttempt` 仍只负责第一阶段。
 
-现有自定义 Store、测试模拟和只暴露 `SchedulerStore` 的代理由 Server 包内的 `StoreJobRunRecovery` 适配，保留全工作分页及逐级查询，并在回收前核对尝试与工作归属。待这些消费者都能提供等价恢复能力且完成兼容验证后，再评估移除适配。未改变数据库格式、HTTP 消息或 Worker 接入。
+未额外提供 `JobRunRecovery` 的自定义 Store、测试模拟和代理由 Server 包内的 `StoreJobRunRecovery` 适配，保留全工作分页及逐级查询，并在回收前核对尝试与工作归属。待这些消费者都能提供等价恢复能力且完成兼容验证后，再评估移除适配。未改变数据库格式、HTTP 消息或 Worker 接入。
 
 #### 查询与实例观察的职责
 
-`SchedulerStore` 的 17 个 find/query 方法中，14 个与 `WindJobScheduler` 的管理查询同签名。另三个是计划扫描的 `queryDueJobs`、恢复扫描的 `queryOpenRuns` 和读取单次尝试的 `findAttempt`。管理 HTTP 同时承接查询、配置变更、触发与人工处置，继续消费 `WindJobScheduler`。单独提取这 14 个方法不会减少存储提供者的实现义务。任务历史的标识升序游标与近期运行的时间倒序游标也不能互换。
+`WindJobQueries` 统一声明管理端和存储端的 14 个共同查询。计划扫描的 `queryDueJobs`、恢复扫描的 `queryOpenRuns` 和单次尝试的 `findAttempt` 仍属于存储能力。任务历史的标识升序游标与近期运行的时间倒序游标不能互换。
 
-Worker 通过 `SchedulerClient.reportWorkerStatus` 声明状态，管理端按应用调用 `queryWorkers`。存储仍负责按实例核对序号、相同请求重放、阶段推进与接收时间。观察信息不授予执行权。日志只需要原尝试的固定归属，使用独立只读查询，见第 7.4 节。
+Worker 通过 `WorkerOperations.reportWorkerStatus` 声明状态，管理端按应用调用 `queryWorkers`。存储仍负责按实例核对序号、相同请求重放、阶段推进与接收时间。观察信息不授予执行权。日志只需要原尝试的固定归属，使用独立只读查询，见第 7.4 节。
 
 #### 带版本和后继断言的旧入口
 

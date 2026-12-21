@@ -20,11 +20,11 @@
 ## 模块责任
 
 - `core`：任务与执行事实、业务入口、协议/存储契约及核心规则；不依赖数据库、HTTP、Spring 或 K8s 的实现类型。
-- `client`：常驻业务应用的 Worker；依赖 core，通过 `SchedulerClient` 通信，不访问调度数据库。
+- `client`：常驻业务应用的 Worker；依赖 core，通过 `WorkerOperations` 通信，`SchedulerClient` 保留旧 Java 领取入口，不访问调度数据库。
 - `spring-boot-starter`：收集已有 HandlerBinding Bean，条件装配 HTTP Worker 及自有资源生命周期；不启动 Server/数据库，不创建或覆盖管理配置。关闭超时不证明业务退出，也不能阻止 Spring 继续销毁业务依赖。
-- `server`：任务受理、计划、分配、恢复、查询和接入组装；所有调度持久状态通过 `SchedulerStore`，有界日志副本独立归档。bootstrap 隔离 Store 实现与 HTTP/扫描生命周期，明确自有与借入资源；init 创建与 serve 恢复分离，默认不自动创建或覆盖数据库。
+- `server`：任务受理、计划、分配、恢复、查询和接入组装；正式调度持久状态通过 `ShardedJobStore`，`SchedulerStore` 兼容旧 Java 调用，有界日志副本独立归档。bootstrap 隔离 Store 实现与 HTTP/扫描生命周期，明确自有与借入资源；init 创建与 serve 恢复分离，默认不自动创建或覆盖数据库。
 - `tests`：默认以 H2 内存模式验证调度与跨模块行为；持久化、关闭重开、迁移及文件独占专项继续使用真实临时文件。测试替身不进入生产路径，不复制规则来制造测试通过。
-- `jdbc`：通过 SchedulerStore 提供持久化适配；已有默认单活动 Server 的 H2 文件实现及可选共享 JDBC 实现；外部数据库须匹配已支持的方言/schema并独立验证，不依赖 tests。H2 模拟 Store 与正式适配分别验证，不因使用相同引擎混为一谈。
+- `jdbc`：实现 `ShardedJobStore` 并通过 `SchedulerStore` 保留旧入口；已有默认单活动 Server 的 H2 文件实现及可选共享 JDBC 实现；外部数据库须匹配已支持的方言/schema并独立验证，不依赖 tests。H2 模拟 Store 与正式适配分别验证，不因使用相同引擎混为一谈。
 - `console`：独立 React/TypeScript/Vite/Ant Design 前端工程，构建静态资源后通过同源代理使用 Server 管理 API，不直连数据库、不复制调度规则；不加入 Maven reactor。默认使用 React 本地状态，不为当前单页引入状态库、路由或查询框架；依赖锁文件与类型检查/构建命令在 console/README.md。网页写入保留原请求身份、版本条件及受理/完成区别。模块存在以实际目录为准，镜像配方不代表镜像构建或容器运行已验证。
 
 ## 必须保持的调度语义
