@@ -1,5 +1,6 @@
 package com.wind.tianshu;
 
+import com.wind.tianshu.enums.ExecutionAttemptState;
 import com.wind.tianshu.enums.JobDefinitionState;
 import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.JobWorkItemState;
@@ -16,6 +17,7 @@ import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -153,6 +155,32 @@ class WindJobServerRecoveryTests extends AbstractJdbcTests {
         } finally {
             stop(server);
         }
+    }
+
+    /** 旧存储中工作指针错属时，扫描坏运行不能越过本页去回收另一运行的授权。 */
+    @Test
+    void testRecoveryDoesNotExpireAnAttemptOwnedByAnotherRun() {
+        WindJobServer server = new WindJobServer(store, clock, LEASE);
+        var ordered = List.of(createRun(server, "one"), createRun(server, "two")).stream()
+                .sorted(Comparator.comparing(JobRun::runId)).toList();
+        var broken = ordered.getFirst();
+        var other = ordered.getLast();
+        var grants = server.claimShards(new ClaimWorkRequest("billing", "worker", "both",
+                Map.of("one", TEST_CAPABILITY, "two", TEST_CAPABILITY), 2));
+        assertEquals(2, grants.size());
+        var work = store.queryWorkItems(broken.runId(), null, 1).getFirst();
+        var untouched = store.queryWorkItems(other.runId(), null, 1).getFirst();
+        ObjectNode snapshot = (ObjectNode) mapper.valueToTree(work);
+        snapshot.put("currentAttemptId", untouched.currentAttemptId());
+        assertEquals(1, jdbc.update("UPDATE simulation_record SET record_value=? WHERE record_kind='work' AND record_key=?",
+                snapshot.toString(), work.workItemId()));
+        clock.advance(LEASE);
+
+        assertEquals(broken.runId(), server.reconcileOpenRuns(null, 1));
+        assertEquals(ExecutionAttemptState.ACTIVE, peer.findAttempt(untouched.currentAttemptId()).state());
+        assertEquals(untouched, peer.findWorkItem(untouched.workItemId()));
+        server.reconcileOpenRuns(broken.runId(), 1);
+        assertEquals(JobRunState.UNKNOWN, peer.findRun(other.runId()).state());
     }
 
     /** 存储不可用或未知实现错误不得伪装成已隔离的单记录故障。 */

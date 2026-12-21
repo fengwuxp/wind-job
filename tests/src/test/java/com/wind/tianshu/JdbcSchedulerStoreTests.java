@@ -277,6 +277,173 @@ class JdbcSchedulerStoreTests {
         }
     }
 
+    /** 正常等待和有效授权均不需要恢复，持有任务锁时扫描仍能结束；取消后仍能跨页停止并收尾。 */
+    @Test
+    void testReconciliationSkipsLockedWaitingRunUntilCancellation() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source());
+             var pool = Executors.newSingleThreadExecutor(); Connection blocker = database.source().getConnection()) {
+            create(first, KEY, 1000);
+            var run = first.acceptShardRun(KEY, 1, "waiting", Instant.EPOCH, null);
+            var server = new WindJobServer(peer, Clock.offset(Clock.systemUTC(), Duration.ofHours(1)), LEASE);
+            lockJob(blocker, KEY);
+            try {
+                pool.submit(() -> server.reconcileOpenRuns(null, 128)).get(2, TimeUnit.SECONDS);
+            } finally {
+                blocker.rollback();
+            }
+            assertEquals(JobRunState.OPEN, first.findRun(run.runId()).state());
+            var waiting = first.queryWorkItems(run.runId(), null, 1000);
+            assertEquals(1000, waiting.size());
+            assertTrue(waiting.stream().allMatch(work -> work.state() == JobWorkItemState.READY));
+
+            var grant = first.claimShards(claim(KEY.application(), "worker", "reserve", 1), LEASE).getFirst();
+            String attemptId = grant.context().attemptId();
+            lockJob(blocker, KEY);
+            try {
+                pool.submit(() -> server.reconcileOpenRuns(null, 128)).get(2, TimeUnit.SECONDS);
+            } finally {
+                blocker.rollback();
+            }
+            assertEquals(ExecutionAttemptState.GRANTED, first.findAttempt(attemptId).state());
+            first.releaseNotStarted(attemptId, "worker", "release", "尚未执行");
+            first.requestCancellation(run.runId());
+            server.reconcileOpenRuns(null, 128);
+            assertEquals(JobRunState.CANCELLED, first.findRun(run.runId()).state());
+            assertEquals(ExecutionAttemptState.REJECTED, first.findAttempt(attemptId).state());
+            assertEquals(1, database.count("t_tianshu_attempt"));
+        }
+    }
+
+    /** 整轮截止按数据库时间判断。到期前不停止等待片，到期后未开始的授权和等待片均可跨页收尾。 */
+    @Test
+    void testRecoveryUsesDatabaseTimeForPendingAndGrantedShards() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            var policy = new ExecutionPolicy(1, RecoveryMode.NONE, Duration.ZERO, Duration.ofMinutes(1), Duration.ofSeconds(2));
+            first.declareHandler(KEY.application(), "scan", CAPABILITY);
+            first.createJob(KEY, "scan", "input", policy, JobDefinitionState.ENABLED, new Sharding(3, Map.of()));
+            var run = first.acceptShardRun(KEY, 1, "deadline", Instant.EPOCH, null);
+            var grant = first.claimShards(claim(KEY.application(), "worker", "grant", 1), LEASE).getFirst();
+            String attemptId = grant.context().attemptId();
+
+            var fast = new WindJobServer(peer, Clock.offset(Clock.systemUTC(), Duration.ofHours(1)), LEASE);
+            fast.reconcileOpenRuns(null, 1);
+            assertEquals(ExecutionAttemptState.GRANTED, first.findAttempt(attemptId).state());
+            var waiting = first.queryWorkItems(run.runId(), null, 3);
+            assertEquals(2, waiting.stream().filter(work -> work.state() == JobWorkItemState.READY).count());
+
+            await(() -> !database.now().isBefore(grant.deadlineAt()));
+            var slow = new WindJobServer(first, Clock.offset(Clock.systemUTC(), Duration.ofHours(-1)), LEASE);
+            slow.reconcileOpenRuns(null, 1);
+            assertEquals(JobRunState.FAILED, peer.findRun(run.runId()).state());
+            assertEquals(ExecutionAttemptState.REJECTED, peer.findAttempt(attemptId).state());
+            var ended = peer.queryWorkItems(run.runId(), null, 3);
+            assertEquals(3, ended.size());
+            assertTrue(ended.stream().allMatch(work -> work.state() == JobWorkItemState.FAILED && !work.unresolvedExecution()));
+        }
+    }
+
+    /** 取消会停止尚未到重试时间的片，但不能把仍有效的在途授权当成已退出。 */
+    @Test
+    void testCancellationStopsDelayedRetryAndKeepsActiveAttempt() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            var capability = new HandlerCapability("retry", RecoveryMode.AFTER_FAILURE);
+            var policy = new ExecutionPolicy(2, RecoveryMode.AFTER_FAILURE, Duration.ofHours(1), Duration.ofMinutes(1), null);
+            first.declareHandler(KEY.application(), "scan", capability);
+            first.createJob(KEY, "scan", "input", policy, JobDefinitionState.ENABLED, new Sharding(2, Map.of()));
+            var run = first.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var request = ClaimWorkRequest.withStartPermit(KEY.application(), "worker", "both", Map.of("scan", capability), 2);
+            var grants = first.claimShards(request, LEASE);
+            var delayed = grants.getFirst().context();
+            var active = grants.getLast().context();
+            first.startAttempt(delayed.attemptId(), "worker", "start-one");
+            first.startAttempt(active.attemptId(), "worker", "start-two");
+            var server = new WindJobServer(peer, Clock.systemUTC(), LEASE);
+            server.report(new ReportExecutionRequest(delayed.attemptId(), "worker", ExecutionOutcome.FAILED, "待重试", true));
+            assertTrue(first.findWorkItem(delayed.shardRunId()).availableAt().isAfter(database.now()));
+            first.requestCancellation(run.runId());
+
+            server.reconcileOpenRuns(null, 1);
+            assertEquals(JobWorkItemState.CANCELLED, first.findWorkItem(delayed.shardRunId()).state());
+            assertEquals(ExecutionAttemptState.ACTIVE, first.findAttempt(active.attemptId()).state());
+            assertEquals(JobRunState.OPEN, first.findRun(run.runId()).state());
+            server.report(new ReportExecutionRequest(active.attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null));
+            assertEquals(JobWorkItemState.SUCCEEDED, first.findWorkItem(active.shardRunId()).state());
+            assertEquals(JobRunState.CANCELLED, first.findRun(run.runId()).state());
+        }
+    }
+
+    /** 首次回报未提交时必须向 Worker 报告不可用，只有已确认后的收尾故障才允许推迟处理。 */
+    @Test
+    void testUnavailableReportIsNotAcknowledgedBeforeCommit() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            create(store, KEY, 1);
+            var run = store.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var grant = store.claimShards(claim(KEY.application(), "worker", "grant", 1), LEASE).getFirst();
+            String attempt = grant.context().attemptId();
+            store.startAttempt(attempt, "worker", "start");
+            var report = new ReportExecutionRequest(attempt, "worker", ExecutionOutcome.SUCCEEDED, null);
+            var server = new WindJobServer(store, Clock.systemUTC(), LEASE);
+            database.jdbc.execute("ALTER TABLE t_tianshu_request ADD CONSTRAINT reject_report CHECK (operation <> 'report')");
+            try {
+                assertError(SchedulerError.UNAVAILABLE, () -> server.report(report));
+                assertEquals(ExecutionAttemptState.ACTIVE, store.findAttempt(attempt).state());
+                assertEquals(JobRunState.OPEN, store.findRun(run.runId()).state());
+            } finally {
+                database.jdbc.execute("ALTER TABLE t_tianshu_request DROP CONSTRAINT reject_report");
+            }
+            server.report(report);
+            assertEquals(JobRunState.SUCCEEDED, store.findRun(run.runId()).state());
+        }
+    }
+
+    /** 回报提交后收尾连接失败，跨节点扫描或原请求重放均可独立补关，冲突回报不能改写结果。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCommittedReportSurvivesFailureToAcquireClosingConnection(boolean replayFirst) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore peer = open(database.source())) {
+            create(peer, KEY, 1);
+            var run = peer.acceptShardRun(KEY, 1, "run", Instant.EPOCH, null);
+            var grant = peer.claimShards(claim(KEY.application(), "worker", "claim", 1), LEASE).getFirst();
+            String attemptId = grant.context().attemptId();
+            peer.startAttempt(attemptId, "worker", "start");
+            var report = new ReportExecutionRequest(attemptId, "worker", ExecutionOutcome.SUCCEEDED, "完成");
+            AtomicBoolean interrupted = new AtomicBoolean();
+            var source = new DriverManagerDataSource(database.url, "sa", "") {
+                @Override
+                public Connection getConnection() throws SQLException {
+                    int receipts = database.jdbc.queryForObject("SELECT COUNT(*) FROM t_tianshu_request WHERE operation='report'", Integer.class);
+                    if (receipts > 0 && interrupted.compareAndSet(false, true)) {
+                        throw new SQLException("回报提交后收尾连接暂不可用");
+                    }
+                    return super.getConnection();
+                }
+            };
+            try (JdbcSchedulerStore store = open(source)) {
+                var server = new WindJobServer(store, Clock.systemUTC(), LEASE);
+                assertDoesNotThrow(() -> server.report(report));
+                assertTrue(interrupted.get(), "必须在回报提交后命中连接故障");
+            }
+            assertEquals(ExecutionAttemptState.SUCCEEDED, peer.findAttempt(attemptId).state());
+            assertEquals(JobWorkItemState.SUCCEEDED, peer.findWorkItem(grant.context().shardRunId()).state());
+            assertEquals(JobRunState.OPEN, peer.findRun(run.runId()).state());
+            var recovered = new WindJobServer(peer, Clock.systemUTC(), LEASE);
+            if (replayFirst) {
+                recovered.report(report);
+            } else {
+                recovered.reconcileOpenRuns(null, 128);
+            }
+            assertEquals(JobRunState.SUCCEEDED, peer.findRun(run.runId()).state());
+            recovered.report(report);
+            var conflict = new ReportExecutionRequest(attemptId, "worker", ExecutionOutcome.FAILED, "冲突");
+            assertError(SchedulerError.REQUEST_CONFLICT, () -> recovered.report(conflict));
+            assertEquals(ExecutionAttemptState.SUCCEEDED, peer.findAttempt(attemptId).state());
+            assertEquals(1, database.count("t_tianshu_attempt"));
+        }
+    }
+
     /** 串行完成时每片回报都尝试收尾。只统计公开收尾操作的数据库请求量，不依赖具体 SQL 或私有实现。 */
     @Test
     void testSerialShardCompletionKeepsRunOpenUntilLastReportWithBoundedQueries() throws Exception {

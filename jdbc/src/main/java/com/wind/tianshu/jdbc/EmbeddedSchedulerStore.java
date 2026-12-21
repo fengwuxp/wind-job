@@ -16,7 +16,7 @@ import java.nio.file.Path;
  * @since 2026-11-02
  */
 @NullMarked
-public final class EmbeddedSchedulerStore extends JdbcSchedulerStoreSupport {
+public final class EmbeddedSchedulerStore extends AbstractJdbcSchedulerStore {
 
     private EmbeddedSchedulerStore(EmbeddedDatabase database, JsonMapper mapper, ScheduleCalculator calculator) {
         super(database, mapper, calculator);

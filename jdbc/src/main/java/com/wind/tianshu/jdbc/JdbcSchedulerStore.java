@@ -13,7 +13,7 @@ import javax.sql.DataSource;
  * @since 2026-11-10
  */
 @NullMarked
-public final class JdbcSchedulerStore extends JdbcSchedulerStoreSupport {
+public final class JdbcSchedulerStore extends AbstractJdbcSchedulerStore {
 
     private JdbcSchedulerStore(JdbcStoreDatabase database, JsonMapper mapper, ScheduleCalculator calculator) {
         super(database, mapper, calculator);

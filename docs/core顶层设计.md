@@ -511,11 +511,11 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 
 
 ### 6.1 规则只有一个实现责任
 
-运行时决定何时扫描、发起哪个操作。Store 在事务中锁定归属、读取持久事实、取得权威时间并条件提交。core 的 `ExecutionTransitions` 统一停止判定、回报后继、尝试终态和重新可领取时间。正式内嵌与共享 JDBC 共用 `JdbcSchedulerStoreSupport`，测试用 `H2SchedulerStore` 单独模拟存储，三者使用同一套核心规则。
+运行时决定何时扫描、发起哪个操作。Store 在事务中锁定归属、读取持久事实、取得权威时间并条件提交。core 的 `ExecutionTransitions` 统一停止判定、回报后继、尝试终态和重新可领取时间。正式内嵌与共享 JDBC 共用 `AbstractJdbcSchedulerStore`，测试用 `H2SchedulerStore` 单独模拟存储，三者使用同一套核心规则。
 
 #### SchedulerStore 的能力和调用方
 
-按 Java 方法签名计，现有 44 个入口中，35 个用于下列主流程。它们共享同一原子存储边界，分组用于说明职责，不拆出新的存储服务。
+按 Java 方法签名计，`SchedulerStore` 仍有 43 个抽象方法和 1 个默认方法，其中 35 个用于下列主流程。该接口仍承担完整适配和旧调用兼容的成本。消费者可以按职责使用更小的契约，持久事实仍由同一存储裁决。
 
 | 消费者与目的 | 入口 | 数量 |
 | --- | --- | ---: |
@@ -540,6 +540,18 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 
 持久化模型也有独立消费者。当前 `JobWorkItem` 同时承载旧工作和正式分片。正式分片领取的持久回执仍保存 `ExecutionAssignment` 和 `WorkContext`，再按工作身份还原分片响应。即使将来移除旧 Java 入口，也必须能读取这些回执。未安排构造器删除、字段改名或存量迁移。
 
 正式 `reportAttempt(request)` 接收真实回报，规则根据失败分类、当前取消、预算、期限与旧尝试决定结果；调用者不提供 READY/FAILED/BLOCKED/UNKNOWN。`expireAttempt(attemptId, workerId)` 在提交边界核对权威时间与当前授权；`requestCancellation(runId)` 保存取消意图，恢复扫描通过 `stopWorkItem(workItemId)` 处理待执行工作。Server 已仅使用这些事实与意图入口；业务可重试性由回报明确表达，不能由期望的后继状态反推。
+
+#### 恢复扫描与回报后的收尾
+
+`WindJobServer` 负责周期、运行分页、停止和故障隔离。它通过 [JobRunRecovery](../core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java) 读取开放运行、恢复指定运行、尝试关闭已确认回报所属的运行。恢复过程不再要求 Server 按 Attempt、工作、运行逐级取数。三个操作都使用当前 Store 的事实，不能为恢复单独配置另一份存储。
+
+- 内嵌和共享 JDBC 按工作标识分页，只返回需要停止的 READY、租约或期限已到的授权，以及需诊断的错误关联。停止条件使用运行快照和存储时间，取消也能停止等待重试的分片。正常等待和有效授权无需逐片获取任务锁。查询仍可能扫描多行。
+- 候选只用于减少无效操作。每次停止或过期仍按原有原子条件核对当前事实。停止信号在存储操作之间检查，避免在事务里调用宿主代码。扫描期间新发生的取消或到期允许下一轮处理。
+- 发现未结束工作可直接推迟收尾。真正关闭时，在同一原子边界内重读运行，核对版本、未结束工作和仍有效的授权，再汇总结果。不能凭时间推断在途业务已退出。
+
+`WindJobServer.report` 先通过 `reportAttempt` 提交尝试结果、工作后继和回执。提交失败或结果不明时仍向调用方报错。提交确认后同步发起独立收尾事务。仅此阶段的 `UNAVAILABLE` 会记录告警并返回回报成功，其他错误仍向外传播。此时运行可能保持 OPEN，继续阻止下一轮准入。存储恢复后可由任一 Server 的恢复扫描或相同回报重放补齐，无需再次调用 Handler。直接调用 `SchedulerStore.reportAttempt` 仍只负责第一阶段。
+
+现有自定义 Store、测试模拟和只暴露 `SchedulerStore` 的代理由 Server 包内的 `StoreJobRunRecovery` 适配，保留全工作分页及逐级查询，并在回收前核对尝试与工作归属。待这些消费者都能提供等价恢复能力且完成兼容验证后，再评估移除适配。未改变数据库格式、HTTP 消息或 Worker 接入。
 
 #### 带版本和后继断言的旧入口
 
@@ -998,7 +1010,7 @@ H2当前用于快速反馈；非ASCII转义会放大快照文本，正式MySQL�
 
 #### 7.2.3.1 正式共享 JDBC 适配
 
-`JdbcSchedulerStore.open(DataSource, JsonMapper, ScheduleCalculator)` 消费显式初始化的共享格式v1，不初始化或迁移数据库。公开Embedded工厂/签名保持，二者共同使用包内JdbcSchedulerStoreSupport的关系操作；JdbcStoreDatabase只隔离模块内部的事务、取时和生命周期，未进入core或应用扩展SPI。Embedded仍用目录独占、单连接和CHECKPOINT SYNC；共享实现使用已有Spring事务管理器及REQUIRES_NEW/READ_COMMITTED，不借助进程锁串行化所有任务。
+`JdbcSchedulerStore.open(DataSource, JsonMapper, ScheduleCalculator)` 消费显式初始化的共享格式 v1，不初始化或迁移数据库。公开 Embedded 工厂和签名保持不变。两者共同使用包内 `AbstractJdbcSchedulerStore` 的关系操作。`JdbcStoreDatabase` 只隔离模块内部的事务、取时和生命周期，未进入 core 或应用扩展 SPI。Embedded 仍用目录独占、单连接和 CHECKPOINT SYNC。共享实现使用已有 Spring 事务管理器及 REQUIRES_NEW/READ_COMMITTED，不借助进程锁串行化所有任务。
 
 共享schema可由部署方显式执行SQL，也可由第6.18节独立入口的shared init创建；两者都不改变Store只open已有格式的职责。shared init拒绝已有天枢表和非autoCommit连接，完成标记最后写入；MySQL DDL可能独立提交，失败不保证整份schema回滚，后续serve不得自动修补。
 

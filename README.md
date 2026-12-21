@@ -345,6 +345,8 @@ Java 接入建议优先传 `JobSpec`。仅手动触发时也可用 `WindJobSched
 
 **5. 查询结果并正确退出。** `triggerJob` 返回表示已受理。通过 `findRun`、`queryWorkItems`、`queryAttempts` 查看运行、分片和尝试。当前分片持久视图仍为过渡类型 `JobWorkItem`，不要根据 workKey 猜测片号。直接组装 Server 时需显式启动恢复扫描，关闭时停止扫描并等待退出。
 
+`report` 成功表示该次执行结果已确认，整轮状态可能仍为 `OPEN`。例如最后一片回报已提交，收尾时数据库暂时不可用，恢复扫描会在存储恢复后补齐。无需为此重新执行业务。使用 `WindJobServerHost` 时由宿主启动扫描。自行组装 `WindJobServer` 时调用 `startReconciliation(interval, pageSize)`，或定期从空游标开始调用 `reconcileOpenRuns`，每轮按返回游标读到 null。
+
 直接使用 Java Worker 时，先调用 `shutdown()` 或 `shutdown(reportGrace)`，再等待 `awaitTermination(timeout)` 返回 `true`，最后关闭宿主提供的通信客户端。即使在声明第一个 Handler 时关闭，Worker 也会等该调用返回后才确认退出，后续绑定不会继续声明。若等待返回 `false`，保留客户端并稍后再次等待。请为通信请求配置有限超时，回报宽限不能强制结束声明或业务调用。关闭后的实例不能重新启动。见[启动与关闭用例](tests/src/test/java/com/wind/tianshu/WorkerStatusTests.java)。
 
 人工核实后，可信管理宿主可调用 `queryWorkItemResolutions(workItemId, afterVersion, limit)` 查看动作、原因、依据引用、操作人、首次处置时间及当时工作快照。首屏传 `0`，后续页用上一页末条 `result().version()`；按版本升序，版本不要求连续。同一请求重放不追加记录，后续核实不覆盖旧快照；核实执行风险不把原 UNKNOWN 或 Attempt 改为成功。查询不可用时抛错，不能按无历史处理。可编译用例见 [WorkItemResolutionHistoryTests](tests/src/test/java/com/wind/tianshu/WorkItemResolutionHistoryTests.java)。此能力同时提供管理HTTP/网页入口；访问范围由宿主确认，操作人字段本身不构成认证。
@@ -425,6 +427,8 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 自定义 SchedulerClient、SchedulerStore 实现需补齐 `reportWorkerStatus`；Store 及调度查询实现还需提供 `queryWorkers`。这是新增抽象方法的兼容变化，仓库内实现已同步；保留旧 Worker 构造器不等于外部实现无需升级。旧 HTTP Server 不支持 status 时会明确返回失败，Worker 记录观察失败并继续业务，不伪造在线结果。
 
 自定义 Store 升级时，请核对 `createJob(JobKey, JobSpec, JobDefinitionState)`。WindJobServer 的正式创建请求统一调用该入口。若只在六参重载中实现了额外逻辑，请将它移到完整配置入口。Java 方法签名保留，依赖具体类声明方法的反射或代理需单独验证。
+
+恢复优化没有给 `SchedulerStore` 新增必实现方法。内嵌和共享 JDBC 均实现可选的 [JobRunRecovery](core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java)。仅暴露 `SchedulerStore` 的代理或自定义实现仍按页遍历运行内全部工作，不能获得 JDBC 的候选过滤优化。
 
 存储适配和调度驱动使用 `reportAttempt(request)`、`expireAttempt(attemptId, workerId)`、`stopWorkItem(workItemId)`。带版本和 nextState 的三个旧写入口已标为 Deprecated。首次推进且版本和执行条件满足时，缺失或错误的后继断言都会返回 STATE_CONFLICT。相同的已受理回报优先重放。见[核心设计第 6.1 节](docs/core顶层设计.md#61-规则只有一个实现责任)。
 

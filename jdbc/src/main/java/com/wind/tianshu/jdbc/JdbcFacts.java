@@ -76,6 +76,13 @@ final class JdbcFacts {
         this.mapper = mapper.rebuild().enable(JsonWriteFeature.ESCAPE_NON_ASCII).build();
     }
 
+    static <T> T required(@Nullable T value) {
+        if (value == null) {
+            throw new SchedulerException(SchedulerError.NOT_FOUND, "指定对象不存在");
+        }
+        return value;
+    }
+
     static byte[] identity(String value) {
         return identity(value, 256);
     }
@@ -178,7 +185,19 @@ final class JdbcFacts {
                 seconds(value.cancelRequestedAt()), nanos(value.cancelRequestedAt()), value.sharding() != null, json(value), value.acceptedAt().getEpochSecond(), value.acceptedAt().getNano());
     }
 
-    void saveRun(JobRun value) {
+    JobRun saveRun(JobRun run, JobRunState state, @Nullable Instant cancelRequestedAt) {
+        JobRun result = new JobRun(run.runId(), run.jobKey(), run.definitionVersion(), run.handlerKey(), run.parameters(), run.executionPolicy(),
+                run.triggerId(), run.scheduledAt(), run.acceptedAt(), state, cancelRequestedAt, run.version() + 1, run.sharding(), run.handlerCapability(),
+                run.schedule(), run.trigger(), run.sourceRunId());
+        saveRun(result);
+        return result;
+    }
+
+    List<JobWorkItem> works(String runId) {
+        return jdbc.query("SELECT " + WORK_COLUMNS + " FROM t_tianshu_work WHERE run_id=? ORDER BY work_id", workRow, identity(runId));
+    }
+
+    private void saveRun(JobRun value) {
         jdbc.update("UPDATE t_tianshu_run SET state=?,version=?,cancel_second=?,cancel_nano=? WHERE run_id=?",
                 value.state().name(), value.version(), seconds(value.cancelRequestedAt()), nanos(value.cancelRequestedAt()), identity(value.runId()));
     }

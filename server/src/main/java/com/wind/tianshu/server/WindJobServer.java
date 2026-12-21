@@ -2,7 +2,6 @@ package com.wind.tianshu.server;
 
 import com.wind.tianshu.WindJobScheduler;
 import com.wind.tianshu.enums.JobDefinitionState;
-import com.wind.tianshu.enums.JobWorkItemState;
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionAttempt;
@@ -25,6 +24,7 @@ import com.wind.tianshu.model.request.CancelJobRunRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
+import com.wind.tianshu.spi.JobRunRecovery;
 import com.wind.tianshu.spi.SchedulerClient;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
@@ -58,6 +58,8 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
     private static final System.Logger LOGGER = System.getLogger(WindJobServer.class.getName());
 
     private final SchedulerStore store;
+
+    private final JobRunRecovery recovery;
 
     private final Clock clock;
 
@@ -96,6 +98,7 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
             throw new IllegalArgumentException("租约时长必须为正数");
         }
         this.store = store;
+        this.recovery = store instanceof JobRunRecovery supported ? supported : new StoreJobRunRecovery(store);
         this.clock = clock;
         this.leaseDuration = leaseDuration;
         this.scanFailureObserver = scanFailureObserver;
@@ -283,19 +286,16 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
     @Override
     public void report(ReportExecutionRequest request) {
         store.reportAttempt(request);
-        ExecutionAttempt attempt = store.findAttempt(request.attemptId());
-        if (attempt == null) {
-            throw new SchedulerException(SchedulerError.NOT_FOUND, "执行尝试不存在");
+        try {
+            recovery.closeReportedRun(request.attemptId());
+        } catch (SchedulerException failure) {
+            if (failure.getError() != SchedulerError.UNAVAILABLE) {
+                throw failure;
+            }
+            // 回报和回执已提交，独立的收尾事务可由恢复扫描或同一回报重放补齐。
+            LOGGER.log(System.Logger.Level.WARNING, "回报已确认，运行收尾待恢复，attemptId=" + request.attemptId()
+                    + "，error=" + failure.getError());
         }
-        JobWorkItem work = store.findWorkItem(attempt.workItemId());
-        if (work == null) {
-            throw new SchedulerException(SchedulerError.NOT_FOUND, "执行工作不存在");
-        }
-        JobRun run = store.findRun(work.runId());
-        if (run == null) {
-            throw new SchedulerException(SchedulerError.NOT_FOUND, "运行不存在");
-        }
-        store.closeRun(run.runId(), run.version());
     }
 
     /** 启动周期计划驱动；与恢复驱动分别管理，不创建独立调度模块或本地主节点。 */
@@ -440,7 +440,7 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
         if (round != null) {
             round.clearTarget();
         }
-        List<JobRun> runs = store.queryOpenRuns(afterRunId, pageSize);
+        List<JobRun> runs = recovery.queryOpenRuns(afterRunId, pageSize);
         for (JobRun run : runs) {
             if (reconciliationStopped) {
                 return null;
@@ -449,7 +449,7 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
                 round.examine(run.jobKey(), run.runId());
             }
             try {
-                reconcileRun(run, pageSize);
+                recovery.reconcileRun(run, pageSize, () -> reconciliationStopped);
             } catch (SchedulerException failure) {
                 if (!isolatedRunFailure(failure.getError())) {
                     throw failure;
@@ -579,40 +579,4 @@ public final class WindJobServer implements WindJobScheduler, SchedulerClient {
         return error == SchedulerError.NOT_FOUND || error == SchedulerError.STATE_CONFLICT
                 || error == SchedulerError.REQUEST_CONFLICT || error == SchedulerError.EXECUTION_EXPIRED;
     }
-
-    private void reconcileRun(JobRun run, int pageSize) {
-        String afterWorkItemId = null;
-        while (!reconciliationStopped) {
-            List<JobWorkItem> works = store.queryWorkItems(run.runId(), afterWorkItemId, pageSize);
-            if (works.isEmpty()) {
-                break;
-            }
-            for (JobWorkItem work : works) {
-                if (reconciliationStopped) {
-                    return;
-                }
-                if (work.state() == JobWorkItemState.CLAIMED && work.currentAttemptId() != null) {
-                    ExecutionAttempt attempt = store.findAttempt(work.currentAttemptId());
-                    if (reconciliationStopped) {
-                        return;
-                    }
-                    if (attempt == null) {
-                        throw new SchedulerException(SchedulerError.NOT_FOUND, "当前执行尝试不存在");
-                    }
-                    store.expireAttempt(attempt.attemptId(), attempt.workerId());
-                } else if (work.state() == JobWorkItemState.READY) {
-                    store.stopWorkItem(work.workItemId());
-                }
-            }
-            afterWorkItemId = works.getLast().workItemId();
-        }
-        if (reconciliationStopped) {
-            return;
-        }
-        JobRun current = store.findRun(run.runId());
-        if (current != null && !reconciliationStopped) {
-            store.closeRun(current.runId(), current.version());
-        }
-    }
-
 }

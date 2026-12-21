@@ -42,6 +42,7 @@ import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
+import com.wind.tianshu.spi.JobRunRecovery;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
@@ -67,9 +68,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static com.wind.tianshu.jdbc.JdbcFacts.identity;
+import static com.wind.tianshu.jdbc.JdbcFacts.required;
 
 /**
  * 内嵌与共享 JDBC 的同一套关系操作及调度规则；事务和资源生命周期由包内数据库边界负责。
@@ -79,7 +82,7 @@ import static com.wind.tianshu.jdbc.JdbcFacts.identity;
  * @since 2026-11-10
  */
 @NullMarked
-abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseable {
+abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecovery, AutoCloseable {
 
     private static final int CLAIM_PAGE_SIZE = 128;
 
@@ -90,11 +93,14 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
 
     private final JdbcFacts facts;
 
+    private final JdbcRunRecovery recovery;
+
     private final ScheduleCalculator scheduleCalculator;
 
-    JdbcSchedulerStoreSupport(JdbcStoreDatabase database, JsonMapper mapper, ScheduleCalculator calculator) {
+    AbstractJdbcSchedulerStore(JdbcStoreDatabase database, JsonMapper mapper, ScheduleCalculator calculator) {
         this.database = database;
         this.facts = new JdbcFacts(database.jdbc(), mapper);
+        this.recovery = new JdbcRunRecovery(database, facts);
         this.scheduleCalculator = calculator;
     }
 
@@ -429,10 +435,10 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
             RerunTransitions.validateSource(request, current, source, declared);
             requireState(!hasUnfinishedRun(request.jobKey(), null), "任务还有未收尾运行、授权或旧协议风险");
             Map<Integer, JobWorkItem> selected = new HashMap<>();
-            for (JobWorkItem work : works(source.runId())) {
+            for (JobWorkItem work : facts.works(source.runId())) {
                 if (work.shard() != null && request.sourceShardVersions().containsKey(work.shard().index())) {
                     RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), recentResolutions(work));
-                    requireState(attempts(work.workItemId()).stream().noneMatch(JdbcSchedulerStoreSupport::hasAuthorization), "来源分片仍有活动授权");
+                    requireState(attempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "来源分片仍有活动授权");
                     requireState(selected.putIfAbsent(work.shard().index(), work) == null, "来源运行包含重复片号");
                 }
             }
@@ -853,7 +859,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
         if (before.state() != JobRunState.OPEN || before.cancelRequestedAt() != null) {
             return before;
         }
-        return saveRun(before, before.state(), now);
+        return facts.saveRun(before, before.state(), now);
     }
 
     @Override
@@ -908,7 +914,7 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
             requireState(!request.operatorId().isBlank(), "处置必须有可信操作人");
             if (request.action() == WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE) {
                 requireState(work.unresolvedExecution(), "没有待核实的执行风险");
-                requireState(work.state() != JobWorkItemState.CLAIMED && attempts(work.workItemId()).stream().noneMatch(JdbcSchedulerStoreSupport::hasAuthorization), "仍存在活动执行授权");
+                requireState(work.state() != JobWorkItemState.CLAIMED && attempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "仍存在活动执行授权");
                 JobWorkItem result = saveWork(work, work.state(), null, false, work.availableAt());
                 facts.insertReceipt("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
                 return result;
@@ -952,37 +958,39 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
     }
 
     @Override
+    public void reconcileRun(JobRun run, int pageSize, BooleanSupplier stopping) {
+        requireState(pageSize > 0, "恢复分页必须为正数");
+        String after = null;
+        while (!stopping.getAsBoolean()) {
+            var candidates = recovery.candidates(run, cursor(after), pageSize);
+            for (var candidate : candidates) {
+                if (stopping.getAsBoolean()) {
+                    return;
+                }
+                if (candidate.attemptId() == null) {
+                    stopWorkItem(candidate.workId());
+                } else {
+                    expireAttempt(candidate.attemptId(), required(candidate.workerId()));
+                }
+                after = candidate.workId();
+            }
+            if (candidates.size() < pageSize) {
+                break;
+            }
+        }
+        if (!stopping.getAsBoolean()) {
+            recovery.tryClose(run.runId(), run.version());
+        }
+    }
+
+    @Override
+    public void closeReportedRun(String attemptId) {
+        recovery.closeReportedRun(attemptId);
+    }
+
+    @Override
     public boolean closeRun(String runId, long expectedVersion) {
-        return atomic(() -> {
-            lockRun(runId);
-            JobRun run = required(findRun(runId));
-            if (run.state() != JobRunState.OPEN) {
-                return true;
-            }
-            if (run.version() != expectedVersion) {
-                return false;
-            }
-            // 中间回报只需找到一个未结束的工作，无需还原整轮分片快照。
-            boolean pending = facts.jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM t_tianshu_work WHERE run_id=? "
-                    + "AND state IN ('READY','CLAIMED','BLOCKED'))", Boolean.class, identity(runId));
-            if (pending) {
-                return false;
-            }
-            // 授权可能尚未回收，不能仅依据工作指针或租约时刻判断。
-            boolean authorized = facts.jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM t_tianshu_work w "
-                    + "JOIN t_tianshu_attempt a ON a.work_id=w.work_id WHERE w.run_id=? AND a.state IN ('ACTIVE','GRANTED'))",
-                    Boolean.class, identity(runId));
-            if (authorized) {
-                return false;
-            }
-            List<JobWorkItemState> states = works(runId).stream().map(JobWorkItem::state).toList();
-            JobRunState result = JobRunState.aggregate(states, true);
-            if (result == JobRunState.OPEN) {
-                return false;
-            }
-            saveRun(run, result, run.cancelRequestedAt());
-            return true;
-        });
+        return recovery.closeRun(runId, expectedVersion);
     }
 
     @Override
@@ -1229,21 +1237,9 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
         return result;
     }
 
-    private JobRun saveRun(JobRun run, JobRunState state, @Nullable Instant cancelRequestedAt) {
-        JobRun result = new JobRun(run.runId(), run.jobKey(), run.definitionVersion(), run.handlerKey(), run.parameters(), run.executionPolicy(),
-                run.triggerId(), run.scheduledAt(), run.acceptedAt(), state, cancelRequestedAt, run.version() + 1, run.sharding(), run.handlerCapability(),
-                run.schedule(), run.trigger(), run.sourceRunId());
-        facts.saveRun(result);
-        return result;
-    }
-
     private void endAttempt(ExecutionAttempt attempt, ExecutionAttemptState state, @Nullable String detail, Instant recordedAt) {
         facts.saveAttempt(new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                 state, attempt.claimedAt(), attempt.leaseExpiresAt(), attempt.deadlineAt(), recordedAt, detail, attempt.startRequestId()));
-    }
-
-    private List<JobWorkItem> works(String runId) {
-        return facts.jdbc.query("SELECT " + JdbcFacts.WORK_COLUMNS + " FROM t_tianshu_work WHERE run_id=? ORDER BY work_id", facts.workRow, identity(runId));
     }
 
     private List<ExecutionAttempt> attempts(String workItemId) {
@@ -1361,13 +1357,6 @@ abstract class JdbcSchedulerStoreSupport implements SchedulerStore, AutoCloseabl
             return left;
         }
         return right;
-    }
-
-    private static <T> T required(@Nullable T value) {
-        if (value == null) {
-            throw new SchedulerException(SchedulerError.NOT_FOUND, "指定对象不存在");
-        }
-        return value;
     }
 
     private static void requireState(boolean condition, String message) {
