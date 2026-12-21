@@ -14,11 +14,13 @@ import com.wind.tianshu.model.JobRun;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.model.WorkerObservation;
+import com.wind.tianshu.spi.model.AttemptOwner;
 import com.wind.tianshu.support.ScheduleTransitions.Fire;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import tools.jackson.core.JacksonException;
 import tools.jackson.core.json.JsonWriteFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -58,7 +60,7 @@ final class JdbcFacts {
     };
 
     final RowMapper<ExecutionAttempt> attemptRow = (rs, row) -> {
-        ExecutionAttempt frozen = read(rs.getString("snapshot"), ExecutionAttempt.class);
+        ExecutionAttempt frozen = readAttempt(rs.getString("snapshot"));
         return new ExecutionAttempt(frozen.attemptId(), frozen.workItemId(), frozen.attemptNumber(), frozen.workerId(),
                 ExecutionAttemptState.valueOf(rs.getString("state")), frozen.claimedAt(),
                 Instant.ofEpochSecond(rs.getLong("lease_second"), rs.getInt("lease_nano")),
@@ -223,6 +225,34 @@ final class JdbcFacts {
 
     @Nullable ExecutionAttempt attempt(String id) {
         return one(jdbc.query("SELECT " + ATTEMPT_COLUMNS + " FROM t_tianshu_attempt WHERE attempt_id=?", attemptRow, identity(id)));
+    }
+
+    private ExecutionAttempt readAttempt(String snapshot) {
+        try {
+            ExecutionAttempt attempt = mapper.readValue(snapshot, ExecutionAttempt.class);
+            if (attempt == null || attempt.claimedAt() == null) {
+                throw new SchedulerException(SchedulerError.UNAVAILABLE, "缺少执行尝试或原领取时间");
+            }
+            return attempt;
+        } catch (JacksonException failure) {
+            throw new SchedulerException(SchedulerError.UNAVAILABLE, "执行尝试快照无法读取", failure);
+        }
+    }
+
+    /** 领取时间仅保存在尝试快照中。归属沿原外键读取，不依赖当前尝试指针或工作、运行的业务快照。 */
+    @Nullable AttemptOwner attemptOwner(String attemptId) {
+        return one(jdbc.query("SELECT a.snapshot,a.work_id,a.worker_id,w.run_id,r.application,r.job_name "
+                + "FROM t_tianshu_attempt a JOIN t_tianshu_work w ON w.work_id=a.work_id "
+                + "JOIN t_tianshu_run r ON r.run_id=w.run_id WHERE a.attempt_id=?", (rs, row) -> {
+            ExecutionAttempt attempt = readAttempt(rs.getString("snapshot"));
+            String workId = text(rs.getBytes("work_id"));
+            String workerId = text(rs.getBytes("worker_id"));
+            if (!attemptId.equals(attempt.attemptId()) || !workId.equals(attempt.workItemId()) || !workerId.equals(attempt.workerId())) {
+                throw new SchedulerException(SchedulerError.STATE_CONFLICT, "尝试快照与执行归属不一致");
+            }
+            JobKey key = new JobKey(text(rs.getBytes("application")), text(rs.getBytes("job_name")));
+            return new AttemptOwner(key, text(rs.getBytes("run_id")), workId, attemptId, workerId, attempt.claimedAt());
+        }, identity(attemptId)));
     }
 
     void insertAttempt(ExecutionAttempt value) {

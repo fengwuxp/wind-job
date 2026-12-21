@@ -120,6 +120,28 @@ class AttemptLogArchiveTests {
         }
     }
 
+    /** 存储不可用时，首次查询不能伪造空日志。重开的归档仍可用原归属读取和重放。 */
+    @Test
+    void testPersistedOwnershipSurvivesStoreShutdown() {
+        EmbeddedSchedulerStore store = createStore();
+        String attempt;
+        AdjustableClock clock;
+        try (store) {
+            attempt = createAttempt(store);
+            clock = clock(store, attempt);
+            try (AttemptLogArchive archive = archive(store, clock, 32768)) {
+                assertEquals(Outcome.ACCEPTED, archive.append("billing", OWNER, attempt, 1, batch(0, true)));
+            }
+        }
+        try (AttemptLogArchive archive = archive(store, clock, 32768)) {
+            assertError(SchedulerError.UNAVAILABLE, () -> archive.query("billing", "unseen", 0, 10));
+            assertEquals("ENDED", archive.query("billing", attempt, 0, 10).path("state").stringValue());
+            assertEquals(Outcome.ACCEPTED, archive.append("billing", OWNER, attempt, 1, batch(0, true)));
+            assertError(SchedulerError.ACCESS_DENIED, () -> archive.query("other", attempt, 0, 10));
+            assertError(SchedulerError.ACCESS_DENIED, () -> archive.append("billing", "other", attempt, 1, batch(0, true)));
+        }
+    }
+
     /** 正文预算耗尽仍留有记录 LIMIT 与最终 END 的空间；被拒正文不能计作已接受。 */
     @Test
     void testLimitPreservesEndAndKnownGap() {

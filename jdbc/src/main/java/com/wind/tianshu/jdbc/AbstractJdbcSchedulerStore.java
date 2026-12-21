@@ -42,10 +42,12 @@ import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.query.JobRunQuery;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
+import com.wind.tianshu.spi.AttemptOwnerLookup;
 import com.wind.tianshu.spi.JobRunRecovery;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
+import com.wind.tianshu.spi.model.AttemptOwner;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ExecutionAssignment;
 import com.wind.tianshu.spi.model.JobWorkInput;
@@ -82,7 +84,7 @@ import static com.wind.tianshu.jdbc.JdbcFacts.required;
  * @since 2026-11-10
  */
 @NullMarked
-abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecovery, AutoCloseable {
+abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecovery, AttemptOwnerLookup, AutoCloseable {
 
     private static final int CLAIM_PAGE_SIZE = 128;
 
@@ -1011,6 +1013,11 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     @Override
     public @Nullable ExecutionAttempt findAttempt(String attemptId) {
         return atomic(() -> facts.attempt(attemptId));
+    }
+
+    @Override
+    public @Nullable AttemptOwner findAttemptOwner(String attemptId) {
+        return atomic(() -> facts.attemptOwner(attemptId));
     }
 
     @Override

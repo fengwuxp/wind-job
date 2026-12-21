@@ -524,7 +524,7 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 
 | Worker 声明能力、管理端观察实例 | declareHandler、reportWorkerStatus、queryWorkers | 3 |
 | Server 授权、回收和收尾 | claimShards、startAttempt、releaseNotStarted、renew、reportAttempt、expireAttempt(两参)、stopWorkItem(单参)、closeRun | 8 |
 | 管理端取消、核实与查询处置记录 | requestCancellation(请求)、queryRunCancellations、resolveWorkItem、queryWorkItemResolutions | 4 |
-| 扫描、管理查询及日志归属核对 | findRun、findWorkItem、findAttempt、queryOpenRuns、queryRuns、queryRecentRuns、queryWorkItems、queryAttempts | 8 |
+| 扫描、管理查询及旧 Store 的日志归属核对 | findRun、findWorkItem、findAttempt、queryOpenRuns、queryRuns、queryRecentRuns、queryWorkItems、queryAttempts | 8 |
 
 其余 9 个签名各有不同的保留原因。
 
@@ -552,6 +552,12 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描；readiness 
 `WindJobServer.report` 先通过 `reportAttempt` 提交尝试结果、工作后继和回执。提交失败或结果不明时仍向调用方报错。提交确认后同步发起独立收尾事务。仅此阶段的 `UNAVAILABLE` 会记录告警并返回回报成功，其他错误仍向外传播。此时运行可能保持 OPEN，继续阻止下一轮准入。存储恢复后可由任一 Server 的恢复扫描或相同回报重放补齐，无需再次调用 Handler。直接调用 `SchedulerStore.reportAttempt` 仍只负责第一阶段。
 
 现有自定义 Store、测试模拟和只暴露 `SchedulerStore` 的代理由 Server 包内的 `StoreJobRunRecovery` 适配，保留全工作分页及逐级查询，并在回收前核对尝试与工作归属。待这些消费者都能提供等价恢复能力且完成兼容验证后，再评估移除适配。未改变数据库格式、HTTP 消息或 Worker 接入。
+
+#### 查询与实例观察的职责
+
+`SchedulerStore` 的 17 个 find/query 方法中，14 个与 `WindJobScheduler` 的管理查询同签名。另三个是计划扫描的 `queryDueJobs`、恢复扫描的 `queryOpenRuns` 和读取单次尝试的 `findAttempt`。管理 HTTP 同时承接查询、配置变更、触发与人工处置，继续消费 `WindJobScheduler`。单独提取这 14 个方法不会减少存储提供者的实现义务。任务历史的标识升序游标与近期运行的时间倒序游标也不能互换。
+
+Worker 通过 `SchedulerClient.reportWorkerStatus` 声明状态，管理端按应用调用 `queryWorkers`。存储仍负责按实例核对序号、相同请求重放、阶段推进与接收时间。观察信息不授予执行权。日志只需要原尝试的固定归属，使用独立只读查询，见第 7.4 节。
 
 #### 带版本和后继断言的旧入口
 
@@ -1120,6 +1126,10 @@ EmbeddedSustainedTests新增一个默认JUnit行为用例：同一正式文件St
 
 **交付、恢复与查询。** 每个来源保留稳定 Attempt/原 Worker 身份和单调事件序号；批次丢响应后使用原身份与内容重放，接收方不能重复追加或把不同内容视作同批成功。校验持久 Attempt 的应用及原执行归属，不要求租约仍有效：迟到日志是历史证据，不授予新执行权。日志确认仅证明该批归档接受，不证明任务成功；Run 终态与业务结果回报也不证明日志已经传完。
 
+**首次确定归属。** `AttemptLogArchive` 保留原构造器，内部只持有 [AttemptOwnerLookup](../core/src/main/java/com/wind/tianshu/spi/AttemptOwnerLookup.java)。按尝试标识获取任务、运行、工作、尝试、原执行实例和领取时间，归档不需要读取业务输入或执行结果。内嵌和共享 JDBC 沿 Attempt → 工作 → 运行的原外键联查，通过尝试快照取得 `claimedAt` 并与关系列核对尝试、工作和 Worker 身份。仅提供 `SchedulerStore` 的代理和自定义实现由 `StoreAttemptOwnerLookup` 逐级查询、核对返回标识，待这些消费者都支持直接查询后再评估移除。
+
+找不到归属返回 NOT_FOUND，应用或原执行实例不符返回 ACCESS_DENIED，持久身份矛盾返回 STATE_CONFLICT，存储不可用或 JDBC 尝试快照无法解析返回 UNAVAILABLE。只有归属已知而覆盖情况未知时才可返回 UNKNOWN。归档头发布前和重开时使用相同的身份校验。已持久化的流按原头读取和重放，仍核对应用及写入者。首次关联失败不会写入错误的归档头，也不会改变调度事实。
+
 首版采用有界内存队列和限时重试；接收成功的归档可在 Server 重启后查询，Worker 崩溃会丢失未确认尾部，不能声称跨重启补发。若后续需要此承诺，必须增加有界持久缓冲并验证旧身份/原序号恢复，不能只延长重试。归档器需说明同步确认、批次部分写入、重放去重与崩溃尾部如何处理；实验未验证前不称持久确认已完成。应用隔离与不可变父子归属照常校验，声明身份仍不构成认证。
 
 首个查询以 Attempt 为稳定流，返回正文和续读游标；Run/分片视图先选择 Attempt，不要求跨来源实时合流或全局时间顺序。不得允许调用方提供服务器文件路径。纯文本渲染，不执行日志内 HTML。未启用、尚无已采集事件、仍在传输、已知丢弃/截断、已过期、不可用和尾部完整性未知须可区分；未收到采集启用或结束的可靠证据时返回覆盖未知，不能从无事件推断未启用或完整。缺少事件、未收到结束信息时不能假装“无日志且已完整”。崩溃前未报出的尾部损失可能无法计数，不补造零丢失或精确数量。
@@ -1138,7 +1148,7 @@ EmbeddedSustainedTests新增一个默认JUnit行为用例：同一正式文件St
 
 **最小代码边界。** 在server.logging内提供只承接append/query/close的内部归档接口，HTTP处理器依赖该能力。文件实现与JDBC实现都留在server.logging：server已依赖jdbc，不能让jdbc反向引用server接口，也不为此拆新模块或向core加入日志平台SPI。沿用现有JSON协议形状与Outcome，保留AttemptLogArchive公共构造器／方法及HTTP旧构造重载；必要的协议规范化、序号规则和页面构造在两实现之间复用，文件同步与SQL事务各自封装。对外兼容通过现有文件用例和同一组归档行为用例验证，不以接口编译代替行为等价。
 
-首次日志流经SchedulerStore读取Attempt、分片及Run，核对应用和原执行者，冻结不可变归属及claimedAt；日志事务不取得Job锁，不修改调度事实，不直接绕过SchedulerStore读调度表。迟到日志不要求有效租约，不能借日志上传取得执行权。已有日志流可依据持久归属查询；首次归属核对不可用时明确失败，不能伪造不存在或完整空日志。
+首次建立日志流沿用第 7.4 节的归属查询，核对应用和原执行者，冻结不可变归属及 claimedAt。日志事务不取得 Job 锁，不修改调度事实，不直接读取调度表。迟到日志不要求有效租约，不能借日志上传取得执行权。已有日志流可依据持久归属查询。首次归属核对不可用时明确失败，不能伪造不存在或完整空日志。
 
 | 数据对象 | 最小职责与不变量 |
 | --- | --- |

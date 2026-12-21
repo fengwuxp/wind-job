@@ -2,10 +2,9 @@ package com.wind.tianshu.server.logging;
 
 import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.exception.SchedulerException;
-import com.wind.tianshu.model.ExecutionAttempt;
-import com.wind.tianshu.model.JobRun;
-import com.wind.tianshu.model.JobWorkItem;
+import com.wind.tianshu.spi.AttemptOwnerLookup;
 import com.wind.tianshu.spi.SchedulerStore;
+import com.wind.tianshu.spi.model.AttemptOwner;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
@@ -66,7 +65,7 @@ public final class AttemptLogArchive implements AutoCloseable {
 
     private final long maxTotalBytes;
 
-    private final SchedulerStore store;
+    private final AttemptOwnerLookup owners;
 
     private final Clock clock;
 
@@ -98,7 +97,7 @@ public final class AttemptLogArchive implements AutoCloseable {
         ACCEPTED, LIMITED, EXPIRED
     }
 
-    /** 创建或恢复独占归档目录；全部预算显式传入，不借此修改调度事实。 */
+    /** 创建或恢复独占归档目录。只借用存储的原始归属查询，存储的生命周期由宿主管理。 */
     public AttemptLogArchive(Path directory, Duration retention, long maxAttemptBytes, long maxTotalBytes,
                              SchedulerStore store, Clock clock, JsonMapper mapper) {
         if (retention.isZero() || retention.isNegative() || maxAttemptBytes < 2048 || maxTotalBytes < ROOT_BYTES
@@ -109,7 +108,7 @@ public final class AttemptLogArchive implements AutoCloseable {
         this.retention = retention;
         this.maxAttemptBytes = maxAttemptBytes;
         this.maxTotalBytes = maxTotalBytes;
-        this.store = store;
+        this.owners = store instanceof AttemptOwnerLookup lookup ? lookup : new StoreAttemptOwnerLookup(store);
         this.clock = clock;
         this.mapper = mapper;
         try {
@@ -346,8 +345,8 @@ public final class AttemptLogArchive implements AutoCloseable {
     private Stream restoreStream(Path path) throws IOException {
         JsonNode header = readRecord(path.resolve("header.json"));
         fields(header, "application", "jobName", "runId", "workItemId", "attemptId", "workerId", "claimedAt", "expiresAt");
-        for (String name : List.of("application", "jobName", "runId", "workItemId", "attemptId", "workerId")) {
-            identity(header.path(name).stringValue());
+        if (!validHeaderIdentity(header)) {
+            throw new IOException("归档身份损坏");
         }
         Instant claimed = Instant.parse(header.path("claimedAt").stringValue());
         if (!claimed.plus(retention).equals(Instant.parse(header.path("expiresAt").stringValue()))
@@ -408,8 +407,9 @@ public final class AttemptLogArchive implements AutoCloseable {
     }
 
     private Stream resolve(String application, String attemptId) {
-        identity(application);
-        identity(attemptId);
+        if (!validIdentity(application) || !validIdentity(attemptId)) {
+            throw new IllegalArgumentException("日志身份不合法");
+        }
         Stream stream = streams.get(attemptId);
         if (stream != null) {
             if (!stream.header.path("application").stringValue().equals(application)) {
@@ -417,22 +417,23 @@ public final class AttemptLogArchive implements AutoCloseable {
             }
             return stream;
         }
-        ExecutionAttempt attempt = store.findAttempt(attemptId);
-        if (attempt == null) {
-            throw new SchedulerException(SchedulerError.NOT_FOUND, "执行尝试不存在");
-        }
-        JobWorkItem work = store.findWorkItem(attempt.workItemId());
-        JobRun run = work == null ? null : store.findRun(work.runId());
-        if (run == null) {
+        AttemptOwner owner = owners.findAttemptOwner(attemptId);
+        if (owner == null) {
             throw new SchedulerException(SchedulerError.NOT_FOUND, "执行归属不存在");
         }
-        if (!application.equals(run.jobKey().application())) {
+        if (!attemptId.equals(owner.attemptId())) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "执行归属与尝试标识不一致");
+        }
+        if (!application.equals(owner.jobKey().application())) {
             throw new SchedulerException(SchedulerError.ACCESS_DENIED, "日志应用范围不匹配");
         }
-        ObjectNode header = mapper.createObjectNode().put("application", application).put("jobName", run.jobKey().name())
-                .put("runId", run.runId()).put("workItemId", work.workItemId()).put("attemptId", attemptId)
-                .put("workerId", attempt.workerId()).put("claimedAt", attempt.claimedAt().toString())
-                .put("expiresAt", attempt.claimedAt().plus(retention).toString());
+        ObjectNode header = mapper.createObjectNode().put("application", application).put("jobName", owner.jobKey().name())
+                .put("runId", owner.runId()).put("workItemId", owner.workItemId()).put("attemptId", attemptId)
+                .put("workerId", owner.workerId()).put("claimedAt", owner.claimedAt().toString())
+                .put("expiresAt", owner.claimedAt().plus(retention).toString());
+        if (!validHeaderIdentity(header)) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "原执行归属无法用于日志归档");
+        }
         return new Stream(directory.resolve(digest(attemptId.getBytes(StandardCharsets.UTF_8))), header);
     }
 
@@ -709,10 +710,18 @@ public final class AttemptLogArchive implements AutoCloseable {
         return result;
     }
 
-    private static void identity(String value) {
-        if (value.isBlank() || value.length() > 512) {
-            throw new IllegalArgumentException("日志身份不合法");
+    private static boolean validHeaderIdentity(JsonNode header) {
+        for (String name : List.of("application", "jobName", "runId", "workItemId", "attemptId", "workerId")) {
+            JsonNode value = header.path(name);
+            if (!value.isString() || !validIdentity(value.stringValue())) {
+                return false;
+            }
         }
+        return true;
+    }
+
+    private static boolean validIdentity(String value) {
+        return !value.isBlank() && value.length() <= 512;
     }
 
     private void ensureAvailable() {

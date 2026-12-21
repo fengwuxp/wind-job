@@ -430,6 +430,8 @@ Server 直接以 `WindJobHttpHandler(scheduler)` 挂载到 HTTP 宿主，缺省�
 
 恢复优化没有给 `SchedulerStore` 新增必实现方法。内嵌和共享 JDBC 均实现可选的 [JobRunRecovery](core/src/main/java/com/wind/tianshu/spi/JobRunRecovery.java)。仅暴露 `SchedulerStore` 的代理或自定义实现仍按页遍历运行内全部工作，不能获得 JDBC 的候选过滤优化。
 
+启用文件日志归档时，首次写入或查询尚未归档的尝试需要读取原执行归属。JDBC 通过可选的 [AttemptOwnerLookup](core/src/main/java/com/wind/tianshu/spi/AttemptOwnerLookup.java) 一次查回。原有 Store 或代理可继续提供 `findAttempt`、`findWorkItem`、`findRun`。这三项须支持历史尝试，不能只认当前授权。已有归档重开后沿用归档头中的应用、原 Worker 和保留期限。共享 JDBC 具备归属查询能力，shared 部署仍未提供跨节点日志归档。
+
 存储适配和调度驱动使用 `reportAttempt(request)`、`expireAttempt(attemptId, workerId)`、`stopWorkItem(workItemId)`。带版本和 nextState 的三个旧写入口已标为 Deprecated。首次推进且版本和执行条件满足时，缺失或错误的后继断言都会返回 STATE_CONFLICT。相同的已受理回报优先重放。见[核心设计第 6.1 节](docs/core顶层设计.md#61-规则只有一个实现责任)。
 
 旧 `/worker/v1/` 路径不再提供，v2 拒绝旧版本消息；旧认证实现及认证 Store 方法已移除，但没有自动删除旧身份、运行或回执数据。仓库内调用方已迁移，外部旧 Client 需在排空或核实在途运行后协调升级，不自动混用两种接入语义。

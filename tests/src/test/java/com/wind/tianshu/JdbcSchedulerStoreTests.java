@@ -13,6 +13,7 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.jdbc.JdbcSchedulerStore;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
+import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobSpec;
@@ -21,13 +22,17 @@ import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.model.request.UpdateJobRequest;
 import com.wind.tianshu.server.WindJobServer;
+import com.wind.tianshu.server.logging.AttemptLogArchive;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
+import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -44,6 +49,7 @@ import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -71,6 +77,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
 
 /**
  * 共享 JDBC 的正式提供者行为；独立 Store 和连接访问同一 H2，数据库实际承担事务、行锁和唯一约束。
@@ -274,6 +282,84 @@ class JdbcSchedulerStoreTests {
             assertTrue(second.closeRun(run.runId(), second.findRun(run.runId()).version()));
             assertEquals(JobRunState.SUCCEEDED, first.findRun(run.runId()).state());
             assertEquals(2, database.count("t_tianshu_attempt"));
+        }
+    }
+
+    /** 首次归档必须拒绝与持久身份错配的尝试快照，修复后仍能从原批次开始写入。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"attemptId", "workItemId", "workerId"})
+    void testArchiveRejectsMismatchedAttemptSnapshot(String field, @TempDir Path directory) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source());
+             AttemptLogArchive archive = archive(directory, store)) {
+            JobContext context = claimLogAttempt(store);
+            String attemptId = context.attemptId();
+            String original = database.jdbc.queryForObject("SELECT snapshot FROM t_tianshu_attempt", String.class);
+            ObjectNode snapshot = (ObjectNode) MAPPER.readTree(original);
+            snapshot.put(field, "other");
+            assertEquals(1, database.jdbc.update("UPDATE t_tianshu_attempt SET snapshot=?", MAPPER.writeValueAsString(snapshot)));
+            ObjectNode body = MAPPER.createObjectNode().put("lastSequence", 0).put("finished", true);
+            body.putArray("events");
+            assertError(SchedulerError.STATE_CONFLICT, () -> archive.append(KEY.application(), "node", attemptId, 1, body));
+
+            assertEquals(1, database.jdbc.update("UPDATE t_tianshu_attempt SET snapshot=?", original));
+            assertEquals("UNKNOWN", archive.query(KEY.application(), attemptId, 0, 10).path("state").stringValue());
+            assertEquals(AttemptLogArchive.Outcome.ACCEPTED, archive.append(KEY.application(), "node", attemptId, 1, body));
+            var page = archive.query(KEY.application(), attemptId, 0, 10);
+            assertEquals(context.runId(), page.path("runId").stringValue());
+            assertEquals(context.shardRunId(), page.path("workItemId").stringValue());
+        }
+    }
+
+    /** 只暴露旧 Store 的代理也不能拼接错属历史，缺失与身份冲突须能区分。 */
+    @ParameterizedTest
+    @CsvSource({"attempt,attemptId", "work,workItemId", "run,runId"})
+    void testLegacyArchiveRejectsInconsistentIdentity(String table, String field, @TempDir Path directory) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source());
+             AttemptLogArchive archive = archive(directory, mock(SchedulerStore.class, delegatesTo(store)))) {
+            String attemptId = claimLogAttempt(store).attemptId();
+            assertError(SchedulerError.NOT_FOUND, () -> archive.query(KEY.application(), "missing", 0, 10));
+            assertError(SchedulerError.ACCESS_DENIED, () -> archive.query("other", attemptId, 0, 10));
+            String original = database.jdbc.queryForObject("SELECT snapshot FROM t_tianshu_" + table, String.class);
+            ObjectNode snapshot = (ObjectNode) MAPPER.readTree(original);
+            snapshot.put(field, "other");
+            assertEquals(1, database.jdbc.update("UPDATE t_tianshu_" + table + " SET snapshot=?", MAPPER.writeValueAsString(snapshot)));
+            assertError(SchedulerError.STATE_CONFLICT, () -> archive.query(KEY.application(), attemptId, 0, 10));
+        }
+    }
+
+    /** 归属快照不能形成可恢复的日志头时必须拒绝写入，修复后重开仍能核对首批。 */
+    @Test
+    void testArchiveRejectsUnrecoverableHeader(@TempDir Path directory) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source())) {
+            String attemptId = claimLogAttempt(store).attemptId();
+            String original = database.jdbc.queryForObject("SELECT snapshot FROM t_tianshu_run", String.class);
+            ObjectNode snapshot = (ObjectNode) MAPPER.readTree(original);
+            ((ObjectNode) snapshot.required("jobKey")).put("name", " ");
+            SchedulerStore legacy = mock(SchedulerStore.class, delegatesTo(store));
+            try (AttemptLogArchive archive = archive(directory, legacy)) {
+                assertEquals(1, database.jdbc.update("UPDATE t_tianshu_run SET snapshot=?", MAPPER.writeValueAsString(snapshot)));
+                ObjectNode body = MAPPER.createObjectNode().put("lastSequence", 0).put("finished", true);
+                body.putArray("events");
+                assertError(SchedulerError.STATE_CONFLICT, () -> archive.append(KEY.application(), "node", attemptId, 1, body));
+                assertEquals(1, database.jdbc.update("UPDATE t_tianshu_run SET snapshot=?", original));
+                assertEquals(AttemptLogArchive.Outcome.ACCEPTED, archive.append(KEY.application(), "node", attemptId, 1, body));
+            }
+            try (AttemptLogArchive reopened = archive(directory, legacy)) {
+                assertEquals(KEY.name(), reopened.query(KEY.application(), attemptId, 0, 10).path("jobName").stringValue());
+            }
+        }
+    }
+
+    /** 存储中的尝试快照无法读取时应明确不可用，不能把持久数据损坏归因于日志请求。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"{", "null"})
+    void testArchiveReportsUnreadableAttempt(String corrupted, @TempDir Path directory) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA); JdbcSchedulerStore store = open(database.source());
+             AttemptLogArchive archive = archive(directory, store)) {
+            String attemptId = claimLogAttempt(store).attemptId();
+            assertEquals(1, database.jdbc.update("UPDATE t_tianshu_attempt SET snapshot=?", corrupted));
+            assertError(SchedulerError.UNAVAILABLE, () -> archive.query(KEY.application(), attemptId, 0, 10));
+            assertError(SchedulerError.UNAVAILABLE, () -> store.findAttempt(attemptId));
         }
     }
 
@@ -1163,6 +1249,16 @@ class JdbcSchedulerStoreTests {
                 assertEquals(1, second.queryWorkItems(acceptedId.get(), null, 10).size());
             }
         }
+    }
+
+    private static JobContext claimLogAttempt(JdbcSchedulerStore store) {
+        create(store, KEY, 1);
+        store.acceptShardRun(KEY, 1, "logs", Instant.EPOCH, null);
+        return store.claimShards(claim(KEY.application(), "node", "reserve", 1), LEASE).getFirst().context();
+    }
+
+    private static AttemptLogArchive archive(Path directory, SchedulerStore store) {
+        return new AttemptLogArchive(directory, Duration.ofHours(1), 32768, 262144, store, Clock.systemUTC(), MAPPER);
     }
 
     private static JobDefinition create(JdbcSchedulerStore store, JobKey key, int shards) {
