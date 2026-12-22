@@ -17,6 +17,8 @@ import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.ClaimWorkRequest;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.lang.reflect.InvocationTargetException;
@@ -30,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -155,6 +158,67 @@ class WindJobServerRecoveryTests extends AbstractJdbcTests {
         } finally {
             stop(server);
         }
+    }
+
+    /** 回报已提交，收尾查询任一级错属都不能关闭另一运行。原请求经正常节点重放只补关自己的运行。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"attempt", "work", "run"})
+    void testReportReplayClosesOnlyOriginalRunAfterMismatchedLookup(String mismatch) {
+        var writer = new WindJobServer(store, clock, LEASE);
+        var original = createRun(writer, "first");
+        var other = createRun(writer, "second");
+        var first = writer.claimShards(new ClaimWorkRequest("billing", "worker", "first", testHandler("first"), 1)).getFirst().context();
+        var second = writer.claimShards(new ClaimWorkRequest("billing", "worker", "second", testHandler("second"), 1)).getFirst().context();
+        store.reportAttempt(new ReportExecutionRequest(second.attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null));
+        SchedulerStore mismatched = mock(SchedulerStore.class, delegatesTo(store));
+        switch (mismatch) {
+            case "attempt" -> doAnswer(call -> store.findAttempt(second.attemptId())).when(mismatched).findAttempt(first.attemptId());
+            case "work" -> doAnswer(call -> store.findWorkItem(second.shardRunId())).when(mismatched).findWorkItem(first.shardRunId());
+            case "run" -> doAnswer(call -> store.findRun(other.runId())).when(mismatched).findRun(original.runId());
+            default -> throw new IllegalArgumentException(mismatch);
+        }
+        var server = new WindJobServer(mismatched, clock, LEASE);
+        var report = new ReportExecutionRequest(first.attemptId(), "worker", ExecutionOutcome.SUCCEEDED, null);
+        assertAll(
+                () -> assertEquals(SchedulerError.STATE_CONFLICT, assertThrows(SchedulerException.class, () -> server.report(report)).getError()),
+                () -> assertEquals(ExecutionAttemptState.SUCCEEDED, peer.findAttempt(first.attemptId()).state()),
+                () -> assertEquals(JobWorkItemState.SUCCEEDED, peer.findWorkItem(first.shardRunId()).state()),
+                () -> assertEquals(JobRunState.OPEN, peer.findRun(original.runId()).state()),
+                () -> assertEquals(JobRunState.OPEN, peer.findRun(other.runId()).state()));
+
+        writer.report(report);
+        assertEquals(JobRunState.SUCCEEDED, peer.findRun(original.runId()).state());
+        assertEquals(JobRunState.OPEN, peer.findRun(other.runId()).state());
+        assertEquals(1, peer.queryAttempts(first.shardRunId(), 0, 10).size());
+    }
+
+    /** 工作页误返另一运行的分片时，不能提前停止或回收该分片；正常扫描到其所属运行后仍能收尾。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRecoveryDoesNotProcessWorkFromAnotherRun(boolean claimed) {
+        var writer = new WindJobServer(store, clock, LEASE);
+        var ordered = List.of(createRun(writer, "one"), createRun(writer, "two")).stream()
+                .sorted(Comparator.comparing(JobRun::runId)).toList();
+        var first = ordered.getFirst();
+        var other = ordered.getLast();
+        if (claimed) {
+            writer.claimShards(new ClaimWorkRequest("billing", "worker", "claim", testHandler(other.handlerKey()), 1));
+            clock.advance(LEASE);
+        } else {
+            writer.cancelRun(other.runId());
+        }
+        var untouched = store.queryWorkItems(other.runId(), null, 1).getFirst();
+        assertEquals(claimed ? JobWorkItemState.CLAIMED : JobWorkItemState.READY, untouched.state());
+        SchedulerStore mismatched = mock(SchedulerStore.class, delegatesTo(store));
+        doAnswer(call -> store.queryWorkItems(other.runId(), null, 1)).when(mismatched).queryWorkItems(first.runId(), null, 1);
+        var server = new WindJobServer(mismatched, clock, LEASE);
+        assertEquals(first.runId(), server.reconcileOpenRuns(null, 1));
+        assertEquals(untouched, peer.findWorkItem(untouched.workItemId()));
+        if (claimed) {
+            assertEquals(ExecutionAttemptState.ACTIVE, peer.findAttempt(untouched.currentAttemptId()).state());
+        }
+        writer.reconcileOpenRuns(first.runId(), 1);
+        assertEquals(claimed ? JobRunState.UNKNOWN : JobRunState.CANCELLED, peer.findRun(other.runId()).state());
     }
 
     /** 旧存储中工作指针错属时，扫描坏运行不能越过本页去回收另一运行的授权。 */
