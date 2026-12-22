@@ -73,13 +73,13 @@ function Status({ value }: { value: string }) {
 function Grid({ headers, children }: { headers: string[]; children: ReactNode }) {
   return <div className="table-wrap"><table><thead><tr>{headers.map(label => <th key={label} scope="col">{label}</th>)}</tr></thead><tbody>{children}</tbody></table></div>;
 }
-function Facts({ entries }: { entries: [string, ReactNode, boolean?][] }) {
-  return <dl className="facts">{entries.map(([label, value, wide]) => <div key={label} className={wide ? 'wide' : undefined}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
+function DetailList({ entries }: { entries: [string, ReactNode, boolean?][] }) {
+  return <dl className="detail-list">{entries.map(([label, value, wide]) => <div key={label} className={wide ? 'wide' : undefined}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
 }
-function ConfigFacts({ job }: { job: Job }) {
+function JobConfigurationDetails({ job }: { job: Job }) {
   const policy = job.executionPolicy;
   const recovery = { NONE: '不自动恢复', AFTER_FAILURE: '已确认失败后', INCLUDING_UNCONFIRMED: '含未确认执行' };
-  return <Facts entries={[
+  return <DetailList entries={[
     ['处理器', job.handlerKey], ['配置版本', number(job.version)], ['逻辑分片', job.sharding?.count ?? '旧协议工作'],
     ['计划', job.schedule?.cron ?? '仅手动触发'], ['计划时区', text(job.schedule?.zoneId)], ['漏触发', job.schedule ? (job.schedule.misfirePolicy === 'SKIP' ? '跳过' : '合并补跑一次') : '—'],
     ['恢复范围', recovery[policy.recoveryMode] ?? policy.recoveryMode], ['尝试预算', policy.maxAttempts], ['尝试期限', policy.attemptTimeout],
@@ -472,7 +472,7 @@ export default function App() {
         <Tabs className="detail-tabs" activeKey={view.tab} destroyOnHidden
           ref={tabs => { tabs?.nativeElement?.querySelector('[role="tablist"]')?.setAttribute('aria-label', '任务详情'); }}
           items={[
-            { key: 'overview', label: <span data-tab="overview">任务配置</span>, children: <div className="detail-body"><ConfigFacts job={job} /><div className="subsection actions"><Button data-action="edit" disabled={blocked} onClick={() => openEditor('edit')}>编辑配置</Button>{job.state !== 'RETIRED' ? <Button data-action="retire" danger disabled={blocked} onClick={() => openEditor('state', 'RETIRED')}>退役任务</Button> : <p className="muted">任务已退役，历史保留，不能恢复。</p>}</div></div> },
+            { key: 'overview', label: <span data-tab="overview">任务配置</span>, children: <div className="detail-body"><JobConfigurationDetails job={job} /><div className="subsection actions"><Button data-action="edit" disabled={blocked} onClick={() => openEditor('edit')}>编辑配置</Button>{job.state !== 'RETIRED' ? <Button data-action="retire" danger disabled={blocked} onClick={() => openEditor('state', 'RETIRED')}>退役任务</Button> : <p className="muted">任务已退役，历史保留，不能恢复。</p>}</div></div> },
             { key: 'runs', label: <span data-tab="runs">运行记录</span>, children: <div className="detail-body">
             <div className="subheading"><h3>近期运行</h3><Button data-action="refresh-runs" onClick={() => invoke(() => loadRuns())}>刷新运行</Button></div>
             <form id="run-filter" className="run-filter" onSubmit={event => { event.preventDefault(); applyRunFilter(); }}>
@@ -498,7 +498,7 @@ export default function App() {
             {more('runs', () => loadRuns(true))}
             {run && <div className="subsection"><div className="subheading"><h3>本次运行 <span className="mono">{run.runId}</span></h3><div className="actions"><Button data-action="refresh-run" onClick={() => invoke(() => selectRun(run.runId))}>刷新本轮</Button>{run.state !== 'OPEN' && run.sharding && <Button data-action="rerun-run" danger disabled={blocked} onClick={() => openEditor('rerun')}>历史重跑</Button>}{run.state === 'OPEN' && <Button data-action="cancel-run" danger disabled={blocked} onClick={() => openEditor('cancel')}>请求取消本轮</Button>}</div></div>
               <p className="help">下方为独立打开的运行详情，列表筛选不会隐藏它；当前运行不一定属于上方筛选结果。</p>
-              <Facts entries={[
+              <DetailList entries={[
                 ['当前结果', <Status value={run.state} />], ['冻结配置版本', number(run.definitionVersion)], ['受理时间', date(run.acceptedAt)], ['计划时间', date(run.scheduledAt)],
                 ['来源运行', run.sourceRunId ? <Button type="link" className="link mono" data-action="select-source-run" onClick={() => invoke(() => selectRun(run.sourceRunId!))}>{run.sourceRunId}</Button> : '无历史重跑来源'],
                 ['取消请求', date(run.cancelRequestedAt)], ['逻辑分片', run.sharding?.count ?? '旧协议'], ['本轮参数', <pre>{run.parameters}</pre>, true],
@@ -506,7 +506,7 @@ export default function App() {
               {(run.sourceRunId || run.trigger === 'RERUN') ? <section id="rerun-audit" className="subsection" aria-labelledby="rerun-audit-title">
                 <div className="subheading"><h3 id="rerun-audit-title">来源受理审计</h3><Button data-action="refresh-rerun-audit" disabled={view.loading.rerun} onClick={() => invoke(loadRerun)}>刷新来源审计</Button></div>
                 {feedback('rerun', loadRerun)}
-                {view.rerun ? <><Facts entries={[
+                {view.rerun ? <><DetailList entries={[
                   ['操作者声明', view.rerun.request.operatorId], ['重跑原因', view.rerun.request.reason], ['存储受理时间', date(view.rerun.recordedAt)],
                   ['请求标识', view.rerun.request.requestId], ['受理时核对的当前定义版本', number(view.rerun.request.expectedDefinitionVersion)],
                   ['所选来源片 / 工作版本', <pre>{JSON.stringify(view.rerun.request.sourceShardVersions, null, 2)}</pre>, true],
@@ -525,7 +525,7 @@ export default function App() {
                       {['UNKNOWN', 'BLOCKED'].includes(shard.state) && <Button data-action="resolve-shard" danger disabled={blocked || view.loading.shard} onClick={() => openEditor('resolve')}>核实业务结果{shard.state === 'BLOCKED' ? ' / 处置' : ' / 更正'}</Button>}
                       {shard.unresolvedExecution && shard.state !== 'CLAIMED' && <Button data-action="confirm-execution-safe" danger disabled={blocked || view.loading.shard} onClick={() => openEditor('resolve', undefined, 'CONFIRM_EXECUTION_SAFE')}>解除旧执行风险</Button>}
                     </div></div>
-                    <Facts entries={[
+                    <DetailList entries={[
                       ['调度状态', <Status value={shard.state} />], ['工作版本', number(shard.version)], ['旧执行风险', shard.unresolvedExecution ? '仍需核实' : '无未核实风险'],
                     ]} />
                     <p className="help">业务确认与旧执行风险分别记录。UNKNOWN 保留本轮结束调度时的未知事实；后验确认不改写运行和执行尝试，也不自动重跑。</p>

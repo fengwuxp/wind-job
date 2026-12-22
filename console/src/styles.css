@@ -89,10 +89,10 @@ tbody tr:hover td { background:#f8faff; }
 .tabs button { border:0; border-radius:0; background:transparent; border-bottom:3px solid transparent; padding:12px 1px; white-space:nowrap; color:var(--muted); }
 .tabs button[aria-selected=true] { color:var(--blue); border-bottom-color:var(--blue); }
 .detail-body { padding:22px 24px; }
-.facts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:22px 28px; margin:0; }
-.facts dt { color:var(--muted); font-size:13px; margin-bottom:5px; }
-.facts dd { margin:0; overflow-wrap:anywhere; }
-.facts .wide { grid-column:1/-1; }
+.detail-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:22px 28px; margin:0; }
+.detail-list dt { color:var(--muted); font-size:13px; margin-bottom:5px; }
+.detail-list dd { margin:0; overflow-wrap:anywhere; }
+.detail-list .wide { grid-column:1/-1; }
 pre { font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:#f6f8fb; border:1px solid #e8ecf2; border-radius:6px; padding:14px; margin:5px 0 0; }
 .subsection { border-top:1px solid var(--line); margin-top:22px; padding-top:20px; }
 .subheading { display:flex; align-items:center; gap:12px; justify-content:space-between; margin-bottom:14px; }
@@ -115,8 +115,8 @@ dialog::backdrop { background:#10203c75; }
 .form-error { border-radius:6px; padding:10px 12px; margin-top:16px; }
 [hidden] { display:none!important; }
 @media(min-width:1450px) { main { padding-left:48px; padding-right:48px; } }
-@media(max-width:900px) { .sidebar { width:150px; padding:25px 15px; }.brand { font-size:20px; gap:8px; }.brand small { font-size:8px; }.sidebar-note { margin-left:0; font-size:12px; }main { margin-left:150px; padding:26px 20px; }.facts { grid-template-columns:1fr 1fr; } }
-@media(max-width:600px) { .sidebar { position:static; width:auto; height:62px; padding:10px 16px; flex-direction:row; align-items:center; justify-content:space-between; }.brand { margin:0; font-size:19px; }.brand small,.sidebar-note,.sidebar-foot { display:none; }.brand-mark { width:30px; height:32px; font-size:17px; }.nav-item { font-size:13px; padding:7px 12px; border-left:0; }main { margin:0; padding:22px 14px; }.page-header { align-items:flex-start; margin-bottom:20px; }h1 { font-size:23px; }.page-header p { font-size:13px; }.environment { font-size:12px; }.scope-bar { gap:8px; }.scope-bar label { width:100%; }.scope-bar input { width:calc(100% - 104px); min-width:0; }.scope-hint { width:100%; }.section-heading,.detail-header { padding:18px 16px; flex-wrap:wrap; }.detail-body { padding:18px 16px; }.tabs { padding:0 16px; gap:20px; }.facts { grid-template-columns:1fr; gap:16px; }.actions { gap:6px; }th,td { padding:11px 12px; }td { min-width:110px; }.form-grid { grid-template-columns:1fr; }.field.wide { grid-column:auto; }dialog { padding:20px 16px; }.subheading { align-items:flex-start; flex-wrap:wrap; }.page-footer { line-height:1.6; }.scope-bar button { padding:7px 12px; } }
+@media(max-width:900px) { .sidebar { width:150px; padding:25px 15px; }.brand { font-size:20px; gap:8px; }.brand small { font-size:8px; }.sidebar-note { margin-left:0; font-size:12px; }main { margin-left:150px; padding:26px 20px; }.detail-list { grid-template-columns:1fr 1fr; } }
+@media(max-width:600px) { .sidebar { position:static; width:auto; height:62px; padding:10px 16px; flex-direction:row; align-items:center; justify-content:space-between; }.brand { margin:0; font-size:19px; }.brand small,.sidebar-note,.sidebar-foot { display:none; }.brand-mark { width:30px; height:32px; font-size:17px; }.nav-item { font-size:13px; padding:7px 12px; border-left:0; }main { margin:0; padding:22px 14px; }.page-header { align-items:flex-start; margin-bottom:20px; }h1 { font-size:23px; }.page-header p { font-size:13px; }.environment { font-size:12px; }.scope-bar { gap:8px; }.scope-bar label { width:100%; }.scope-bar input { width:calc(100% - 104px); min-width:0; }.scope-hint { width:100%; }.section-heading,.detail-header { padding:18px 16px; flex-wrap:wrap; }.detail-body { padding:18px 16px; }.tabs { padding:0 16px; gap:20px; }.detail-list { grid-template-columns:1fr; gap:16px; }.actions { gap:6px; }th,td { padding:11px 12px; }td { min-width:110px; }.form-grid { grid-template-columns:1fr; }.field.wide { grid-column:auto; }dialog { padding:20px 16px; }.subheading { align-items:flex-start; flex-wrap:wrap; }.page-footer { line-height:1.6; }.scope-bar button { padding:7px 12px; } }
 @media(prefers-reduced-motion:no-preference) { button { transition:background-color .12s,border-color .12s; } }
 /* 使用组件库的控件与反馈，布局仍沿用当前任务工作台。 */
 .ant-btn { height:auto; min-height:38px; }
