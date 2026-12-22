@@ -1,6 +1,6 @@
 # 天枢 core 顶层设计
 
-更新日期：2026-12-21。架构类型：分布式调度基础设施的系统架构与核心契约设计。稳定目标见[项目宗旨](项目宗旨.md)，执行约定见[AGENTS.md](../AGENTS.md)。
+更新日期：2026-12-22。架构类型：分布式调度基础设施的系统架构与核心契约设计。稳定目标见[项目宗旨](项目宗旨.md)，执行约定见[AGENTS.md](../AGENTS.md)。
 
 状态：**执行主链路及 HTTP v2 已有证据；Client/Server 缺省不鉴权，只保留可选认证抽象，旧会话实现已退出**。现行能力边界先看第1.1节及下表，具体契约回到源码与README；第2节是早期设计审查，第8节是实现沿革，均不能直接作为当前待办。完整 C05/C06 仍未完成，不以测试通过代替 ElasticJob 基线覆盖或生产可用。
 
@@ -555,9 +555,25 @@ Server 关闭由宿主停止新受理入口，并关闭后台扫描。readiness 
 
 正式 `reportAttempt(request)` 接收真实回报，规则根据失败分类、当前取消、预算、期限与旧尝试决定结果；调用者不提供 READY/FAILED/BLOCKED/UNKNOWN。`expireAttempt(attemptId, workerId)` 在提交边界核对权威时间与当前授权；`requestCancellation(runId)` 保存取消意图，恢复扫描通过 `stopWorkItem(workItemId)` 处理待执行工作。Server 已仅使用这些事实与意图入口；业务可重试性由回报明确表达，不能由期望的后继状态反推。
 
+#### 首次领取、原请求重放和历史重跑
+
+| 调用者的意图 | 可以发生的变化 | 必须保持的条件 |
+| --- | --- | --- |
+| Worker 首次领取 | 竞争、容量和文本预算可使返回数量少于请求容量 | 只发放当前可领取的工作。新增尝试、当前工作指针与非空回执一起提交 |
+| Worker 未收到领取响应 | 重读存储时间和当前授权状态 | 同一请求只能复用原批授权。不能替换身份、处理器或输入，也不能把后续续租期限用作首次领取期限 |
+| 管理端用历史范围重跑 | 明确受理新的运行和尝试 | 复用来源分片范围与参数，另行核对历史风险、版本和业务核实结论 |
+
+原来在两个适配器中分别定义的 [ClaimReceipt](../core/src/main/java/com/wind/tianshu/spi/model/ClaimReceipt.java) 现在共用一份实现，沿用 `request`、`assignments`、`shards` 三个字段。请求内容冲突返回 REQUEST_CONFLICT，跨协议、重复工作或与冻结范围冲突返回 STATE_CONFLICT。原授权已失效返回 EXECUTION_EXPIRED。该回执属于存储实现，HTTP 响应仍按原分片协议输出。
+
+[ExecutionAttempt](../core/src/main/java/com/wind/tianshu/model/ExecutionAttempt.java) 核对 Worker、尝试和当前工作指针的双向归属，以及租约与固定期限。首次领取、重放和历史重跑共用 `ExecutionTransitions.validateWorkScope`。旧任意工作可逐工作指定输入。回执结构本身没有独立的原始项数或顺序证明，不能据此保证检测出仅删除一项或调换两项的损坏。
+
+只实现基础存储协议的适配器仍需要通用恢复路径。它按标识核对回报所属的尝试、工作和运行，拒绝指向其他运行的工作页。回报已确认后若归属读取发生冲突，保留第一阶段的结果和回执，恢复原数据后可用原回报补齐收尾。日志查询保持独立，不能从日志归属推出可写入的运行版本。
+
 #### JDBC 内部职责
 
-`AbstractJdbcSchedulerStore` 统一编排事务、加锁、权威取时、规则和回执。下列实现均在 jdbc 包内，共用当前事务和数据源。只有既有的 `JdbcStoreDatabase` 管理事务与资源生命周期，仓储不得为一条命令分别提交。
+`AbstractJdbcSchedulerStore` 保留事务入口。领取由包内 [JdbcWorkClaimer](../jdbc/src/main/java/com/wind/tianshu/jdbc/JdbcWorkClaimer.java) 在同一事务内编排。只有既有的 `JdbcStoreDatabase` 管理事务与资源生命周期，仓储不得为一条命令分别提交。
+
+共享 JDBC 先核对请求及回执结构，按应用名和任务名排序锁定任务。若预选期间出现新回执，整笔回滚后重读。锁后以同一存储时间检查当前授权。首次期限读取尝试的不可变快照，续租后的当前期限读取关系列。响应直接使用已核对的工作，避免每片重复查询。内嵌模式在同一串行事务内执行相同规则。
 
 | 组件 | 持有的实现责任 |
 | --- | --- |
