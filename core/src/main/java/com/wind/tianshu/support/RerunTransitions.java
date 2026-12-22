@@ -16,7 +16,6 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.util.List;
-import java.util.Objects;
 
 /**
  * 历史重跑的来源与选片规则；存储须在同一原子边界读取事实、复核授权并提交新运行。
@@ -51,15 +50,10 @@ public final class RerunTransitions {
      * recentResolutions 为此工作按结果版本倒序的最近两条记录，足以包含最后业务确认或唯一风险解除。
      */
     public static void validateWork(JobRun source, JobWorkItem work, long expectedVersion, List<WorkItemResolution> recentResolutions) {
-        requireState(work.runId().equals(source.runId()), "工作不属于来源运行");
+        ExecutionTransitions.validateWorkScope(source, work);
         requireState(work.version() == expectedVersion, "来源分片版本已变化");
         requireState(work.state().isTerminal(), "来源分片尚未结束");
         requireState(work.shard() != null, "来源工作缺少明确分片");
-        var shard = work.shard();
-        var sharding = source.sharding();
-        requireState(sharding != null && shard.count() == sharding.count(), "来源分片总数与快照不一致");
-        requireState(Objects.equals(shard.parameter(), sharding.parameters().get(shard.index())), "来源分片参数与快照不一致");
-        requireState(work.parameters().equals(source.parameters()), "来源工作输入与运行快照不一致");
         requireState(!work.unresolvedExecution(), "来源分片仍有未核实执行风险");
         if (work.state() == JobWorkItemState.UNKNOWN) {
             boolean confirmed = recentResolutions.stream().anyMatch(resolution ->

@@ -7,6 +7,7 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.JobWorkItem;
 import com.wind.tianshu.spi.model.AttemptOwner;
+import com.wind.tianshu.spi.model.ExecutionAssignment;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -64,7 +65,14 @@ final class JdbcExecutionRepository {
                 value.unresolvedExecution(), value.availableAt().getEpochSecond(), value.availableAt().getNano(), codec.write(value));
     }
 
-    void saveWork(JobWorkItem value) {
+    JobWorkItem updateWork(JobWorkItem work, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolved, Instant availableAt) {
+        JobWorkItem result = new JobWorkItem(work.workItemId(), work.runId(), work.workKey(), work.parameters(), state,
+                currentAttemptId, unresolved, availableAt, work.version() + 1, work.shard());
+        saveWork(result);
+        return result;
+    }
+
+    private void saveWork(JobWorkItem value) {
         jdbc.update("UPDATE t_tianshu_work SET state=?,version=?,current_attempt=?,unresolved=?,available_second=?,available_nano=? WHERE work_id=?",
                 value.state().name(), value.version(), nullableIdentity(value.currentAttemptId()), value.unresolvedExecution(), value.availableAt().getEpochSecond(), value.availableAt().getNano(), identity(value.workItemId()));
     }
@@ -105,6 +113,15 @@ final class JdbcExecutionRepository {
 
     @Nullable ExecutionAttempt findAttempt(String id) {
         return firstOrNull(jdbc.query("SELECT " + ATTEMPT_COLUMNS + " FROM t_tianshu_attempt WHERE attempt_id=?", this::mapAttempt, identity(id)));
+    }
+
+    /** 在同一行核对首次授权快照，返回关系列中的当前授权，无需再查一次尝试。 */
+    @Nullable ExecutionAttempt findAttemptForReplay(ExecutionAssignment recorded) {
+        return firstOrNull(jdbc.query("SELECT " + ATTEMPT_COLUMNS + " FROM t_tianshu_attempt WHERE attempt_id=?", (rs, row) -> {
+            ExecutionAttempt frozen = readAttempt(rs);
+            recorded.verifyOriginalLease(frozen.leaseExpiresAt());
+            return currentAttempt(rs, frozen);
+        }, identity(recorded.context().attemptId())));
     }
 
     void insertAttempt(ExecutionAttempt value) {
@@ -165,7 +182,10 @@ final class JdbcExecutionRepository {
     }
 
     private ExecutionAttempt mapAttempt(ResultSet rs, int row) throws SQLException {
-        ExecutionAttempt frozen = readAttempt(rs);
+        return currentAttempt(rs, readAttempt(rs));
+    }
+
+    private ExecutionAttempt currentAttempt(ResultSet rs, ExecutionAttempt frozen) throws SQLException {
         return new ExecutionAttempt(frozen.attemptId(), frozen.workItemId(), frozen.attemptNumber(), frozen.workerId(),
                 ExecutionAttemptState.valueOf(rs.getString("state")), frozen.claimedAt(),
                 Instant.ofEpochSecond(rs.getLong("lease_second"), rs.getInt("lease_nano")),
@@ -177,8 +197,8 @@ final class JdbcExecutionRepository {
     private ExecutionAttempt readAttempt(ResultSet rs) throws SQLException {
         try {
             ExecutionAttempt attempt = codec.read(rs.getString("snapshot"), ExecutionAttempt.class);
-            if (attempt == null || attempt.claimedAt() == null) {
-                throw new SchedulerException(SchedulerError.UNAVAILABLE, "缺少执行尝试或原领取时间");
+            if (attempt == null || attempt.claimedAt() == null || attempt.leaseExpiresAt() == null) {
+                throw new SchedulerException(SchedulerError.UNAVAILABLE, "缺少执行尝试或原租约时间");
             }
             if (!text(rs.getBytes("attempt_id")).equals(attempt.attemptId())
                     || !text(rs.getBytes("work_id")).equals(attempt.workItemId())

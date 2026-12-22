@@ -12,7 +12,7 @@ import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
-import com.wind.tianshu.spi.model.WorkContext;
+import com.wind.tianshu.spi.model.ClaimReceipt;
 import com.wind.tianshu.support.ExecutionTransitions;
 import com.wind.tianshu.support.ExecutionTransitions.ExpectedTransition;
 import com.wind.tianshu.support.RerunTransitions;
@@ -40,7 +40,6 @@ import com.wind.tianshu.spi.ScheduleCalculator;
 import com.wind.tianshu.support.ScheduleTransitions;
 import com.wind.tianshu.support.ScheduleTransitions.Fire;
 import com.wind.tianshu.server.scheduling.SpringCronScheduleCalculator;
-import com.wind.tianshu.model.JobContext;
 import com.wind.tianshu.model.request.ResolveWorkItemRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
 import com.wind.tianshu.spi.SchedulerStore;
@@ -408,7 +407,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             for (JobWorkItem work : works(source.runId())) {
                 if (work.shard() != null && request.sourceShardVersions().containsKey(work.shard().index())) {
                     RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), recentResolutions(work));
-                    requireState(attempts(work.workItemId()).stream().noneMatch(H2SchedulerStore::hasAuthorization), "来源分片仍有活动授权");
+                    requireState(attempts(work.workItemId()).stream().noneMatch(ExecutionAttempt::hasAuthorization), "来源分片仍有活动授权");
                     requireState(selected.putIfAbsent(work.shard().index(), work) == null, "来源运行包含重复片号");
                 }
             }
@@ -479,11 +478,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             Instant now = clock.instant();
             var assignments = claimInternal(request, leaseDuration, true, now).stream().map(assignment -> {
                 JobWorkItem work = required(findWorkItem(assignment.context().workItemId()));
-                Shard shard = required(work.shard());
-                WorkContext old = assignment.context();
-                JobContext context = new JobContext(old.jobKey(), old.runId(), work.workItemId(), shard.index(), shard.count(), shard.parameter(), old.attemptId(), old.attemptNumber(), old.scheduledAt());
-                var result = new ShardExecutionAssignment(context, assignment.handlerKey(), assignment.parameters(), assignment.leaseExpiresAt(), assignment.deadlineAt(), now,
-                        request.handlerCapabilities().get(assignment.handlerKey()));
+                var result = assignment.forShard(required(work.shard()), now, request.handlerCapabilities().get(assignment.handlerKey()));
                 requireState(ExecutionInputLimits.supports(result), "原领取输入超过当前资源预算，等待原授权回收");
                 return result;
             }).toList();
@@ -501,17 +496,17 @@ public final class H2SchedulerStore implements SchedulerStore {
         String requestKey = key(request.application(), request.workerId(), request.requestId());
         ClaimReceipt previous = read("claim", requestKey, ClaimReceipt.class);
         if (previous != null) {
-            requireSameRequest(previous.request(), request);
-            requireState(previous.shards() == shards, "领取身份已用于其他工作类型");
+            previous.validateRequest(request, shards);
             for (ExecutionAssignment assignment : previous.assignments()) {
                 ExecutionAttempt attempt = findAttempt(assignment.context().attemptId());
                 JobWorkItem work = findWorkItem(assignment.context().workItemId());
-                if (attempt == null || work == null || !attempt.workItemId().equals(work.workItemId())
-                        || !current(request.workerId(), attempt, work) || !validTime(attempt, now)
-                        || !assignment.leaseExpiresAt().isAfter(now) || !assignment.deadlineAt().isAfter(now)) {
+                if (attempt == null || work == null) {
                     throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "原领取批次的授权已失效");
                 }
+                Instant firstLease = read("original_lease", attempt.attemptId(), Instant.class);
+                assignment.verifyOriginalLease(firstLease == null ? attempt.leaseExpiresAt() : firstLease);
                 JobRun run = required(findRun(work.runId()));
+                previous.validateReplay(assignment, run, work, attempt, now);
                 requireState(!hasBlockingExecution(run, now), "同任务还有未收尾运行、授权或旧协议风险");
                 requireState(supportsBinding(run, work, request), "原领取绑定与运行能力不兼容");
             }
@@ -538,14 +533,8 @@ public final class H2SchedulerStore implements SchedulerStore {
             if (!supportsBinding(run, work, request)) {
                 continue;
             }
-            Sharding configuration = run.sharding();
+            ExecutionTransitions.validateWorkScope(run, work);
             Shard shard = work.shard();
-            requireState((configuration == null) == (shard == null), "运行与工作分片信息不一致");
-            if (configuration != null && shard != null) {
-                requireState(shard.count() == configuration.count()
-                        && Objects.equals(shard.parameter(), configuration.parameters().get(shard.index()))
-                        && work.parameters().equals(run.parameters()), "分片信息与运行快照不一致");
-            }
             if ((shard != null) != shards) {
                 continue;
             }
@@ -564,12 +553,9 @@ public final class H2SchedulerStore implements SchedulerStore {
             Instant expiresAt = earlier(now.plus(leaseDuration), deadline);
             ExecutionAttempt attempt = new ExecutionAttempt(UUID.randomUUID().toString(), work.workItemId(), attemptNumber, request.workerId(),
                     request.startGated() ? ExecutionAttemptState.GRANTED : ExecutionAttemptState.ACTIVE, now, expiresAt, deadline, null, null);
+            ExecutionAssignment assignment = ExecutionAssignment.granted(run, work, attempt);
             if (shards) {
-                Shard fixed = required(shard);
-                JobContext context = new JobContext(run.jobKey(), run.runId(), work.workItemId(), fixed.index(), fixed.count(), fixed.parameter(),
-                        attempt.attemptId(), attemptNumber, run.scheduledAt());
-                var proposed = new ShardExecutionAssignment(context, run.handlerKey(), work.parameters(), expiresAt, deadline, now,
-                        request.handlerCapabilities().get(run.handlerKey()));
+                var proposed = assignment.forShard(required(shard), now, request.handlerCapabilities().get(run.handlerKey()));
                 int inputBytes = ExecutionInputLimits.assignmentTextBytes(proposed);
                 if (inputBytes > ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES) {
                     ExecutionAttempt rejected = new ExecutionAttempt(attempt.attemptId(), work.workItemId(), attemptNumber, request.workerId(),
@@ -589,13 +575,13 @@ public final class H2SchedulerStore implements SchedulerStore {
             }
             insert("attempt", attempt.attemptId(), attempt);
             saveWork(work, JobWorkItemState.CLAIMED, attempt.attemptId(), work.unresolvedExecution(), work.availableAt());
-            WorkContext context = new WorkContext(run.jobKey(), run.runId(), work.workItemId(), work.workKey(), attempt.attemptId(), attemptNumber, run.scheduledAt());
-            assignments.add(new ExecutionAssignment(context, run.handlerKey(), work.parameters(), expiresAt, deadline));
+            assignments.add(assignment);
+        }
+        if (assignments.isEmpty()) {
+            return List.of();
         }
         ClaimReceipt receipt = new ClaimReceipt(request, assignments, shards);
-        if (!assignments.isEmpty()) {
-            insert("claim", requestKey, receipt);
-        }
+        insert("claim", requestKey, receipt);
         return receipt.assignments();
     }
 
@@ -606,7 +592,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             Instant now = clock.instant();
             ExecutionAttempt attempt = required(findAttempt(attemptId));
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            requireValidCurrent(workerId, attempt, work, now);
+            attempt.requireValidGrant(workerId, work, now);
             JobRun run = required(findRun(work.runId()));
             requireState(!ExecutionTransitions.isStopped(run, now), "运行已停止，不能发放开始许可");
             requireState(!hasBlockingExecution(run, now), "同任务还有未收尾运行、授权或旧协议风险");
@@ -636,7 +622,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             Instant now = clock.instant();
             ExecutionAttempt attempt = required(findAttempt(attemptId));
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            requireValidCurrent(workerId, attempt, work, now);
+            attempt.requireValidGrant(workerId, work, now);
             requireState(attempt.state() == ExecutionAttemptState.GRANTED, "授权已经开始或不支持未开始释放");
             JobRun run = required(findRun(work.runId()));
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, now);
@@ -655,13 +641,17 @@ public final class H2SchedulerStore implements SchedulerStore {
             Instant now = clock.instant();
             ExecutionAttempt attempt = required(findAttempt(attemptId));
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            requireValidCurrent(workerId, attempt, work, now);
+            attempt.requireValidGrant(workerId, work, now);
             Instant expiresAt = earlier(now.plus(leaseDuration), attempt.deadlineAt());
             if (expiresAt.isBefore(attempt.leaseExpiresAt())) {
                 expiresAt = attempt.leaseExpiresAt();
             }
             ExecutionAttempt renewed = new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                     attempt.state(), attempt.claimedAt(), expiresAt, attempt.deadlineAt(), null, null, attempt.startRequestId());
+            // 模拟库整条覆盖尝试，首次续租前须单独保留正式 JDBC 快照中的原租约。
+            if (read("original_lease", attemptId, Instant.class) == null) {
+                insert("original_lease", attemptId, attempt.leaseExpiresAt());
+            }
             save("attempt", attempt.attemptId(), renewed);
             return new LeaseRenewal(expiresAt, ExecutionTransitions.isStopped(required(findRun(work.runId())), now), now);
         });
@@ -693,7 +683,7 @@ public final class H2SchedulerStore implements SchedulerStore {
         JobWorkItem work = required(findWorkItem(attempt.workItemId()));
         JobRun run = required(findRun(work.runId()));
         Instant recordedAt = clock.instant();
-        requireValidCurrent(request.workerId(), attempt, work, recordedAt);
+        attempt.requireValidGrant(request.workerId(), work, recordedAt);
         requireState(attempt.state() == ExecutionAttemptState.ACTIVE, "尚未获得开始许可");
         if (expected != null && !expected.matchesVersions(run, work)) {
             return false;
@@ -730,7 +720,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             return false;
         }
         Instant recordedAt = clock.instant();
-        if (!current(workerId, attempt, work) || validTime(attempt, recordedAt)) {
+        if (!attempt.isCurrentGrantFor(workerId, work) || attempt.withinLease(recordedAt)) {
             return false;
         }
         if (attempt.state() == ExecutionAttemptState.GRANTED) {
@@ -843,7 +833,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             if (request.action() == WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE) {
                 requireState(work.unresolvedExecution(), "没有待核实的执行风险");
                 requireState(work.state() != JobWorkItemState.CLAIMED
-                        && attempts(work.workItemId()).stream().noneMatch(H2SchedulerStore::hasAuthorization), "仍存在活动执行授权");
+                        && attempts(work.workItemId()).stream().noneMatch(ExecutionAttempt::hasAuthorization), "仍存在活动执行授权");
                 JobWorkItem result = saveWork(work, work.state(), null, false, work.availableAt());
                 insert("resolution", requestKey, new WorkItemResolution(request, result, clock.instant()));
                 return result;
@@ -906,7 +896,7 @@ public final class H2SchedulerStore implements SchedulerStore {
             // acceptRun 将完整集合与 Run 一起提交；此模拟器没有运行中追加工作入口。
             List<JobWorkItem> workItems = works(runId);
             for (JobWorkItem work : workItems) {
-                boolean activeAttempt = attempts(work.workItemId()).stream().anyMatch(H2SchedulerStore::hasAuthorization);
+                boolean activeAttempt = attempts(work.workItemId()).stream().anyMatch(ExecutionAttempt::hasAuthorization);
                 if (activeAttempt) {
                     return false;
                 }
@@ -1099,7 +1089,7 @@ public final class H2SchedulerStore implements SchedulerStore {
                 if (previous.sharding() == null && work.unresolvedExecution()) {
                     return true;
                 }
-                if (attempts(work.workItemId()).stream().anyMatch(H2SchedulerStore::hasAuthorization)) {
+                if (attempts(work.workItemId()).stream().anyMatch(ExecutionAttempt::hasAuthorization)) {
                     return true;
                 }
             }
@@ -1128,36 +1118,13 @@ public final class H2SchedulerStore implements SchedulerStore {
                     return true;
                 }
                 for (ExecutionAttempt attempt : attempts(work.workItemId())) {
-                    if (hasAuthorization(attempt) && !validTime(attempt, now)) {
+                    if (attempt.hasAuthorization() && !attempt.withinLease(now)) {
                         return true;
                     }
                 }
             }
         }
         return false;
-    }
-
-    private boolean current(String workerId, ExecutionAttempt attempt, JobWorkItem work) {
-        boolean ownerMatches = attempt.workerId().equals(workerId);
-        boolean active = hasAuthorization(attempt) && work.state() == JobWorkItemState.CLAIMED;
-        return ownerMatches && active && Objects.equals(work.currentAttemptId(), attempt.attemptId());
-    }
-
-    private static boolean hasAuthorization(ExecutionAttempt attempt) {
-        return attempt.state() == ExecutionAttemptState.ACTIVE || attempt.state() == ExecutionAttemptState.GRANTED;
-    }
-
-    private static boolean validTime(ExecutionAttempt attempt, Instant now) {
-        return attempt.leaseExpiresAt().isAfter(now) && attempt.deadlineAt().isAfter(now);
-    }
-
-    private void requireValidCurrent(String workerId, ExecutionAttempt attempt, JobWorkItem work, Instant now) {
-        if (!current(workerId, attempt, work)) {
-            throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "执行身份已失效");
-        }
-        if (!validTime(attempt, now)) {
-            throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "执行授权已过期");
-        }
     }
 
     private void requireRetryBudget(JobRun run, JobWorkItem work) {
@@ -1220,12 +1187,6 @@ public final class H2SchedulerStore implements SchedulerStore {
     }
 
     private record StoredWorkerStatus(WorkerStatus status, Instant observedAt) {
-    }
-
-    private record ClaimReceipt(ClaimWorkRequest request, List<ExecutionAssignment> assignments, boolean shards) {
-        private ClaimReceipt {
-            assignments = List.copyOf(assignments);
-        }
     }
 
     private record ShardTrigger(long expectedVersion, Instant scheduledAt, @Nullable String parameters) {

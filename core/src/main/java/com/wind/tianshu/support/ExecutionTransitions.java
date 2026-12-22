@@ -18,6 +18,7 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 根据冻结执行策略和持久事实计算工作状态；调用方须在原子提交边界内应用结果。
@@ -29,6 +30,22 @@ import java.util.List;
 public final class ExecutionTransitions {
 
     private ExecutionTransitions() {
+    }
+
+    /** 核对所属运行和冻结的分片范围。旧任意工作的输入可逐项不同，不能从工作键推断片号。 */
+    public static void validateWorkScope(JobRun run, JobWorkItem work) {
+        var sharding = run.sharding();
+        var shard = work.shard();
+        if (!run.runId().equals(work.runId()) || (sharding == null) != (shard == null)) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "工作与运行归属或分片类型不一致");
+        }
+        if (sharding == null || shard == null) {
+            return;
+        }
+        if (shard.count() != sharding.count() || !Objects.equals(shard.parameter(), sharding.parameters().get(shard.index()))
+                || !run.parameters().equals(work.parameters())) {
+            throw new SchedulerException(SchedulerError.STATE_CONFLICT, "分片范围或输入与运行快照不一致");
+        }
     }
 
     /**

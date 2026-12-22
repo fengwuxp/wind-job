@@ -2,48 +2,40 @@ package com.wind.tianshu.jdbc;
 
 import com.wind.tianshu.enums.ExecutionAttemptState;
 import com.wind.tianshu.enums.JobDefinitionState;
-import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.enums.JobRunState;
 import com.wind.tianshu.enums.JobWorkItemState;
-import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.enums.RecoveryMode;
 import com.wind.tianshu.enums.RunTriggerType;
+import com.wind.tianshu.enums.SchedulerError;
 import com.wind.tianshu.enums.WorkItemResolutionAction;
 import com.wind.tianshu.exception.SchedulerException;
 import com.wind.tianshu.model.ExecutionAttempt;
 import com.wind.tianshu.model.ExecutionPolicy;
 import com.wind.tianshu.model.HandlerCapability;
-import com.wind.tianshu.spi.model.WorkContext;
-import com.wind.tianshu.support.ExecutionTransitions;
-import com.wind.tianshu.support.ExecutionTransitions.ExpectedTransition;
-import com.wind.tianshu.support.RerunTransitions;
-import com.wind.tianshu.support.ExecutionInputLimits;
+import com.wind.tianshu.model.JobConfigurationChange;
 import com.wind.tianshu.model.JobDefinition;
 import com.wind.tianshu.model.JobKey;
 import com.wind.tianshu.model.JobRun;
+import com.wind.tianshu.model.JobRunCancellation;
 import com.wind.tianshu.model.JobRunRerun;
+import com.wind.tianshu.model.JobSchedule;
+import com.wind.tianshu.model.JobSpec;
+import com.wind.tianshu.model.JobStateChange;
 import com.wind.tianshu.model.JobWorkItem;
-import com.wind.tianshu.model.WorkItemResolution;
 import com.wind.tianshu.model.Shard;
 import com.wind.tianshu.model.Sharding;
-import com.wind.tianshu.model.WorkerStatus;
+import com.wind.tianshu.model.WorkItemResolution;
 import com.wind.tianshu.model.WorkerObservation;
-import com.wind.tianshu.model.JobSpec;
-import com.wind.tianshu.model.JobSchedule;
-import com.wind.tianshu.model.JobConfigurationChange;
-import com.wind.tianshu.model.JobStateChange;
-import com.wind.tianshu.model.JobRunCancellation;
-import com.wind.tianshu.model.request.ChangeJobStateRequest;
-import com.wind.tianshu.model.request.CancelJobRunRequest;
-import com.wind.tianshu.model.request.UpdateJobRequest;
-import com.wind.tianshu.spi.ScheduleCalculator;
-import com.wind.tianshu.support.ScheduleTransitions;
-import com.wind.tianshu.support.ScheduleTransitions.Fire;
-import com.wind.tianshu.model.JobContext;
+import com.wind.tianshu.model.WorkerStatus;
 import com.wind.tianshu.model.query.JobRunQuery;
-import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.CancelJobRunRequest;
+import com.wind.tianshu.model.request.ChangeJobStateRequest;
 import com.wind.tianshu.model.request.RerunJobRequest;
+import com.wind.tianshu.model.request.ResolveWorkItemRequest;
+import com.wind.tianshu.model.request.UpdateJobRequest;
 import com.wind.tianshu.spi.AttemptOwnerLookup;
 import com.wind.tianshu.spi.JobRunRecovery;
+import com.wind.tianshu.spi.ScheduleCalculator;
 import com.wind.tianshu.spi.SchedulerStore;
 import com.wind.tianshu.spi.enums.ExecutionOutcome;
 import com.wind.tianshu.spi.model.AcceptJobRunRequest;
@@ -54,21 +46,22 @@ import com.wind.tianshu.spi.model.JobWorkInput;
 import com.wind.tianshu.spi.model.LeaseRenewal;
 import com.wind.tianshu.spi.model.ReportExecutionRequest;
 import com.wind.tianshu.spi.model.ShardExecutionAssignment;
+import com.wind.tianshu.support.ExecutionInputLimits;
+import com.wind.tianshu.support.ExecutionTransitions;
+import com.wind.tianshu.support.ExecutionTransitions.ExpectedTransition;
+import com.wind.tianshu.support.RerunTransitions;
+import com.wind.tianshu.support.ScheduleTransitions;
+import com.wind.tianshu.support.ScheduleTransitions.Fire;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -88,11 +81,6 @@ import static com.wind.tianshu.jdbc.JdbcValueCodec.identity;
 @NullMarked
 abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecovery, AttemptOwnerLookup, AutoCloseable {
 
-    private static final int CLAIM_PAGE_SIZE = 128;
-
-    /** JDBC 适配使用标准 UUID 文本生成尝试标识。 */
-    private static final int ATTEMPT_ID_BYTES = 36;
-
     private final JdbcStoreDatabase database;
 
     private final JdbcJobRepository definitions;
@@ -104,6 +92,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
     private final JdbcWorkerRepository workers;
 
     private final JdbcRequestReceiptRepository receipts;
+
+    private final JdbcWorkClaimer claimer;
 
     private final JdbcRunRecovery recovery;
 
@@ -118,6 +108,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         this.executions = new JdbcExecutionRepository(jdbc, codec);
         this.workers = new JdbcWorkerRepository(database, codec);
         this.receipts = new JdbcRequestReceiptRepository(jdbc, codec);
+        this.claimer = new JdbcWorkClaimer(database, runs, executions, workers, receipts);
         this.recovery = new JdbcRunRecovery(database, runs, executions);
         this.scheduleCalculator = calculator;
     }
@@ -438,7 +429,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             for (JobWorkItem work : executions.allWork(source.runId())) {
                 if (work.shard() != null && request.sourceShardVersions().containsKey(work.shard().index())) {
                     RerunTransitions.validateWork(source, work, request.sourceShardVersions().get(work.shard().index()), receipts.recentResolutions(work));
-                    requireState(executions.allAttempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "来源分片仍有活动授权");
+                    requireState(executions.allAttempts(work.workItemId()).stream().noneMatch(ExecutionAttempt::hasAuthorization), "来源分片仍有活动授权");
                     requireState(selected.putIfAbsent(work.shard().index(), work) == null, "来源运行包含重复片号");
                 }
             }
@@ -497,169 +488,12 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
 
     @Override
     public List<ExecutionAssignment> claim(ClaimWorkRequest request, Duration leaseDuration) {
-        return atomic(() -> claimInternal(request, leaseDuration, false));
+        return atomic(() -> claimer.claim(request, leaseDuration));
     }
 
     @Override
     public List<ShardExecutionAssignment> claimShards(ClaimWorkRequest request, Duration leaseDuration) {
-        return atomic(() -> {
-            var granted = claimInternal(request, leaseDuration, true);
-            Instant now = database.now();
-            var assignments = granted.stream().map(assignment -> {
-                JobWorkItem work = required(findWorkItem(assignment.context().workItemId()));
-                Shard shard = required(work.shard());
-                WorkContext old = assignment.context();
-                JobContext context = new JobContext(old.jobKey(), old.runId(), work.workItemId(), shard.index(), shard.count(), shard.parameter(), old.attemptId(), old.attemptNumber(), old.scheduledAt());
-                var result = new ShardExecutionAssignment(context, assignment.handlerKey(), assignment.parameters(), assignment.leaseExpiresAt(), assignment.deadlineAt(), now,
-                        request.handlerCapabilities().get(assignment.handlerKey()));
-                requireState(ExecutionInputLimits.supports(result), "原领取输入超过当前资源预算，等待原授权回收");
-                return result;
-            }).toList();
-            int remainingBytes = ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES;
-            for (var assignment : assignments) {
-                remainingBytes -= ExecutionInputLimits.assignmentTextBytes(assignment);
-                requireState(remainingBytes >= 0, "原领取批次超过当前资源预算，等待原授权回收");
-            }
-            return assignments;
-        });
-    }
-
-    private List<ExecutionAssignment> claimInternal(ClaimWorkRequest request, Duration leaseDuration, boolean shards) {
-        identity(request.application());
-        identity(request.workerId(), 512);
-        identity(request.requestId());
-        request.handlerKeys().forEach(JdbcValueCodec::identity);
-        request.handlerCapabilities().values().forEach(capability -> identity(capability.contractId()));
-        requireState(shards || !request.startGated(), "旧工作协议不支持开始许可");
-        String requestKey = compositeKey(request.application(), request.workerId(), request.requestId());
-        ClaimReceipt previous = receipts.find("claim", requestKey, ClaimReceipt.class);
-        List<String> selectedWorks = prepareClaim(request, shards, requestKey, previous);
-        Instant now = database.now();
-        if (previous != null) {
-            requireSameRequest(previous.request(), request);
-            requireState(previous.shards() == shards, "领取身份已用于其他工作类型");
-            for (ExecutionAssignment assignment : previous.assignments()) {
-                ExecutionAttempt attempt = findAttempt(assignment.context().attemptId());
-                JobWorkItem work = findWorkItem(assignment.context().workItemId());
-                if (attempt == null || work == null) {
-                    throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "原领取批次的授权已失效");
-                }
-                boolean stillOwned = attempt.workItemId().equals(work.workItemId()) && current(request.workerId(), attempt, work);
-                boolean currentTimeValid = validTime(attempt, now);
-                boolean originalWindowValid = assignment.leaseExpiresAt().isAfter(now) && assignment.deadlineAt().isAfter(now);
-                if (!stillOwned || !currentTimeValid || !originalWindowValid) {
-                    throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "原领取批次的授权已失效");
-                }
-                JobRun run = required(findRun(work.runId()));
-                requireState(!hasBlockingExecution(run, now), "同任务还有未收尾运行、授权或旧协议风险");
-                requireState(supportsBinding(run, work, request), "原领取绑定与运行能力不兼容");
-            }
-            return previous.assignments();
-        }
-        requirePositive(leaseDuration);
-        List<ExecutionAssignment> assignments = new ArrayList<>();
-        int remainingBytes = ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES;
-        JobWorkItem afterWork = null;
-        claimScan:
-        while (true) {
-            Iterator<JobWorkItem> candidates;
-            Map<String, JobRun> embeddedRuns = null;
-            if (selectedWorks == null) {
-                List<JobWorkItem> page = executions.queryReadyWork(request.application(), now, afterWork, CLAIM_PAGE_SIZE);
-                if (page.isEmpty()) {
-                    break;
-                }
-                embeddedRuns = runs.candidateRuns(page);
-                candidates = page.iterator();
-            } else {
-                candidates = selectedWorks.stream().map(id -> required(findWorkItem(id))).iterator();
-            }
-            if (!candidates.hasNext()) {
-                break;
-            }
-            while (assignments.size() < request.capacity() && candidates.hasNext()) {
-                JobWorkItem work = candidates.next();
-                afterWork = work;
-                if (work.state() != JobWorkItemState.READY || work.availableAt().isAfter(now)) {
-                    continue;
-                }
-                // 内嵌模式候选与授权同处串行事务。共享模式在锁后逐项重读，不能以预选结果授权。
-                JobRun run = embeddedRuns == null ? required(findRun(work.runId())) : embeddedRuns.get(work.runId());
-                if (run == null) {
-                    continue;
-                }
-                boolean applicationMatches = run.jobKey().application().equals(request.application());
-                boolean handlerMatches = request.handlerKeys().contains(run.handlerKey());
-                if (!applicationMatches || !handlerMatches || ExecutionTransitions.isStopped(run, now)) {
-                    continue;
-                }
-                if (!supportsBinding(run, work, request)) {
-                    continue;
-                }
-                Sharding configuration = run.sharding();
-                Shard shard = work.shard();
-                requireState((configuration == null) == (shard == null), "运行与工作分片信息不一致");
-                if (configuration != null && shard != null) {
-                    boolean countMatches = shard.count() == configuration.count();
-                    boolean parameterMatches = Objects.equals(shard.parameter(), configuration.parameters().get(shard.index()));
-                    boolean inputMatches = work.parameters().equals(run.parameters());
-                    requireState(countMatches && parameterMatches && inputMatches, "分片信息与运行快照不一致");
-                }
-                if ((shard != null) != shards) {
-                    continue;
-                }
-                if (hasBlockingExecution(run, now)) {
-                    continue;
-                }
-                int attemptNumber = executions.countAttempts(work.workItemId()) + 1;
-                if (executions.countBudgetedAttempts(work.workItemId()) >= run.executionPolicy().maxAttempts()) {
-                    continue;
-                }
-                Instant deadline = now.plus(run.executionPolicy().attemptTimeout());
-                Duration runTimeout = run.executionPolicy().runTimeout();
-                if (runTimeout != null) {
-                    deadline = earlier(deadline, run.acceptedAt().plus(runTimeout));
-                }
-                Instant expiresAt = earlier(now.plus(leaseDuration), deadline);
-                ExecutionAttempt attempt = new ExecutionAttempt(UUID.randomUUID().toString(), work.workItemId(), attemptNumber, request.workerId(),
-                        request.startGated() ? ExecutionAttemptState.GRANTED : ExecutionAttemptState.ACTIVE, now, expiresAt, deadline, null, null);
-                if (shards) {
-                    Shard fixed = required(shard);
-                    JobContext context = new JobContext(run.jobKey(), run.runId(), work.workItemId(), fixed.index(), fixed.count(), fixed.parameter(),
-                            attempt.attemptId(), attemptNumber, run.scheduledAt());
-                    var proposed = new ShardExecutionAssignment(context, run.handlerKey(), work.parameters(), expiresAt, deadline, now,
-                            request.handlerCapabilities().get(run.handlerKey()));
-                    int inputBytes = ExecutionInputLimits.assignmentTextBytes(proposed);
-                    if (inputBytes > ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES) {
-                        ExecutionAttempt rejected = new ExecutionAttempt(attempt.attemptId(), work.workItemId(), attemptNumber, request.workerId(),
-                                ExecutionAttemptState.REJECTED, now, expiresAt, deadline, now, "执行输入超过资源预算，未授予执行许可");
-                        executions.insertAttempt(rejected);
-                        JobWorkItemState state = JobWorkItemState.FAILED;
-                        if (work.unresolvedExecution()) {
-                            state = JobWorkItemState.UNKNOWN;
-                        }
-                        saveWork(work, state, null, work.unresolvedExecution(), work.availableAt());
-                        continue;
-                    }
-                    if (inputBytes > remainingBytes) {
-                        break claimScan;
-                    }
-                    remainingBytes -= inputBytes;
-                }
-                executions.insertAttempt(attempt);
-                saveWork(work, JobWorkItemState.CLAIMED, attempt.attemptId(), work.unresolvedExecution(), work.availableAt());
-                WorkContext context = new WorkContext(run.jobKey(), run.runId(), work.workItemId(), work.workKey(), attempt.attemptId(), attemptNumber, run.scheduledAt());
-                assignments.add(new ExecutionAssignment(context, run.handlerKey(), work.parameters(), expiresAt, deadline));
-            }
-            if (selectedWorks != null || assignments.size() == request.capacity()) {
-                break;
-            }
-        }
-        ClaimReceipt receipt = new ClaimReceipt(request, assignments, shards);
-        if (!assignments.isEmpty()) {
-            receipts.insert("claim", requestKey, "", 0, receipt);
-        }
-        return receipt.assignments();
+        return atomic(() -> claimer.claimShards(request, leaseDuration));
     }
 
     @Override
@@ -672,10 +506,10 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             Instant now = database.now();
             ExecutionAttempt attempt = required(findAttempt(attemptId));
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            requireValidCurrent(workerId, attempt, work, now);
+            attempt.requireValidGrant(workerId, work, now);
             JobRun run = required(findRun(work.runId()));
             requireState(!ExecutionTransitions.isStopped(run, now), "运行已停止，不能发放开始许可");
-            requireState(!hasBlockingExecution(run, now), "同任务还有未收尾运行、授权或旧协议风险");
+            requireState(!runs.hasBlockingExecution(run, now), "同任务还有未收尾运行、授权或旧协议风险");
             if (attempt.state() == ExecutionAttemptState.ACTIVE) {
                 requireState(attempt.startRequestId() != null, "旧协议授权不能使用开始许可");
                 requireSameRequest(attempt.startRequestId(), startRequestId);
@@ -706,13 +540,13 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             Instant now = database.now();
             ExecutionAttempt attempt = required(findAttempt(attemptId));
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            requireValidCurrent(workerId, attempt, work, now);
+            attempt.requireValidGrant(workerId, work, now);
             requireState(attempt.state() == ExecutionAttemptState.GRANTED, "授权已经开始或不支持未开始释放");
             JobRun run = required(findRun(work.runId()));
             JobWorkItemState nextState = ExecutionTransitions.afterNotStarted(run, work, now);
             endAttempt(attempt, ExecutionAttemptState.REJECTED, reason, now);
             Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.REJECTED, now);
-            saveWork(work, nextState, null, work.unresolvedExecution(), availableAt);
+            executions.updateWork(work, nextState, null, work.unresolvedExecution(), availableAt);
             receipts.insert("release", attemptId, "", 0, requested);
             return true;
         });
@@ -727,7 +561,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             Instant now = database.now();
             ExecutionAttempt attempt = required(findAttempt(attemptId));
             JobWorkItem work = required(findWorkItem(attempt.workItemId()));
-            requireValidCurrent(workerId, attempt, work, now);
+            attempt.requireValidGrant(workerId, work, now);
             Instant expiresAt = earlier(now.plus(leaseDuration), attempt.deadlineAt());
             if (expiresAt.isBefore(attempt.leaseExpiresAt())) {
                 expiresAt = attempt.leaseExpiresAt();
@@ -768,7 +602,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         JobWorkItem work = required(findWorkItem(attempt.workItemId()));
         JobRun run = required(findRun(work.runId()));
         Instant recordedAt = database.now();
-        requireValidCurrent(request.workerId(), attempt, work, recordedAt);
+        attempt.requireValidGrant(request.workerId(), work, recordedAt);
         requireState(attempt.state() == ExecutionAttemptState.ACTIVE, "尚未获得开始许可");
         if (expected != null && !expected.matchesVersions(run, work)) {
             return false;
@@ -779,7 +613,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         ExecutionAttemptState outcome = ExecutionTransitions.reportedAttemptState(request.outcome(), nextState);
         Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, outcome, recordedAt);
         endAttempt(attempt, outcome, request.detail(), recordedAt);
-        saveWork(work, nextState, null, unresolved, availableAt);
+        executions.updateWork(work, nextState, null, unresolved, availableAt);
         receipts.insert("report", attempt.attemptId(), "", 0, request);
         return true;
     }
@@ -807,7 +641,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             return false;
         }
         Instant recordedAt = database.now();
-        if (!current(workerId, attempt, work) || validTime(attempt, recordedAt)) {
+        if (!attempt.isCurrentGrantFor(workerId, work) || attempt.withinLease(recordedAt)) {
             return false;
         }
         if (attempt.state() == ExecutionAttemptState.GRANTED) {
@@ -815,14 +649,14 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(expected == null || expected.nextState() == nextState, "过期后继与当前事实不符");
             endAttempt(attempt, ExecutionAttemptState.REJECTED, "授权在开始许可前到期", recordedAt);
             Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.REJECTED, recordedAt);
-            saveWork(work, nextState, null, work.unresolvedExecution(), availableAt);
+            executions.updateWork(work, nextState, null, work.unresolvedExecution(), availableAt);
             return true;
         }
         JobWorkItemState nextState = ExecutionTransitions.afterExpiry(run, executions.countBudgetedAttempts(work.workItemId()), recordedAt);
         requireState(expected == null || expected.nextState() == nextState, "过期后继与当前事实不符");
         endAttempt(attempt, ExecutionAttemptState.EXPIRED, "授权到期", recordedAt);
         Instant availableAt = ExecutionTransitions.nextAvailability(run, work, nextState, ExecutionAttemptState.EXPIRED, recordedAt);
-        saveWork(work, nextState, null, true, availableAt);
+        executions.updateWork(work, nextState, null, true, availableAt);
         return true;
     }
 
@@ -899,7 +733,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         }
         JobWorkItemState nextState = ExecutionTransitions.afterStop(run, work, recordedAt);
         requireState(expected == null || expected.nextState() == nextState, "停止结果与历史执行事实不符");
-        saveWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
+        executions.updateWork(work, nextState, null, work.unresolvedExecution(), work.availableAt());
         return true;
     }
 
@@ -923,8 +757,8 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
             requireState(!request.operatorId().isBlank(), "处置必须有可信操作人");
             if (request.action() == WorkItemResolutionAction.CONFIRM_EXECUTION_SAFE) {
                 requireState(work.unresolvedExecution(), "没有待核实的执行风险");
-                requireState(work.state() != JobWorkItemState.CLAIMED && executions.allAttempts(work.workItemId()).stream().noneMatch(AbstractJdbcSchedulerStore::hasAuthorization), "仍存在活动执行授权");
-                JobWorkItem result = saveWork(work, work.state(), null, false, work.availableAt());
+                requireState(work.state() != JobWorkItemState.CLAIMED && executions.allAttempts(work.workItemId()).stream().noneMatch(ExecutionAttempt::hasAuthorization), "仍存在活动执行授权");
+                JobWorkItem result = executions.updateWork(work, work.state(), null, false, work.availableAt());
                 receipts.insert("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
                 return result;
             }
@@ -947,7 +781,7 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
                 case CONFIRM_EXECUTION_SAFE -> throw new IllegalStateException("执行风险核实已单独处理");
                 default -> throw new IllegalArgumentException("不支持的处置动作");
             }
-            JobWorkItem result = saveWork(work, next, null, unresolved, availableAt);
+            JobWorkItem result = executions.updateWork(work, next, null, unresolved, availableAt);
             receipts.insert("resolution", requestKey, work.workItemId(), result.version(), new WorkItemResolution(request, result, database.now()));
             return result;
         });
@@ -1061,89 +895,6 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         });
     }
 
-    /** 共享模式先锁齐原回执或本批候选涉及的任务，嵌入模式已有串行事务。 */
-    private @Nullable List<String> prepareClaim(ClaimWorkRequest request, boolean shards, String requestKey, @Nullable ClaimReceipt previous) {
-        if (!database.shared()) {
-            return null;
-        }
-        Set<JobKey> jobs = new LinkedHashSet<>();
-        List<String> selected;
-        if (previous != null) {
-            for (ExecutionAssignment assignment : previous.assignments()) {
-                jobs.add(assignment.context().jobKey());
-            }
-            selected = List.of();
-        } else {
-            selected = selectCandidates(request, shards, jobs);
-        }
-        jobs.stream().sorted(Comparator.comparing(JobKey::application).thenComparing(JobKey::name)).forEach(database::lockJob);
-        // 新出现的回执可能属于另一组任务。只重放本次已经锁齐的原回执，不能在当前事务临时扩锁。
-        if (previous == null && receipts.find("claim", requestKey, ClaimReceipt.class) != null) {
-            throw new JdbcStoreDatabase.RetryTransaction();
-        }
-        return selected;
-    }
-
-    /** 预选只控制锁范围，实际授权仍在锁后重读工作、运行、能力、预算和时间。 */
-    private List<String> selectCandidates(ClaimWorkRequest request, boolean shards, Set<JobKey> jobs) {
-        List<String> selected = new ArrayList<>();
-        Instant candidateTime = database.candidateTime();
-        JobWorkItem after = null;
-        int available = request.capacity();
-        int remainingBytes = ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES;
-        while (available > 0 && selected.size() < CLAIM_PAGE_SIZE) {
-            List<JobWorkItem> page = executions.queryReadyWork(request.application(), candidateTime, after, CLAIM_PAGE_SIZE);
-            if (page.isEmpty()) {
-                break;
-            }
-            Map<String, JobRun> candidatesByRun = runs.candidateRuns(page);
-            for (JobWorkItem work : page) {
-                after = work;
-                if (selected.size() == CLAIM_PAGE_SIZE) {
-                    return selected;
-                }
-                JobRun run = candidatesByRun.get(work.runId());
-                if (run == null) {
-                    continue;
-                }
-                if (available == 0) {
-                    // 只保留本页已选任务的后备片。并发夺走首片时可继续领取，不额外锁其它任务。
-                    if (jobs.contains(run.jobKey())) {
-                        selected.add(work.workItemId());
-                    }
-                    continue;
-                }
-                if ((work.shard() != null) != shards || !request.handlerKeys().contains(run.handlerKey())) {
-                    continue;
-                }
-                if (ExecutionTransitions.isStopped(run, candidateTime) || !supportsBinding(run, work, request)) {
-                    continue;
-                }
-                if (hasBlockingExecution(run, candidateTime)) {
-                    continue;
-                }
-                int bytes = 0;
-                if (shards) {
-                    bytes = ExecutionInputLimits.assignmentTextBytes(run, work, request.handlerCapabilities().get(run.handlerKey()), ATTEMPT_ID_BYTES);
-                }
-                if (bytes <= ExecutionInputLimits.MAX_ASSIGNMENT_TEXT_BYTES) {
-                    if (bytes > remainingBytes) {
-                        return selected;
-                    }
-                    remainingBytes -= bytes;
-                    available--;
-                }
-                // 历史超限片需要锁后写入未发权的拒绝事实，不占本次可授予容量。
-                jobs.add(run.jobKey());
-                selected.add(work.workItemId());
-            }
-            if (page.size() < CLAIM_PAGE_SIZE) {
-                break;
-            }
-        }
-        return selected;
-    }
-
     private void lockRun(String runId) {
         if (database.shared()) {
             JobRun owner = required(runs.find(runId));
@@ -1174,13 +925,6 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         return value;
     }
 
-    private JobWorkItem saveWork(JobWorkItem work, JobWorkItemState state, @Nullable String currentAttemptId, boolean unresolved, Instant availableAt) {
-        JobWorkItem result = new JobWorkItem(work.workItemId(), work.runId(), work.workKey(), work.parameters(), state,
-                currentAttemptId, unresolved, availableAt, work.version() + 1, work.shard());
-        executions.saveWork(result);
-        return result;
-    }
-
     private void endAttempt(ExecutionAttempt attempt, ExecutionAttemptState state, @Nullable String detail, Instant recordedAt) {
         executions.saveAttempt(new ExecutionAttempt(attempt.attemptId(), attempt.workItemId(), attempt.attemptNumber(), attempt.workerId(),
                 state, attempt.claimedAt(), attempt.leaseExpiresAt(), attempt.deadlineAt(), recordedAt, detail, attempt.startRequestId()));
@@ -1204,51 +948,6 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         }
         requireConfiguredCapability(definition.executionPolicy(), capability);
         return capability;
-    }
-
-    private boolean supportsBinding(JobRun run, JobWorkItem work, ClaimWorkRequest request) {
-        HandlerCapability expected = run.handlerCapability();
-        if (expected == null) {
-            return run.executionPolicy().recoveryMode() == RecoveryMode.NONE && !work.unresolvedExecution() && request.handlerCapabilities().isEmpty();
-        }
-        HandlerCapability local = request.handlerCapabilities().get(run.handlerKey());
-        if (local == null || !expected.permits(local)) {
-            return false;
-        }
-        if (!local.supports(required(run.executionPolicy().recoveryMode()))) {
-            return false;
-        }
-        return expected.equals(workers.findHandler(run.jobKey().application(), run.handlerKey()));
-    }
-
-    private boolean hasBlockingExecution(JobRun run, Instant now) {
-        if (run.sharding() != null) {
-            return runs.hasUnfinishedRun(run.jobKey(), run.runId());
-        }
-        return runs.hasUnsafeExecution(run.jobKey(), run.runId(), now);
-    }
-
-    private boolean current(String workerId, ExecutionAttempt attempt, JobWorkItem work) {
-        boolean ownerMatches = attempt.workerId().equals(workerId);
-        boolean active = hasAuthorization(attempt) && work.state() == JobWorkItemState.CLAIMED;
-        return ownerMatches && active && Objects.equals(work.currentAttemptId(), attempt.attemptId());
-    }
-
-    private static boolean hasAuthorization(ExecutionAttempt attempt) {
-        return attempt.state() == ExecutionAttemptState.ACTIVE || attempt.state() == ExecutionAttemptState.GRANTED;
-    }
-
-    private static boolean validTime(ExecutionAttempt attempt, Instant now) {
-        return attempt.leaseExpiresAt().isAfter(now) && attempt.deadlineAt().isAfter(now);
-    }
-
-    private void requireValidCurrent(String workerId, ExecutionAttempt attempt, JobWorkItem work, Instant now) {
-        if (!current(workerId, attempt, work)) {
-            throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "执行身份已失效");
-        }
-        if (!validTime(attempt, now)) {
-            throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "执行授权已过期");
-        }
     }
 
     private void requireRetryBudget(JobRun run, JobWorkItem work) {
@@ -1283,15 +982,6 @@ abstract class AbstractJdbcSchedulerStore implements SchedulerStore, JobRunRecov
         identity(jobKey.application());
         identity(jobKey.name());
         return compositeKey(jobKey.application(), jobKey.name());
-    }
-
-    /**
-     * 固定原领取结果，使跨实例重放不产生新授权。
-     */
-    private record ClaimReceipt(ClaimWorkRequest request, List<ExecutionAssignment> assignments, boolean shards) {
-        private ClaimReceipt {
-            assignments = List.copyOf(assignments);
-        }
     }
 
     private record ShardTrigger(long expectedVersion, Instant scheduledAt, @Nullable String parameters) {

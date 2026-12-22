@@ -12,6 +12,7 @@ import com.wind.tianshu.spi.model.ShardExecutionAssignment;
 import com.wind.tianshu.support.H2SchedulerStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -63,6 +64,37 @@ class ShardAuthorizationTimeTests extends AbstractJdbcTests {
         assertEquals(SchedulerError.EXECUTION_EXPIRED,
                 assertThrows(SchedulerException.class, () -> peer.claimShards(request, LEASE)).getError());
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM simulation_record WHERE record_kind = 'attempt'", Integer.class));
+    }
+
+    /** 续租只延长当前授权。原领取回执仍受首次窗口约束，不允许错配的输入随原身份重放。 */
+    @Test
+    void testReplayAfterRenewalPreservesOriginalInputAndWindow() {
+        var request = prepare(1);
+        var first = store.claimShards(request, LEASE).getFirst();
+        clock.advance(Duration.ofSeconds(4));
+        var renewed = peer.renew(first.context().attemptId(), "worker", LEASE);
+        assertTrue(renewed.leaseExpiresAt().isAfter(first.leaseExpiresAt()));
+        String original = jdbc.queryForObject("SELECT record_value FROM simulation_record WHERE record_kind='claim'", String.class);
+        var receipt = mapper.readTree(original);
+        var recorded = (ObjectNode) receipt.required("assignments").get(0);
+        recorded.put("parameters", "wrong-input");
+        String update = "UPDATE simulation_record SET record_value=? WHERE record_kind='claim'";
+        assertEquals(1, jdbc.update(update, mapper.writeValueAsString(receipt)));
+        assertEquals(SchedulerError.STATE_CONFLICT,
+                assertThrows(SchedulerException.class, () -> peer.claimShards(request, LEASE)).getError());
+        recorded.put("parameters", first.parameters());
+        recorded.set("leaseExpiresAt", mapper.valueToTree(first.leaseExpiresAt().plusSeconds(1)));
+        assertEquals(1, jdbc.update(update, mapper.writeValueAsString(receipt)));
+        assertEquals(SchedulerError.STATE_CONFLICT,
+                assertThrows(SchedulerException.class, () -> peer.claimShards(request, LEASE)).getError());
+        assertEquals(1, jdbc.update(update, original));
+        var replay = peer.claimShards(request, LEASE).getFirst();
+        assertEquals(first.parameters(), replay.parameters());
+        assertEquals(first.leaseExpiresAt(), replay.leaseExpiresAt());
+        clock.advance(Duration.ofSeconds(6));
+        assertEquals(SchedulerError.EXECUTION_EXPIRED,
+                assertThrows(SchedulerException.class, () -> peer.claimShards(request, LEASE)).getError());
+        assertEquals(renewed.leaseExpiresAt(), store.findAttempt(first.context().attemptId()).leaseExpiresAt());
     }
 
     @Test

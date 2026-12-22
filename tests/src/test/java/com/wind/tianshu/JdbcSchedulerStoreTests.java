@@ -285,6 +285,82 @@ class JdbcSchedulerStoreTests {
         }
     }
 
+    /** 第二项回执与原授权或冻结输入不一致时，跨节点重放须整批拒绝。修复回执后仍可领取原批次。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"parameters", "runId", "attemptNumber", "jobKey", "duplicate", "workKey", "handlerKey", "scheduledAt", "deadlineAt", "leaseExpiresAt"})
+    void testClaimReplayRejectsInconsistentReceipt(String damage) throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            create(first, KEY, 2);
+            var run = first.acceptShardRun(KEY, 1, "trigger", Instant.EPOCH, "original-input");
+            var request = claim(KEY.application(), "worker", "claim", 2);
+            var original = first.claimShards(request, LEASE);
+            assertEquals(2, original.size());
+            var works = first.queryWorkItems(run.runId(), null, 2);
+            String saved = database.jdbc.queryForObject("SELECT receipt FROM t_tianshu_request WHERE operation='claim'", String.class);
+            ObjectNode receipt = (ObjectNode) MAPPER.readTree(saved);
+            var assignments = receipt.required("assignments");
+            ObjectNode item = (ObjectNode) assignments.get(1);
+            ObjectNode context = (ObjectNode) item.required("context");
+            switch (damage) {
+                case "parameters" -> item.put("parameters", "other-input");
+                case "runId" -> context.put("runId", "other-run");
+                case "attemptNumber" -> context.put("attemptNumber", original.getLast().context().attemptNumber() + 1);
+                case "jobKey" -> ((ObjectNode) context.required("jobKey")).put("name", "other-job");
+                case "duplicate" -> item.set("context", assignments.get(0).required("context"));
+                case "workKey" -> context.put("workKey", "changed");
+                case "handlerKey" -> item.put("handlerKey", "unknown");
+                case "scheduledAt" -> context.set("scheduledAt", MAPPER.valueToTree(Instant.EPOCH.plusSeconds(1)));
+                case "deadlineAt" -> item.set("deadlineAt", MAPPER.valueToTree(original.getLast().deadlineAt().plusSeconds(1)));
+                case "leaseExpiresAt" -> item.set("leaseExpiresAt", MAPPER.valueToTree(original.getLast().leaseExpiresAt().plusSeconds(1)));
+                default -> throw new IllegalArgumentException(damage);
+            }
+            String update = "UPDATE t_tianshu_request SET receipt=? WHERE operation='claim'";
+            assertEquals(1, database.jdbc.update(update, MAPPER.writeValueAsString(receipt)));
+            assertError(SchedulerError.STATE_CONFLICT, () -> peer.claimShards(request, LEASE));
+            assertEquals(works, first.queryWorkItems(run.runId(), null, 2));
+            assertEquals(2, database.count("t_tianshu_attempt"));
+
+            assertEquals(1, database.jdbc.update(update, saved));
+            var replay = peer.claimShards(request, LEASE);
+            assertEquals(original.size(), replay.size());
+            for (int index = 0; index < original.size(); index++) {
+                var grant = original.get(index);
+                var restored = replay.get(index);
+                assertEquals(grant.context(), restored.context());
+                assertEquals(grant.parameters(), restored.parameters());
+                assertEquals(grant.leaseExpiresAt(), restored.leaseExpiresAt());
+                assertEquals(grant.deadlineAt(), restored.deadlineAt());
+                assertEquals(ExecutionAttemptState.GRANTED, first.findAttempt(grant.context().attemptId()).state());
+            }
+            assertEquals(2, database.count("t_tianshu_attempt"));
+        }
+    }
+
+    /** 即使当前授权已续租，也不能用篡改过的回执延长原领取窗口。 */
+    @Test
+    void testRenewalDoesNotPermitChangedReceiptWindow() throws Exception {
+        try (Database database = new Database(SHARED_SCHEMA);
+             JdbcSchedulerStore first = open(database.source()); JdbcSchedulerStore peer = open(database.source())) {
+            create(first, KEY, 1);
+            first.acceptShardRun(KEY, 1, "trigger", Instant.EPOCH, null);
+            var request = claim(KEY.application(), "worker", "claim", 1);
+            var grant = first.claimShards(request, LEASE).getFirst();
+            var renewed = peer.renew(grant.context().attemptId(), "worker", Duration.ofSeconds(30));
+            Instant changed = grant.leaseExpiresAt().plusSeconds(1);
+            assertTrue(changed.isBefore(renewed.leaseExpiresAt()));
+            String saved = database.jdbc.queryForObject("SELECT receipt FROM t_tianshu_request WHERE operation='claim'", String.class);
+            var receipt = MAPPER.readTree(saved);
+            ((ObjectNode) receipt.required("assignments").get(0)).set("leaseExpiresAt", MAPPER.valueToTree(changed));
+            String update = "UPDATE t_tianshu_request SET receipt=? WHERE operation='claim'";
+            assertEquals(1, database.jdbc.update(update, MAPPER.writeValueAsString(receipt)));
+            assertError(SchedulerError.STATE_CONFLICT, () -> peer.claimShards(request, LEASE));
+            assertEquals(1, database.jdbc.update(update, saved));
+            assertEquals(grant.leaseExpiresAt(), peer.claimShards(request, LEASE).getFirst().leaseExpiresAt());
+            assertEquals(renewed.leaseExpiresAt(), first.findAttempt(grant.context().attemptId()).leaseExpiresAt());
+        }
+    }
+
     /** 归档、历史查询和开始许可都必须拒绝错配的尝试快照，修复后仍能从原批次开始写入。 */
     @ParameterizedTest
     @ValueSource(strings = {"attemptId", "workItemId", "workerId", "attemptNumber"})

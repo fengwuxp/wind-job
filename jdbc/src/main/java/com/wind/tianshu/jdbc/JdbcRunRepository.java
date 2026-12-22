@@ -153,6 +153,13 @@ final class JdbcRunRepository {
                 identity(key.application()), identity(key.name()));
     }
 
+    boolean hasBlockingExecution(JobRun run, Instant now) {
+        if (run.sharding() != null) {
+            return hasUnfinishedRun(run.jobKey(), run.runId());
+        }
+        return hasUnsafeExecution(run.jobKey(), run.runId(), now);
+    }
+
     /** 正式路径只阻挡未收尾轮次/授权，旧任意工作保留未核实风险门禁。 */
     boolean hasUnfinishedRun(JobKey key, @Nullable String excluded) {
         return exists("SELECT COUNT(*) FROM t_tianshu_run r WHERE r.application=? AND r.job_name=? AND r.run_id<>? AND "

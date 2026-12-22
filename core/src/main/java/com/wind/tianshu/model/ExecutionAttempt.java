@@ -1,6 +1,9 @@
 package com.wind.tianshu.model;
 
 import com.wind.tianshu.enums.ExecutionAttemptState;
+import com.wind.tianshu.enums.JobWorkItemState;
+import com.wind.tianshu.enums.SchedulerError;
+import com.wind.tianshu.exception.SchedulerException;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -29,5 +32,31 @@ public record ExecutionAttempt(String attemptId, String workItemId, int attemptN
 
     public ExecutionAttempt(String attemptId, String workItemId, int attemptNumber, String workerId, ExecutionAttemptState state, Instant claimedAt, Instant leaseExpiresAt, Instant deadlineAt, @Nullable Instant finishedAt, @Nullable String detail) {
         this(attemptId, workItemId, attemptNumber, workerId, state, claimedAt, leaseExpiresAt, deadlineAt, finishedAt, detail, null);
+    }
+
+    /** 仍有待完成或回收的授权。即使租约过期，回收提交前授权记录仍然存在。 */
+    public boolean hasAuthorization() {
+        return state == ExecutionAttemptState.ACTIVE || state == ExecutionAttemptState.GRANTED;
+    }
+
+    /** 当前授权须双向匹配工作与尝试，且属于指定 Worker。时间条件单独裁决。 */
+    public boolean isCurrentGrantFor(String worker, JobWorkItem work) {
+        return hasAuthorization() && workerId.equals(worker) && work.state() == JobWorkItemState.CLAIMED
+                && workItemId.equals(work.workItemId()) && attemptId.equals(work.currentAttemptId());
+    }
+
+    /** 以同一存储时间核对租约与固定期限，到达任一边界即失效。 */
+    public boolean withinLease(Instant now) {
+        return leaseExpiresAt.isAfter(now) && deadlineAt.isAfter(now);
+    }
+
+    /** 在存储原子操作内核对当前授权，身份或时间失效均报告 EXECUTION_EXPIRED。 */
+    public void requireValidGrant(String worker, JobWorkItem work, Instant now) {
+        if (!isCurrentGrantFor(worker, work)) {
+            throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "执行身份已失效");
+        }
+        if (!withinLease(now)) {
+            throw new SchedulerException(SchedulerError.EXECUTION_EXPIRED, "执行授权已过期");
+        }
     }
 }
