@@ -20,12 +20,7 @@
     <properties>
         <revision>1.0.0-SNAPSHOT</revision>
     </properties>
+
     <modules>
-        <module>core</module>
-        <module>client</module>
-        <module>spring-boot-starter</module>
-        <module>server</module>
-        <module>jdbc</module>
-        <module>tests</module>
     </modules>
 </project>

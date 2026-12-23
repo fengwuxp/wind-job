@@ -38,3 +38,4 @@ build/
 .serena
 docs/*
 !docs/项目宗旨.md
+!docs/设计.md
