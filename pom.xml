@@ -22,5 +22,8 @@
     </properties>
 
     <modules>
+        <module>api</module>
+        <module>protocol</module>
+        <module>server</module>
     </modules>
 </project>
