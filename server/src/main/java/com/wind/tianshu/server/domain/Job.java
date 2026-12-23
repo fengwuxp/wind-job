@@ -25,11 +25,6 @@ import java.util.Objects;
 @NullMarked
 public record Job(JobKey key, JobConfig config, boolean enabled, @Nullable Instant nextFireTime, long version) {
 
-    public Job {
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(config, "config");
-    }
-
     /**
      * 新建任务，版本从 0 开始。
      *

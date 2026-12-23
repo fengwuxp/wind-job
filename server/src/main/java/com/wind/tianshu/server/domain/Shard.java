@@ -38,12 +38,6 @@ public record Shard(String runId, int shardIndex, JobKey jobKey, String handler,
                     @Nullable Instant leaseUntil, @Nullable Instant deadline, Instant availableAt) {
 
     public Shard {
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(jobKey, "jobKey");
-        Objects.requireNonNull(handler, "handler");
-        Objects.requireNonNull(parameter, "parameter");
-        Objects.requireNonNull(state, "state");
-        Objects.requireNonNull(availableAt, "availableAt");
         boolean holdsLease = workerId != null && claimedAt != null && leaseUntil != null;
         if ((state == ShardState.RUNNING) != holdsLease || (state != ShardState.RUNNING && deadline != null)) {
             throw new IllegalArgumentException("只有运行中的分片持有租约：" + runId + "#" + shardIndex);

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.wind.tianshu</groupId>
+        <artifactId>wind-tianshu</artifactId>
+        <version>${revision}</version>
+    </parent>
+
+    <artifactId>wind-tianshu-client</artifactId>
+    <name>Wind Tianshu Client</name>
+    <description>嵌入业务应用的天枢 Worker</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.wind.tianshu</groupId>
+            <artifactId>wind-tianshu-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.wind.tianshu</groupId>
+            <artifactId>wind-tianshu-protocol</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+    </dependencies>
+</project>

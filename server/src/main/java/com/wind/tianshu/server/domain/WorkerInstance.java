@@ -3,7 +3,6 @@ package com.wind.tianshu.server.domain;
 import org.jspecify.annotations.NullMarked;
 
 import java.time.Instant;
-import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -21,9 +20,6 @@ import java.util.Set;
 public record WorkerInstance(String app, String workerId, Set<String> handlers, int capacity, Instant lastHeartbeat) {
 
     public WorkerInstance {
-        Objects.requireNonNull(app, "app");
-        Objects.requireNonNull(workerId, "workerId");
         handlers = Set.copyOf(handlers);
-        Objects.requireNonNull(lastHeartbeat, "lastHeartbeat");
     }
 }

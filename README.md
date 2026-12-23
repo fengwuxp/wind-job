@@ -19,10 +19,45 @@
 | `tests` | 跨模块端到端验证 |
 | `console` | 管理网页（React，独立构建） |
 
+## 快速开始
+
+启动 Server（默认端口 8080，H2 文件库 `./data/tianshu`）：
+
+```sh
+java -cp "server/target/wind-tianshu-server-1.0.0-SNAPSHOT.jar:<依赖>" com.wind.tianshu.server.TianshuServer
+```
+
+环境变量：`TIANSHU_PORT`、`TIANSHU_JDBC_URL`、`TIANSHU_JDBC_USER`、`TIANSHU_JDBC_PASSWORD`。镜像交付在 R7 完成。
+
+Spring Boot 应用接入：
+
+```yaml
+spring.application.name: order
+wind.tianshu.server-url: http://tianshu:8080
+```
+
+```java
+@Bean
+WindJobHandler settle() {   // Bean 名称即处理器名称
+    return context -> settleService.settle(context.shardIndex(), context.shardTotal(), context.jobParameter());
+}
+```
+
+创建并触发任务：
+
+```sh
+curl -X POST localhost:8080/api/v1/apps/order/jobs -H 'Content-Type: application/json' \
+  -d '{"name":"settle","handler":"settle","cron":"0 0 2 * * *","shardingTotal":4,"maxAttempts":3}'
+curl -X POST localhost:8080/api/v1/apps/order/jobs/settle/trigger -H 'Content-Type: application/json' \
+  -d '{"requestId":"manual-20261223-1"}'
+```
+
+完整接入示例见 [WorkerEndToEndTests](tests/src/test/java/com/wind/tianshu/tests/WorkerEndToEndTests.java) 与 [SpringBootStarterTests](tests/src/test/java/com/wind/tianshu/tests/SpringBootStarterTests.java)。
+
 ## 构建
 
 ```sh
 mvn -o -B -ntp clean verify -Dmaven.test.skip=false -Dtest.ignore.failure=false -Dtests.fork.count=1
 ```
 
-需要 JDK 25；父 POM 默认跳过测试，必须显式打开。
+需要 JDK 25；父 POM 默认跳过测试，必须显式打开。端到端测试会监听本机回环端口。

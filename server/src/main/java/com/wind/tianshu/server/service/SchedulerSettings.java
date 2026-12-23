@@ -3,7 +3,6 @@ package com.wind.tianshu.server.service;
 import org.jspecify.annotations.NullMarked;
 
 import java.time.Duration;
-import java.util.Objects;
 
 /**
  * 调度运行参数。
@@ -24,12 +23,6 @@ public record SchedulerSettings(Duration lease, Duration heartbeatInterval, Dura
                                 int batchSize) {
 
     public SchedulerSettings {
-        Objects.requireNonNull(lease, "lease");
-        Objects.requireNonNull(heartbeatInterval, "heartbeatInterval");
-        Objects.requireNonNull(misfireThreshold, "misfireThreshold");
-        Objects.requireNonNull(maxPollWait, "maxPollWait");
-        Objects.requireNonNull(pollCheckInterval, "pollCheckInterval");
-        Objects.requireNonNull(workerExpiry, "workerExpiry");
         if (heartbeatInterval.multipliedBy(2).compareTo(lease) > 0) {
             throw new IllegalArgumentException("租约时长至少应为心跳间隔的 2 倍");
         }

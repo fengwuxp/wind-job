@@ -37,17 +37,6 @@ public record Run(String runId, JobKey jobKey, TriggerType trigger, String trigg
                   JobConfig config, RunState state, boolean cancelRequested, @Nullable String rerunOf, Instant createdAt,
                   @Nullable Instant finishedAt) {
 
-    public Run {
-        Objects.requireNonNull(runId, "runId");
-        Objects.requireNonNull(jobKey, "jobKey");
-        Objects.requireNonNull(trigger, "trigger");
-        Objects.requireNonNull(triggerKey, "triggerKey");
-        Objects.requireNonNull(scheduledTime, "scheduledTime");
-        Objects.requireNonNull(config, "config");
-        Objects.requireNonNull(state, "state");
-        Objects.requireNonNull(createdAt, "createdAt");
-    }
-
     /**
      * 计划触发的去重键。
      *
