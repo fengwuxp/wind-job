@@ -1,176 +1,207 @@
 package com.wind.tianshu.server.http;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpHandler;
-import com.wind.tianshu.server.domain.JobKey;
-import com.wind.tianshu.server.domain.Run;
-import com.wind.tianshu.server.domain.Shard;
-import com.wind.tianshu.server.service.JobService;
-import com.wind.tianshu.server.service.RunService;
-import com.wind.tianshu.server.store.WorkerRepository;
+import com.wind.tianshu.core.definition.WindJobDefinition;
+import com.wind.tianshu.core.enums.RerunScope;
+import com.wind.tianshu.core.protocol.WindProtocolException;
+import com.wind.tianshu.core.protocol.enums.ProtocolErrorCode;
+import com.wind.tianshu.server.service.JobGovernanceService;
+import io.netty.handler.codec.http.FullHttpRequest;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
-import java.io.IOException;
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
 /**
- * 管理 API 的 HTTP 入口，路径前缀 {@code /api/v1}。
- * <p>
- * 可信内网使用，默认不鉴权。修改类操作以请求体中的 {@code version} 为条件；手动触发与重跑以 {@code requestId} 去重。
- *
- * @author wuxp
- * @since 2026-12-23
+ * 管理资源的 HTTP 适配器。Java 客户端和控制台使用同一组应用路径、版本条件和错误响应。
  */
 @NullMarked
-final class ManagementEndpoints implements HttpHandler {
+final class ManagementEndpoints {
 
-    static final String PREFIX = "/api/v1/";
+    static final String PREFIX = "/tianshu/api/v1/";
 
-    private static final int DEFAULT_RUN_LIMIT = 20;
-
-    private final JobService jobs;
-
-    private final RunService runs;
-
-    private final WorkerRepository workers;
-
+    private final JobGovernanceService jobs;
     private final HttpJson json;
 
-    ManagementEndpoints(JobService jobs, RunService runs, WorkerRepository workers, HttpJson json) {
+    ManagementEndpoints(JobGovernanceService jobs, HttpJson json) {
         this.jobs = jobs;
-        this.runs = runs;
-        this.workers = workers;
         this.json = json;
     }
 
-    @Override
-    public void handle(HttpExchange exchange) {
-        json.handle(exchange, () -> route(exchange));
-    }
-
-    private void route(HttpExchange exchange) throws Exception {
-        String method = exchange.getRequestMethod();
-        String[] path = exchange.getRequestURI().getPath().substring(PREFIX.length()).split("/");
-        if (path.length >= 3 && path[0].equals("apps") && path[2].equals("jobs")) {
-            routeJobs(exchange, method, path);
-        } else if (path.length == 3 && path[0].equals("apps") && path[2].equals("workers") && method.equals("GET")) {
-            json.write(exchange, 200, workers.list(JobKey.requireIdentifier(path[1], "app")));
-        } else if (path.length >= 2 && path[0].equals("runs")) {
-            routeRuns(exchange, method, path);
-        } else {
-            json.empty(exchange, 404);
+    /**
+     * 按已解码的路径分派管理操作，命令无返回数据时仍由上层包装成功响应。
+     *
+     * @param exchange 原始请求，按具体操作读取请求体
+     * @param request 管理路径与请求条件
+     * @return 资源、回执或空值
+     */
+    @Nullable Object route(FullHttpRequest exchange, ManagementRequest request) {
+        List<String> path = request.path();
+        if (!path.getFirst().equals("apps")) {
+            throw ManagementRequest.missing();
         }
+        if (path.size() == 1) {
+            request.requireMethod("GET");
+            return jobs.apps();
+        }
+        if (path.size() < 3) {
+            throw ManagementRequest.missing();
+        }
+        String app = path.get(1);
+        String resource = path.get(2);
+        if (resource.equals("jobs")) {
+            return routeJobs(exchange, request, app);
+        }
+        if (resource.equals("runs")) {
+            return routeRuns(exchange, request, app);
+        }
+        if (path.size() != 3) {
+            throw ManagementRequest.missing();
+        }
+        request.requireMethod("GET");
+        return switch (resource) {
+            case "workers" -> jobs.workers(app, request.page(), request.size());
+            case "audits" -> jobs.audits(app, request.page(), request.size());
+            default -> throw ManagementRequest.missing();
+        };
     }
 
-    private void routeJobs(HttpExchange exchange, String method, String[] path) throws Exception {
-        String app = path[1];
-        if (path.length == 3) {
-            switch (method) {
-                case "GET" -> json.write(exchange, 200, jobs.list(app));
-                case "POST" -> {
-                    JobRequest request = json.read(exchange, JobRequest.class);
-                    boolean enabled = request.enabled() == null || request.enabled();
-                    json.write(exchange, 201, jobs.create(new JobKey(app, request.requireName()), request.toConfig(),
-                            enabled));
+    private @Nullable Object routeJobs(FullHttpRequest exchange, ManagementRequest request, String app) {
+        List<String> path = request.path();
+        String operator = request.operator();
+        if (path.size() == 3) {
+            if (request.method().equals("GET")) {
+                return jobs.jobs(app, request.page(), request.size());
+            }
+            request.requireMethod("POST");
+            WindJobDefinition definition = json.read(exchange, WindJobDefinition.class);
+            return jobs.saveJob(app, definition, request.overwrite(), request.expectedVersion(), operator);
+        }
+        String code = path.get(3);
+        if (path.size() == 4) {
+            return switch (request.method()) {
+                case "GET" -> jobs.getJob(app, code);
+                case "PUT" -> {
+                    WindJobDefinition definition = json.read(exchange, WindJobDefinition.class);
+                    checkJobCode(code, definition.jobCode());
+                    yield jobs.saveJob(app, definition, true, request.expectedVersion(), operator);
                 }
-                default -> json.empty(exchange, 405);
+                case "DELETE" -> {
+                    jobs.deleteJob(app, code, operator);
+                    yield null;
+                }
+                default -> throw new WindProtocolException(ProtocolErrorCode.METHOD_NOT_ALLOWED, "不支持此作业请求方法");
+            };
+        }
+        if (path.size() != 5) {
+            throw ManagementRequest.missing();
+        }
+        request.requireMethod("POST");
+        return switch (path.getLast()) {
+            case "enable", "disable" -> {
+                jobs.setEnabled(app, code, path.getLast().equals("enable"), operator);
+                yield null;
             }
-            return;
-        }
-        JobKey key = new JobKey(app, path[3]);
-        String action = path.length == 5 ? path[4] : "";
-        switch (method + " " + action) {
-            case "GET " -> json.write(exchange, 200, jobs.find(key));
-            case "PUT " -> {
-                JobRequest request = json.read(exchange, JobRequest.class);
-                json.write(exchange, 200, jobs.update(key, request.toConfig(), request.requireVersion()));
+            case "trigger" -> {
+                TriggerRequest trigger = json.readOptional(exchange, TriggerRequest.class);
+                if (trigger != null && trigger.jobCode() != null) {
+                    checkJobCode(code, trigger.jobCode());
+                }
+                Map<String, Object> parameters = trigger == null || trigger.parameters() == null
+                        ? Map.of()
+                        : trigger.parameters();
+                Duration delay = trigger == null ? null : trigger.delay();
+                String requestId = trigger == null ? null : trigger.requestId();
+                yield jobs.triggerJob(app, code, parameters, delay, requestId, operator);
             }
-            case "DELETE " -> {
-                jobs.delete(key, requireLong(query(exchange), "version"));
-                json.empty(exchange, 204);
+            default -> throw ManagementRequest.missing();
+        };
+    }
+
+    private @Nullable Object routeRuns(FullHttpRequest exchange, ManagementRequest request, String app) {
+        List<String> path = request.path();
+        if (path.size() == 3) {
+            request.requireMethod("GET");
+            return jobs.runs(app, request.query().get("jobCode"), request.page(), request.size());
+        }
+        String runId = path.get(3);
+        if (path.size() == 4) {
+            request.requireMethod("GET");
+            return jobs.getRun(app, runId);
+        }
+        if (path.get(4).equals("shards")) {
+            request.requireMethod("GET");
+            return shardDetails(app, runId, request);
+        }
+        if (path.size() != 5) {
+            throw ManagementRequest.missing();
+        }
+        request.requireMethod("POST");
+        return switch (path.getLast()) {
+            case "cancel" -> {
+                CancelRequest cancel = json.readOptional(exchange, CancelRequest.class);
+                jobs.cancelRun(app, runId, cancel == null ? null : cancel.reason(), request.operator());
+                yield null;
             }
-            case "POST enable" -> json.write(exchange, 200,
-                    jobs.enable(key, json.read(exchange, VersionRequest.class).version()));
-            case "POST disable" -> json.write(exchange, 200,
-                    jobs.disable(key, json.read(exchange, VersionRequest.class).version()));
-            case "POST trigger" -> {
-                TriggerRequest request = json.read(exchange, TriggerRequest.class);
-                json.write(exchange, 200, jobs.trigger(key, request.requestId(), request.jobParameter()));
+            case "rerun" -> {
+                RerunRequest rerun = json.read(exchange, RerunRequest.class);
+                if (rerun.scope() == null) {
+                    throw new IllegalArgumentException("请指定重跑分片范围 scope");
+                }
+                yield jobs.rerun(app, runId, rerun.scope(), rerun.requestId(), request.operator());
             }
-            case "GET runs" -> {
-                String limit = query(exchange).get("limit");
-                json.write(exchange, 200, runs.listByJob(key, limit == null ? DEFAULT_RUN_LIMIT : parseInt(limit)));
+            default -> throw ManagementRequest.missing();
+        };
+    }
+
+    private Object shardDetails(String app, String runId, ManagementRequest request) {
+        List<String> path = request.path();
+        if (path.size() == 5) {
+            return jobs.shards(app, runId, request.page(), request.size());
+        }
+        if (path.size() < 7 || !path.get(6).equals("attempts")) {
+            throw ManagementRequest.missing();
+        }
+        int index = Integer.parseInt(path.get(5));
+        if (index < 0) {
+            throw new IllegalArgumentException("分片序号不能为负数");
+        }
+        if (path.size() == 7) {
+            return jobs.attempts(app, runId, index, request.page(), request.size());
+        }
+        if (path.size() == 9 && path.getLast().equals("logs")) {
+            long epoch = Long.parseLong(path.get(7));
+            if (epoch < 1) {
+                throw new IllegalArgumentException("尝试代次必须为正数");
             }
-            default -> json.empty(exchange, 404);
+            return jobs.logs(app, runId, index, epoch);
+        }
+        throw ManagementRequest.missing();
+    }
+
+    private static void checkJobCode(String pathCode, String bodyCode) {
+        if (!pathCode.equals(bodyCode)) {
+            throw new IllegalArgumentException("路径和请求体中的作业标识不一致");
         }
     }
 
-    private void routeRuns(HttpExchange exchange, String method, String[] path) throws IOException {
-        String runId = path[1];
-        if (path.length == 2 && method.equals("GET")) {
-            json.write(exchange, 200, new RunDetail(runs.find(runId), runs.shards(runId)));
-        } else if (path.length == 3 && path[2].equals("cancel") && method.equals("POST")) {
-            json.write(exchange, 200, runs.cancel(runId));
-        } else if (path.length == 3 && path[2].equals("rerun") && method.equals("POST")) {
-            RerunRequest request = json.read(exchange, RerunRequest.class);
-            json.write(exchange, 200, runs.rerun(runId, request.scope(), request.requestId()));
-        } else if (path.length == 5 && path[2].equals("shards") && path[4].equals("attempts") && method.equals("GET")) {
-            json.write(exchange, 200, runs.attempts(runId, parseInt(path[3])));
-        } else {
-            json.empty(exchange, 404);
-        }
+    /**
+     * 手动触发可选请求体；作业身份取自路径段，若请求体携带 {@code jobCode} 则必须与路径一致。
+     */
+    private record TriggerRequest(@Nullable String jobCode, @Nullable Map<String, Object> parameters,
+                                  @Nullable Duration delay, @Nullable String requestId) {
     }
 
-    private static Map<String, String> query(HttpExchange exchange) {
-        String raw = exchange.getRequestURI().getRawQuery();
-        Map<String, String> params = new HashMap<>();
-        if (raw == null) {
-            return params;
-        }
-        for (String pair : raw.split("&")) {
-            int eq = pair.indexOf('=');
-            if (eq > 0) {
-                params.put(URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
-                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
-            }
-        }
-        return params;
+    /**
+     * 取消原因供审计留存，不参与租约判定。
+     */
+    private record CancelRequest(@Nullable String reason) {
     }
 
-    private static long requireLong(Map<String, String> params, String name) {
-        String value = params.get(name);
-        if (value == null) {
-            throw new IllegalArgumentException(name + " 不能为空");
-        }
-        try {
-            return Long.parseLong(value);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(name + " 必须是整数：" + value, e);
-        }
-    }
-
-    private static int parseInt(String value) {
-        try {
-            return Integer.parseInt(value);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("必须是整数：" + value, e);
-        }
-    }
-
-    record VersionRequest(long version) {
-    }
-
-    record TriggerRequest(String requestId, @Nullable String jobParameter) {
-    }
-
-    record RerunRequest(RunService.RerunScope scope, String requestId) {
-    }
-
-    record RunDetail(Run run, List<Shard> shards) {
+    /**
+     * 必须显式指定重跑分片范围，防止缺失字段时意外重新执行已成功分片。
+     */
+    private record RerunRequest(@Nullable RerunScope scope, @Nullable String requestId) {
     }
 }

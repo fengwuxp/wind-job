@@ -1,0 +1,176 @@
+package com.wind.tianshu.client;
+
+import com.wind.tianshu.core.client.WindJobClient;
+import com.wind.tianshu.core.client.WindJobRunView;
+import com.wind.tianshu.core.client.WindJobView;
+import com.wind.tianshu.core.definition.WindJobDefinition;
+import com.wind.tianshu.core.enums.RerunScope;
+import com.wind.tianshu.core.exception.WindJobException;
+import com.wind.tianshu.core.protocol.WindTransportAuthenticator;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.MissingNode;
+
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Optional;
+
+/**
+ * 绑定应用的线程安全管理客户端。每次调用只发送一个请求，避免通信失败后重复执行写操作。
+ * 调用方负责在不再使用客户端时关闭连接。
+ */
+@NullMarked
+public final class HttpWindJobClient implements WindJobClient, AutoCloseable {
+
+    private final ServerConnection server;
+    private final String basePath;
+
+    /**
+     * 使用内网默认鉴权策略。
+     *
+     * @param serverUrls 逗号分隔的服务地址
+     * @param appCode 应用编码
+     */
+    public HttpWindJobClient(String serverUrls, String appCode) {
+        this(serverUrls, appCode, new WindTransportAuthenticator.Noop());
+    }
+
+    /**
+     * 绑定应用并为每次请求单独写入凭证。
+     *
+     * @param serverUrls 逗号分隔的服务地址
+     * @param appCode 应用编码，最多 256 字符
+     * @param authenticator 并发安全的凭证提供方
+     * @throws IllegalArgumentException 服务地址或应用编码无效
+     */
+    public HttpWindJobClient(String serverUrls, String appCode, WindTransportAuthenticator authenticator) {
+        this.basePath = "/tianshu/api/v1/apps/" + segment(appCode);
+        this.server = new ServerConnection(serverUrls, authenticator);
+    }
+
+    @Override
+    public WindJobView saveJob(WindJobDefinition definition, boolean overwrite) {
+        JsonNode data = call("POST", "/jobs?overwrite=" + overwrite, definition, definition.jobCode(), null);
+        return decode(data, WindJobView.class, definition.jobCode(), null);
+    }
+
+    @Override
+    public void enableJob(String jobCode) {
+        call("POST", "/jobs/" + segment(jobCode) + "/enable", null, jobCode, null);
+    }
+
+    @Override
+    public void disableJob(String jobCode) {
+        call("POST", "/jobs/" + segment(jobCode) + "/disable", null, jobCode, null);
+    }
+
+    @Override
+    public void deleteJob(String jobCode) {
+        call("DELETE", "/jobs/" + segment(jobCode), null, jobCode, null);
+    }
+
+    @Override
+    public String triggerJob(String jobCode, Map<String, Object> parameters, @Nullable Duration delay,
+                             @Nullable String requestId) {
+        if (requestId != null && (requestId.isBlank() || requestId.codePointCount(0, requestId.length()) > 256)) {
+            throw new IllegalArgumentException("requestId 不能为空白或超过 256 字符");
+        }
+        if (delay != null && delay.isNegative()) {
+            throw new IllegalArgumentException("delay 不能为负数");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        if (!parameters.isEmpty()) {
+            body.put("parameters", Map.copyOf(parameters));
+        }
+        if (delay != null) {
+            body.put("delay", delay);
+        }
+        if (requestId != null) {
+            body.put("requestId", requestId);
+        }
+        String path = "/jobs/" + segment(jobCode) + "/trigger";
+        return call("POST", path, body.isEmpty() ? null : body, jobCode, null).asString();
+    }
+
+    @Override
+    public void cancelRun(String runId, @Nullable String reason) {
+        Object body = reason == null ? null : Map.of("reason", reason);
+        call("POST", "/runs/" + segment(runId) + "/cancel", body, null, runId);
+    }
+
+    @Override
+    public String rerun(String runId, RerunScope scope, @Nullable String requestId) {
+        Map<String, Object> body = requestId == null
+                ? Map.of("scope", scope)
+                : Map.of("scope", scope, "requestId", requestId);
+        return call("POST", "/runs/" + segment(runId) + "/rerun", body, null, runId).asString();
+    }
+
+    @Override
+    public Optional<WindJobView> findJob(String jobCode) {
+        JsonNode data = call("GET", "/jobs/" + segment(jobCode), null, jobCode, null);
+        if (data.isMissingNode()) {
+            return Optional.empty();
+        }
+        return Optional.of(decode(data, WindJobView.class, jobCode, null));
+    }
+
+    @Override
+    public Optional<WindJobRunView> findRun(String runId) {
+        JsonNode data = call("GET", "/runs/" + segment(runId), null, null, runId);
+        if (data.isMissingNode()) {
+            return Optional.empty();
+        }
+        return Optional.of(decode(data, WindJobRunView.class, null, runId));
+    }
+
+    private JsonNode call(String method, String path, @Nullable Object body,
+                          @Nullable String jobCode, @Nullable String runId) {
+        try {
+            HttpResponse<byte[]> response = server.send(method, basePath + path, body, ServerConnection.REQUEST_TIMEOUT);
+            if (response.statusCode() == 404 && "GET".equals(method)) {
+                return MissingNode.getInstance();
+            }
+            if (response.statusCode() >= 400) {
+                throw ServerConnection.rejection(response, jobCode, runId);
+            }
+            JsonNode envelope = ServerConnection.JSON.readTree(response.body());
+            if (!envelope.path("success").asBoolean(false)) {
+                throw ServerConnection.rejection(response, jobCode, runId);
+            }
+            return envelope.path("data");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new WindJobException("管理请求被中断", ex, "INTERRUPTED", jobCode, runId);
+        } catch (IOException | JacksonException ex) {
+            throw new WindJobException("管理请求未获有效响应", ex, "TRANSPORT_ERROR", jobCode, runId);
+        }
+    }
+
+    private static <T> T decode(JsonNode data, Class<T> type, @Nullable String jobCode, @Nullable String runId) {
+        try {
+            return ServerConnection.JSON.treeToValue(data, type);
+        } catch (JacksonException ex) {
+            throw new WindJobException("无法解析管理响应", ex, "INVALID_RESPONSE", jobCode, runId);
+        }
+    }
+
+    private static String segment(String value) {
+        if (value.isBlank() || value.codePointCount(0, value.length()) > 256) {
+            throw new IllegalArgumentException("资源标识不能为空白或超过 256 字符");
+        }
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    @Override
+    public void close() {
+        server.close();
+    }
+}

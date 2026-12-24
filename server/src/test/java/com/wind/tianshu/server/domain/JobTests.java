@@ -1,114 +1,119 @@
 package com.wind.tianshu.server.domain;
 
-import com.wind.tianshu.server.domain.enums.MisfirePolicy;
+import com.wind.tianshu.core.WindJobShard;
+import com.wind.tianshu.core.definition.WindJobDefinition;
+import com.wind.tianshu.core.definition.WindJobDispatch.PlannedSlice;
+import com.wind.tianshu.core.definition.WindJobRetryPolicy;
+import com.wind.tianshu.core.enums.AttemptStatus;
+import com.wind.tianshu.core.enums.JobRunStatus;
+import com.wind.tianshu.core.enums.ShardStatus;
+import com.wind.tianshu.core.enums.TriggerType;
+import com.wind.tianshu.core.protocol.enums.AttemptDirective;
+import com.wind.tianshu.server.spi.WindJobTriggerStrategy;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JobTests {
 
-    private static final JobKey KEY = new JobKey("order", "settle");
+    private static final Instant NOW = Instant.EPOCH;
+    private static final Duration LEASE = Duration.ofSeconds(30);
+    private static final WindJobRetryPolicy RETRY = WindJobRetryPolicy.of(1, Duration.ofSeconds(4), true);
 
-    private static final Duration THRESHOLD = Duration.ofSeconds(30);
-
-    /**
-     * 每分钟整点执行的任务，从 10:00:30 开始计算，下一个计划时刻是 10:01:00。
-     */
     @Test
-    void testCreateEnabledComputesNextFireTime() {
-        Job job = Job.create(KEY, everyMinute(MisfirePolicy.FIRE_ONCE), true, at("10:00:30"));
-
-        assertEquals(at("10:01:00"), job.nextFireTime());
+    void testDefinitionAndCompletionControlDelayCursor() {
+        WindJobTriggerStrategy strategy = WindJobTriggerStrategy.withDefaults();
+        WindJobDefinition definition = WindJobDefinition.builder("sync").fixedDelay(LEASE).build();
+        JobKey key = new JobKey("orders", "sync");
+        Job enabled = Job.configure(key, definition, 1, false, strategy, NOW);
+        assertEquals(NOW.plus(LEASE), enabled.nextTriggerAt());
+        Job waiting = Job.configure(key, definition, 2, true, strategy, NOW);
+        assertNull(waiting.nextTriggerAt());
+        assertEquals(NOW.plusSeconds(40), waiting.afterCompletion(strategy, NOW.plusSeconds(10)).nextTriggerAt());
+        Job disabled = Job.configure(key, definition.withEnabled(false), 3, false, strategy, NOW);
+        assertNull(disabled.nextTriggerAt());
+        assertNull(disabled.afterCompletion(strategy, NOW));
     }
 
-    /**
-     * 停用的任务和只能手动触发的任务没有下一个计划时刻。
-     */
     @Test
-    void testDisabledOrManualJobHasNoNextFireTime() {
-        Job disabled = Job.create(KEY, everyMinute(MisfirePolicy.FIRE_ONCE), false, at("10:00:30"));
-        Job manual = Job.create(KEY, JobConfig.builder("settle").build(), true, at("10:00:30"));
-
-        assertNull(disabled.nextFireTime());
-        assertNull(manual.nextFireTime());
-        assertFalse(manual.isDue(at("23:59:59")));
+    void testRunAggregatesOnlyOnceAndRetainsFirstTerminalTime() {
+        WindJobDefinition definition = WindJobDefinition.builder("sync").manual().sharding(2).build();
+        JobRun run = JobRun.start("orders", definition, TriggerType.MANUAL, "manual", NOW, NOW, null);
+        assertThrows(IllegalArgumentException.class, () -> run.aggregate(Set.of(), NOW));
+        assertSame(run, run.aggregate(Set.of(ShardStatus.PENDING, ShardStatus.FAILED), NOW));
+        JobRun terminal = run.aggregate(Set.of(ShardStatus.CANCELLED, ShardStatus.FAILED), NOW);
+        assertEquals(JobRunStatus.FAILED, terminal.status());
+        assertSame(terminal, terminal.aggregate(Set.of(ShardStatus.SUCCEEDED), NOW.plus(LEASE)));
+        assertSame(terminal, terminal.cancel(NOW.plus(LEASE)));
+        assertEquals(NOW, terminal.completedAt());
     }
 
-    /**
-     * 偏差在阈值内正常触发，计划时刻保持原值，下一个计划时刻推进一分钟。
-     */
     @Test
-    void testPlanFireOnTime() {
-        Job job = Job.create(KEY, everyMinute(MisfirePolicy.SKIP), true, at("10:00:30"));
-
-        Job.FirePlan plan = job.planFire(at("10:01:05"), THRESHOLD);
-
-        assertEquals(at("10:01:00"), plan.scheduledTime());
-        assertEquals(at("10:02:00"), plan.advanced().nextFireTime());
+    void testFirstStopReasonAndExpiredFenceWinAtTheBoundary() {
+        ShardTask held = pending().claim("w", NOW, LEASE, Duration.ofSeconds(5));
+        Instant timeout = NOW.plusSeconds(5);
+        assertEquals(AttemptDirective.CONTINUE, held.evaluateDirective(timeout.minusMillis(1), null));
+        assertEquals(AttemptDirective.TIMEOUT, held.evaluateDirective(timeout, null));
+        assertEquals(AttemptDirective.CANCEL, held.evaluateDirective(timeout, timeout.minusMillis(1)));
+        assertEquals(AttemptDirective.TIMEOUT, held.evaluateDirective(timeout.plusSeconds(2), timeout.plusSeconds(1)));
+        assertEquals(AttemptDirective.FENCED, held.evaluateDirective(NOW.plus(LEASE), timeout));
     }
 
-    /**
-     * 错过多次触发时，FIRE_ONCE 只补跑最早的一次，并从当前时刻计算下一次。
-     */
     @Test
-    void testPlanFireWithMisfireFiresOnce() {
-        Job job = Job.create(KEY, everyMinute(MisfirePolicy.FIRE_ONCE), true, at("10:00:30"));
-
-        Job.FirePlan plan = job.planFire(at("10:05:10"), THRESHOLD);
-
-        assertEquals(at("10:01:00"), plan.scheduledTime());
-        assertEquals(at("10:06:00"), plan.advanced().nextFireTime());
+    void testLostAndShutdownDoNotConsumeBusinessRetries() {
+        ShardTask held = pending().claim("w", NOW, LEASE, null);
+        ShardTask lost = held.settle(AttemptStatus.LOST, false, false, RETRY, 1, NOW);
+        assertEquals(1, lost.failoverCount());
+        assertEquals(0, lost.failureCount());
+        ShardTask second = lost.claim("other", NOW, LEASE, null);
+        assertEquals(2, second.attemptEpoch());
+        assertEquals(ShardStatus.FAILED, second.settle(AttemptStatus.LOST, false, false, RETRY, 1, NOW).status());
+        ShardTask returned = second.settle(AttemptStatus.WORKER_SHUTDOWN, false, false, RETRY, 1, NOW);
+        assertEquals(ShardStatus.PENDING, returned.status());
+        assertEquals(1, returned.failoverCount());
+        assertEquals(0, returned.failureCount());
+        ShardTask failed = returned.claim("next", NOW, LEASE, null)
+                .settle(AttemptStatus.FAILED, true, false, RETRY, 1, NOW);
+        assertEquals(1, failed.failureCount());
+        assertEquals(NOW.plusSeconds(4), failed.availableAt());
+        assertThrows(IllegalStateException.class, () -> failed.claim("early", NOW, LEASE, null));
+        ShardTask retry = failed.claim("last", failed.availableAt(), LEASE, null);
+        assertEquals(ShardStatus.FAILED, retry.settle(AttemptStatus.TIMED_OUT, true, false, RETRY, 1, NOW).status());
     }
 
-    /**
-     * 错过触发时，SKIP 不创建运行，只推进下一个计划时刻。
-     */
     @Test
-    void testPlanFireWithMisfireSkips() {
-        Job job = Job.create(KEY, everyMinute(MisfirePolicy.SKIP), true, at("10:00:30"));
-
-        Job.FirePlan plan = job.planFire(at("10:05:10"), THRESHOLD);
-
-        assertNull(plan.scheduledTime());
-        assertEquals(at("10:06:00"), plan.advanced().nextFireTime());
+    void testBroadcastCannotChangeOwnerEvenOnShutdown() {
+        ShardTask target = ShardTask.pending("broadcast", new PlannedSlice(WindJobShard.SINGLE, "east"), NOW);
+        assertThrows(IllegalArgumentException.class, () -> target.claim("west", NOW, LEASE, null));
+        ShardTask held = target.claim("east", NOW, LEASE, null);
+        assertFalse(held.isUnconfirmedBefore(NOW.minusMillis(1)));
+        for (AttemptStatus reason : List.of(AttemptStatus.WORKER_SHUTDOWN, AttemptStatus.LOST)) {
+            ShardTask failed = held.settle(reason, false, false, RETRY, 3, NOW);
+            assertEquals(ShardStatus.FAILED, failed.status());
+            assertEquals(0, failed.failureCount());
+            assertNull(failed.leaseOwner());
+        }
     }
 
-    /**
-     * 未到期的任务不能计算触发计划。
-     */
     @Test
-    void testPlanFireWithNotDueThrows() {
-        Job job = Job.create(KEY, everyMinute(MisfirePolicy.SKIP), true, at("10:00:30"));
-
-        assertThrows(IllegalStateException.class, () -> job.planFire(at("10:00:59"), THRESHOLD));
+    void testUtf8ByteLimitAcrossHeartbeatsRetainsCompleteLinesAndMarker() {
+        String line = "中".repeat(20000);
+        AttemptLogs logs = new AttemptLogs(List.of()).append(List.of(line));
+        AttemptLogs limited = logs.append(List.of("🛰".repeat(2000)));
+        assertEquals(List.of(line, "[TRUNCATED]"), limited.lines());
+        assertSame(limited, limited.append(List.of("ignored")));
     }
 
-    /**
-     * 重新启用从当前时刻开始计算，停用期间错过的触发不补跑。
-     */
-    @Test
-    void testEnableAfterDisableStartsFromNow() {
-        Job job = Job.create(KEY, everyMinute(MisfirePolicy.FIRE_ONCE), true, at("10:00:30")).disable();
-
-        Job enabled = job.enable(at("12:30:10"));
-
-        assertTrue(enabled.enabled());
-        assertEquals(at("12:31:00"), enabled.nextFireTime());
-    }
-
-    private static JobConfig everyMinute(MisfirePolicy misfire) {
-        return JobConfig.builder("settle").cron("0 * * * * *").zoneId(ZoneOffset.UTC).misfire(misfire).build();
-    }
-
-    private static Instant at(String time) {
-        return Instant.parse("2026-12-23T" + time + "Z");
+    private static ShardTask pending() {
+        return ShardTask.pending("run", new PlannedSlice(WindJobShard.SINGLE, null), NOW);
     }
 }

@@ -1,105 +1,121 @@
 package com.wind.tianshu.server.domain;
 
-import com.wind.tianshu.server.domain.enums.MisfirePolicy;
+import com.wind.tianshu.core.client.WindJobView;
+import com.wind.tianshu.core.definition.WindJobDefinition;
+import com.wind.tianshu.core.enums.OverlapPolicy;
+import com.wind.tianshu.server.spi.WindJobTriggerStrategy;
+import com.wind.tianshu.server.spi.WindJobTriggerStrategy.TriggerEvaluation;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Objects;
 
 /**
- * 任务定义。
- * <p>
- * {@code nextFireTime} 是下一个计划时刻：停用或未配置 Cron 时为空。多个 Server 并发触发时，
- * 以 {@code version} 为条件推进它，只有推进成功的一方创建运行。
+ * 作业定义与计划游标领域实体。只有定义变化才推进配置版本，计划到期扫描独立比较原计划时间点。
  *
- * @param key          任务身份
- * @param config       任务配置
- * @param enabled      是否启用计划触发；停用不影响手动触发与在途运行
- * @param nextFireTime 下一个计划时刻
- * @param version      乐观锁版本，由存储在每次更新时递增
- * @author wuxp
- * @since 2026-12-23
+ * @param key               应用内唯一作业身份
+ * @param definition        当前生效的调度定义
+ * @param version           从 1 开始的配置版本
+ * @param nextTriggerAt     下次计划触发时刻，为空时不参与自动到期扫描
+ * @param bufferedTriggerAt 重叠策略为 {@code BUFFER_ONE} 时保留的最近待补发计划触发时刻
  */
 @NullMarked
-public record Job(JobKey key, JobConfig config, boolean enabled, @Nullable Instant nextFireTime, long version) {
+public record Job(JobKey key, WindJobDefinition definition, long version,
+                  @Nullable Instant nextTriggerAt, @Nullable Instant bufferedTriggerAt) {
 
-    /**
-     * 新建任务，版本从 0 开始。
-     *
-     * @param key     任务身份
-     * @param config  任务配置
-     * @param enabled 是否启用
-     * @param now     当前时刻
-     * @return 新任务
-     */
-    public static Job create(JobKey key, JobConfig config, boolean enabled, Instant now) {
-        return new Job(key, config, enabled, enabled ? config.nextFireTime(now) : null, 0L);
-    }
-
-    /**
-     * 替换配置。启用状态下从当前时刻重新计算下一个计划时刻。
-     *
-     * @param newConfig 新配置
-     * @param now       当前时刻
-     * @return 更新后的任务
-     */
-    public Job reconfigure(JobConfig newConfig, Instant now) {
-        return new Job(key, newConfig, enabled, enabled ? newConfig.nextFireTime(now) : null, version);
-    }
-
-    /**
-     * 启用计划触发，从当前时刻开始计算；停用期间错过的触发不补跑。
-     *
-     * @param now 当前时刻
-     * @return 更新后的任务
-     */
-    public Job enable(Instant now) {
-        return new Job(key, config, true, config.nextFireTime(now), version);
-    }
-
-    /**
-     * @return 停用后的任务
-     */
-    public Job disable() {
-        return new Job(key, config, false, null, version);
-    }
-
-    /**
-     * @param now 当前时刻
-     * @return 是否到了计划触发时刻
-     */
-    public boolean isDue(Instant now) {
-        return enabled && nextFireTime != null && !nextFireTime.isAfter(now);
-    }
-
-    /**
-     * 计算本次到期的触发：偏差不超过容忍阈值时正常触发；超过时按错过策略补跑一次或跳过。
-     * 无论是否触发，下一个计划时刻都从当前时刻重新计算，错过的多次触发至多补一次。
-     *
-     * @param now               当前时刻
-     * @param misfireThreshold  触发偏差的容忍阈值
-     * @return 触发计划
-     * @throws IllegalStateException 任务尚未到期
-     */
-    public FirePlan planFire(Instant now, Duration misfireThreshold) {
-        if (!isDue(now)) {
-            throw new IllegalStateException("任务尚未到期：" + key);
+    public Job {
+        if (!key.jobCode().equals(definition.jobCode()) || version < 1) {
+            throw new IllegalArgumentException("作业身份或版本不合法");
         }
-        Instant scheduled = Objects.requireNonNull(nextFireTime);
-        boolean onTime = !scheduled.plus(misfireThreshold).isBefore(now);
-        boolean fire = onTime || config.misfire() == MisfirePolicy.FIRE_ONCE;
-        Job advanced = new Job(key, config, enabled, config.nextFireTime(now), version);
-        return new FirePlan(fire ? scheduled : null, advanced);
+        if (!definition.enabled() && (nextTriggerAt != null || bufferedTriggerAt != null)) {
+            throw new IllegalArgumentException("停用的作业不能保留计划");
+        }
     }
 
     /**
-     * 一次到期处理的结果。
+     * 根据新定义初始化计划游标，停用或完成驱动型作业存在在途运行时冻结下次计划。
      *
-     * @param scheduledTime 本次触发的计划时刻；为空表示跳过
-     * @param advanced      推进了下一个计划时刻的任务
+     * @param key        作业身份
+     * @param definition 已归一化的调度定义
+     * @param version    此次写入的配置版本
+     * @param running    当前是否已有在途运行
+     * @param strategy   触发计算策略
+     * @param now        权威当前时刻
+     * @return 无缓冲积压的新作业配置
+     * @throws IllegalArgumentException 不支持该触发器类型或触发表达式非法
      */
-    public record FirePlan(@Nullable Instant scheduledTime, Job advanced) {
+    public static Job configure(JobKey key, WindJobDefinition definition, long version, boolean running,
+                                WindJobTriggerStrategy strategy, Instant now) {
+        strategy.validate(definition.trigger());
+        Instant next = null;
+        boolean awaitingCompletion = running && strategy.isCompletionBased(definition.trigger());
+        if (definition.enabled() && !awaitingCompletion) {
+            next = strategy.nextTriggerTime(definition.trigger(), now);
+        }
+        return new Job(key, definition, version, next, null);
+    }
+
+    /**
+     * 评估一次计划到期点：错过补偿裁决先于重叠裁决，多次重叠仅保留最新一个待补发计划时刻。
+     *
+     * @param strategy 触发计算策略
+     * @param now      扫描权威时刻
+     * @param grace    允许的轮询抖动容忍窗口
+     * @param running  当前作业是否存在未结束的运行
+     * @return 本轮计划游标推进与待触发计划
+     */
+    public Plan evaluate(WindJobTriggerStrategy strategy, Instant now, Duration grace, boolean running) {
+        TriggerEvaluation due = strategy.evaluateDue(definition.trigger(), nextTriggerAt, now, grace);
+        Instant fire = due.shouldFire() ? due.scheduledAt() : null;
+        Instant buffer = bufferedTriggerAt;
+        OverlapPolicy overlap = definition.trigger().overlapPolicy();
+        if (fire != null && running && overlap != OverlapPolicy.ALLOW) {
+            if (overlap == OverlapPolicy.BUFFER_ONE) {
+                buffer = fire;
+            }
+            fire = null;
+        }
+        return new Plan(due.nextTriggerAt(), buffer, fire);
+    }
+
+    /**
+     * 作业最后一个在途运行收口后优先补发缓冲计划点，否则按完成时刻推进完成驱动型计划。
+     *
+     * @param strategy 触发计算策略
+     * @param now      完成权威时刻
+     * @return 应写回的后续计划，无需变更时返回 {@code null}
+     */
+    public @Nullable Plan afterCompletion(WindJobTriggerStrategy strategy, Instant now) {
+        if (!definition.enabled()) {
+            return null;
+        }
+        if (bufferedTriggerAt != null) {
+            return new Plan(nextTriggerAt, null, bufferedTriggerAt);
+        }
+        if (strategy.isCompletionBased(definition.trigger())) {
+            return new Plan(strategy.nextTriggerTime(definition.trigger(), now), null, null);
+        }
+        return null;
+    }
+
+    /**
+     * 投影为对外只读的作业状态视图。
+     *
+     * @return 作业管理状态视图
+     */
+    public WindJobView view() {
+        return new WindJobView(key.appCode(), definition, version, nextTriggerAt, bufferedTriggerAt);
+    }
+
+    /**
+     * 同一事务内原子写回的计划游标推进结果（{@code scheduledAt} 为空表示仅推进游标不创建新运行）。
+     *
+     * @param nextTriggerAt     更新后的下次计划触发时刻
+     * @param bufferedTriggerAt 更新后的缓冲待补发计划触发时刻
+     * @param scheduledAt       本轮立即触发创建运行的计划时间窗基准
+     */
+    public record Plan(@Nullable Instant nextTriggerAt, @Nullable Instant bufferedTriggerAt,
+                       @Nullable Instant scheduledAt) {
     }
 }

@@ -9,7 +9,7 @@ server {
     # Ant Design 在运行时注入样式；脚本仍只允许同源资源，不能执行内联脚本。
     add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
 
-    location /management/v1/ {
+    location /tianshu/api/v1/ {
         # 不带 URI 后缀，保留原始百分号编码和查询参数。
         proxy_pass ${TIANSHU_SERVER_URL};
         proxy_connect_timeout 5s;

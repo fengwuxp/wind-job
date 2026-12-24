@@ -10,34 +10,32 @@ import javax.sql.DataSource;
 import java.sql.DatabaseMetaData;
 
 /**
- * 按数据库类型初始化表结构。脚本使用 {@code IF NOT EXISTS}，重复执行是安全的。
- *
- * @author wuxp
- * @since 2026-12-23
+ * 启动时根据 JDBC 元数据选择方言，仅创建缺失的表，不迁移旧结构。
  */
 @NullMarked
 public final class StoreSchema {
 
     private StoreSchema() {
+        throw new AssertionError();
     }
 
     /**
-     * 创建缺失的表与索引，不修改已有数据。
+     * 初始化当前数据源。重复执行保留已有运行和租约。
      *
-     * @param dataSource 调度数据库
-     * @throws IllegalStateException 数据库类型尚未支持
+     * @param dataSource 调度数据源
+     * @return 与库匹配的方言，供权威时钟使用
+     * @throws IllegalStateException 无法识别数据库
      */
-    public static void initialize(DataSource dataSource) {
-        String product = databaseProduct(dataSource);
-        if (!"H2".equals(product)) {
-            throw new IllegalStateException("暂不支持的数据库：" + product);
-        }
-        new ResourceDatabasePopulator(new ClassPathResource("tianshu/schema-h2.sql")).execute(dataSource);
-    }
-
-    private static String databaseProduct(DataSource dataSource) {
+    public static JdbcSqlDialect initialize(DataSource dataSource) {
         try {
-            return JdbcUtils.extractDatabaseMetaData(dataSource, DatabaseMetaData::getDatabaseProductName);
+            String product = JdbcUtils.extractDatabaseMetaData(dataSource, DatabaseMetaData::getDatabaseProductName);
+            JdbcSqlDialect dialect = switch (product) {
+                case "H2" -> new H2SqlDialect();
+                case "MySQL" -> new MySqlDialect();
+                default -> throw new IllegalStateException("不支持的调度数据库 " + product);
+            };
+            new ResourceDatabasePopulator(new ClassPathResource(dialect.schemaResource())).execute(dataSource);
+            return dialect;
         } catch (MetaDataAccessException e) {
             throw new IllegalStateException("无法读取数据库类型", e);
         }

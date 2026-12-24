@@ -1,75 +1,91 @@
--- 天枢 H2 表结构。时间统一以毫秒时间戳保存，避免不同数据库与驱动的时区差异。
+-- H2 字符串按 UTF-16 长度存储，标识列为补充字符保留两个代码单元。
 CREATE TABLE IF NOT EXISTS tianshu_job (
-    app          VARCHAR(128) NOT NULL,
-    name         VARCHAR(128) NOT NULL,
-    config       CLOB         NOT NULL,
-    enabled      BOOLEAN      NOT NULL,
-    next_fire_at BIGINT,
-    version      BIGINT       NOT NULL,
-    created_at   BIGINT       NOT NULL,
-    updated_at   BIGINT       NOT NULL,
-    PRIMARY KEY (app, name)
+    app_code VARCHAR(512) NOT NULL,
+    job_code VARCHAR(512) NOT NULL,
+    definition CLOB NOT NULL,
+    version BIGINT NOT NULL,
+    next_trigger_at BIGINT,
+    buffered_trigger_at BIGINT,
+    PRIMARY KEY (app_code, job_code)
 );
-CREATE INDEX IF NOT EXISTS idx_tianshu_job_due ON tianshu_job (next_fire_at);
+CREATE INDEX IF NOT EXISTS idx_job_due ON tianshu_job (next_trigger_at);
 
 CREATE TABLE IF NOT EXISTS tianshu_run (
-    run_id           VARCHAR(64)  NOT NULL,
-    app              VARCHAR(128) NOT NULL,
-    job_name         VARCHAR(128) NOT NULL,
-    trigger_type     VARCHAR(16)  NOT NULL,
-    trigger_key      VARCHAR(80)  NOT NULL,
-    scheduled_at     BIGINT       NOT NULL,
-    config           CLOB         NOT NULL,
-    state            VARCHAR(16)  NOT NULL,
-    cancel_requested BOOLEAN      NOT NULL,
-    rerun_of         VARCHAR(64),
-    created_at       BIGINT       NOT NULL,
-    finished_at      BIGINT,
+    run_id VARCHAR(36) NOT NULL,
+    app_code VARCHAR(512) NOT NULL,
+    job_code VARCHAR(512) NOT NULL,
+    snapshot_json CLOB NOT NULL,
+    trigger_type VARCHAR(16) NOT NULL,
+    trigger_key VARCHAR(64) NOT NULL,
+    scheduled_at BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    cancel_requested_at BIGINT,
+    completed_at BIGINT,
+    source_run_id VARCHAR(36),
     PRIMARY KEY (run_id),
-    CONSTRAINT uk_tianshu_run_trigger UNIQUE (app, job_name, trigger_key)
+    CONSTRAINT uk_run_trigger UNIQUE (app_code, job_code, trigger_key)
 );
-CREATE INDEX IF NOT EXISTS idx_tianshu_run_job ON tianshu_run (app, job_name, created_at);
-CREATE INDEX IF NOT EXISTS idx_tianshu_run_state ON tianshu_run (app, job_name, state);
+CREATE INDEX IF NOT EXISTS idx_run_job ON tianshu_run (app_code, job_code, status);
+CREATE INDEX IF NOT EXISTS idx_run_history ON tianshu_run (app_code, created_at);
 
 CREATE TABLE IF NOT EXISTS tianshu_shard (
-    run_id        VARCHAR(64)   NOT NULL,
-    shard_index   INT           NOT NULL,
-    app           VARCHAR(128)  NOT NULL,
-    job_name      VARCHAR(128)  NOT NULL,
-    handler       VARCHAR(128)  NOT NULL,
-    parameter     VARCHAR(1024) NOT NULL,
-    state         VARCHAR(16)   NOT NULL,
-    attempt_no    INT           NOT NULL,
-    failure_count INT           NOT NULL,
-    worker_id     VARCHAR(160),
-    claimed_at    BIGINT,
-    lease_until   BIGINT,
-    deadline_at   BIGINT,
-    available_at  BIGINT        NOT NULL,
+    run_id VARCHAR(36) NOT NULL,
+    shard_index INT NOT NULL,
+    shard_total INT NOT NULL,
+    shard_parameter CLOB,
+    app_code VARCHAR(512) NOT NULL,
+    handler_name VARCHAR(512) NOT NULL,
+    target_worker_id VARCHAR(1024),
+    status VARCHAR(16) NOT NULL,
+    attempt_epoch BIGINT NOT NULL,
+    failure_count INT NOT NULL,
+    failover_count INT NOT NULL,
+    available_at BIGINT NOT NULL,
+    lease_owner VARCHAR(1024),
+    claimed_at BIGINT,
+    lease_expire_at BIGINT,
+    deadline_at BIGINT,
+    confirmed BOOLEAN NOT NULL,
     PRIMARY KEY (run_id, shard_index)
 );
-CREATE INDEX IF NOT EXISTS idx_tianshu_shard_claim ON tianshu_shard (app, state, available_at);
-CREATE INDEX IF NOT EXISTS idx_tianshu_shard_worker ON tianshu_shard (worker_id, state);
-CREATE INDEX IF NOT EXISTS idx_tianshu_shard_lease ON tianshu_shard (state, lease_until);
+CREATE INDEX IF NOT EXISTS idx_shard_claim ON tianshu_shard (app_code, status, available_at);
+CREATE INDEX IF NOT EXISTS idx_shard_held ON tianshu_shard (lease_owner, status);
+CREATE INDEX IF NOT EXISTS idx_shard_expire ON tianshu_shard (status, lease_expire_at);
 
 CREATE TABLE IF NOT EXISTS tianshu_attempt (
-    run_id      VARCHAR(64)   NOT NULL,
-    shard_index INT           NOT NULL,
-    attempt_no  INT           NOT NULL,
-    worker_id   VARCHAR(160)  NOT NULL,
-    started_at  BIGINT        NOT NULL,
-    ended_at    BIGINT,
-    outcome     VARCHAR(16),
-    error       VARCHAR(2000),
-    PRIMARY KEY (run_id, shard_index, attempt_no)
+    run_id VARCHAR(36) NOT NULL,
+    shard_index INT NOT NULL,
+    attempt_epoch BIGINT NOT NULL,
+    worker_id VARCHAR(1024) NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    started_at BIGINT NOT NULL,
+    completed_at BIGINT,
+    error_message CLOB,
+    trace_id VARCHAR(36) NOT NULL,
+    logs_json CLOB,
+    PRIMARY KEY (run_id, shard_index, attempt_epoch)
 );
 
 CREATE TABLE IF NOT EXISTS tianshu_worker (
-    app            VARCHAR(128)  NOT NULL,
-    worker_id      VARCHAR(160)  NOT NULL,
-    handlers       VARCHAR(4000) NOT NULL,
-    capacity       INT           NOT NULL,
-    last_heartbeat BIGINT        NOT NULL,
-    PRIMARY KEY (app, worker_id)
+    app_code VARCHAR(512) NOT NULL,
+    worker_id VARCHAR(1024) NOT NULL,
+    handlers CLOB NOT NULL,
+    capacity INT NOT NULL,
+    last_heartbeat_at BIGINT NOT NULL,
+    heartbeat_seq BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (app_code, worker_id)
 );
-CREATE INDEX IF NOT EXISTS idx_tianshu_worker_heartbeat ON tianshu_worker (last_heartbeat);
+CREATE INDEX IF NOT EXISTS idx_worker_active ON tianshu_worker (last_heartbeat_at);
+
+CREATE TABLE IF NOT EXISTS tianshu_audit (
+    audit_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    app_code VARCHAR(512) NOT NULL,
+    job_code VARCHAR(512) NOT NULL,
+    run_id VARCHAR(36),
+    action_name VARCHAR(32) NOT NULL,
+    operator_name VARCHAR(512) NOT NULL,
+    reason CLOB,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_app ON tianshu_audit (app_code, audit_id);

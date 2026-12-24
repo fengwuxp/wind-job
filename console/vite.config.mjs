@@ -8,9 +8,18 @@ export default defineConfig(({ mode }) => {
       || target.pathname !== '/' || target.search || target.hash) {
     throw new Error('TIANSHU_SERVER_URL 必须是 HTTP/HTTPS 根地址');
   }
-  const proxy = { '/management/v1/': { target: target.origin, changeOrigin: true, proxyTimeout: 15000 } };
+  const proxy = { '/tianshu/api/v1/': { target: target.origin, changeOrigin: true, proxyTimeout: 15000 } };
   return {
     plugins: [react()],
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [{ name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }],
+          },
+        },
+      },
+    },
     server: { host: '127.0.0.1', port: 8090, strictPort: true, proxy },
     preview: {
       host: '127.0.0.1', port: 8090, strictPort: true, proxy,

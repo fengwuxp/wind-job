@@ -17,6 +17,7 @@ import java.time.Instant;
 final class Millis {
 
     private Millis() {
+        throw new AssertionError();
     }
 
     static @Nullable Long of(@Nullable Instant instant) {

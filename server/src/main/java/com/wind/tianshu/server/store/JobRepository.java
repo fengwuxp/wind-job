@@ -1,92 +1,101 @@
 package com.wind.tianshu.server.store;
 
+import com.wind.tianshu.core.client.WindJobView;
+import com.wind.tianshu.core.definition.WindJobDefinition;
 import com.wind.tianshu.server.domain.Job;
 import com.wind.tianshu.server.domain.JobKey;
 import org.jspecify.annotations.NullMarked;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.jdbc.core.RowMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
 /**
- * 任务定义的持久化。更新与删除以版本为条件，成功后版本加 1。
- *
- * @author wuxp
- * @since 2026-12-23
+ * 作业按应用隔离，改配比较版本，调度同时比较原计划时间。行锁只在调用方事务内有效。
  */
 @NullMarked
 public final class JobRepository {
 
-    private static final String COLUMNS = "app, name, config, enabled, next_fire_at, version";
+    private static final String COLUMNS = "app_code, job_code, definition, version, next_trigger_at, buffered_trigger_at";
+    private static final String BY_KEY = " WHERE app_code = ? AND job_code = ?";
 
-    private final JdbcTemplate jdbc;
-
-    private final ConfigCodec codec;
-
+    private final JdbcOperations jdbc;
+    private final JsonMapper json;
     private final RowMapper<Job> mapper;
 
-    public JobRepository(JdbcTemplate jdbc, ConfigCodec codec) {
+    JobRepository(JdbcOperations jdbc, JsonMapper json) {
         this.jdbc = jdbc;
-        this.codec = codec;
-        this.mapper = (rs, rowNum) -> new Job(new JobKey(rs.getString("app"), rs.getString("name")),
-                codec.read(rs.getString("config")), rs.getBoolean("enabled"), Millis.readNullable(rs, "next_fire_at"),
-                rs.getLong("version"));
+        this.json = json;
+        this.mapper = (rs, row) -> new Job(new JobKey(rs.getString("app_code"), rs.getString("job_code")),
+                json.readValue(rs.getString("definition"), WindJobDefinition.class), rs.getLong("version"),
+                Millis.readNullable(rs, "next_trigger_at"), Millis.readNullable(rs, "buffered_trigger_at"));
+    }
+
+    public void insert(Job job) {
+        jdbc.update("INSERT INTO tianshu_job (" + COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?)",
+                job.key().appCode(), job.key().jobCode(), json.writeValueAsString(job.definition()),
+                job.version(), Millis.of(job.nextTriggerAt()), Millis.of(job.bufferedTriggerAt()));
     }
 
     /**
-     * @param job 新任务
-     * @param now 当前时刻
-     * @throws org.springframework.dao.DuplicateKeyException 任务已存在
-     */
-    public void insert(Job job, Instant now) {
-        jdbc.update("INSERT INTO tianshu_job (" + COLUMNS + ", created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                job.key().app(), job.key().name(), codec.write(job.config()), job.enabled(),
-                Millis.of(job.nextFireTime()), job.version(), now.toEpochMilli(), now.toEpochMilli());
-    }
-
-    public Optional<Job> find(JobKey key) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM tianshu_job WHERE app = ? AND name = ?", mapper,
-                key.app(), key.name()).stream().findFirst();
-    }
-
-    public List<Job> list(String app) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM tianshu_job WHERE app = ? ORDER BY name", mapper, app);
-    }
-
-    /**
-     * 以 {@code job.version()} 为条件写入配置、启用状态与下一个计划时刻。
+     * 查找单个作业。涉及运行聚合的写操作须先锁定对应作业。
      *
-     * @param job 更新后的任务，版本为更新前读到的版本
-     * @param now 当前时刻
-     * @return 条件满足并写入时为 {@code true}
+     * @param key 应用内作业身份
+     * @param lock 是否锁至事务结束
+     * @return 当前定义与计划，不存在返回空
      */
-    public boolean update(Job job, Instant now) {
-        int rows = jdbc.update("UPDATE tianshu_job SET config = ?, enabled = ?, next_fire_at = ?, version = version + 1,"
-                        + " updated_at = ? WHERE app = ? AND name = ? AND version = ?",
-                codec.write(job.config()), job.enabled(), Millis.of(job.nextFireTime()), now.toEpochMilli(),
-                job.key().app(), job.key().name(), job.version());
-        return rows == 1;
+    public Optional<Job> find(JobKey key, boolean lock) {
+        String sql = "SELECT " + COLUMNS + " FROM tianshu_job" + BY_KEY;
+        if (lock) {
+            sql += " FOR UPDATE";
+        }
+        return jdbc.query(sql, mapper, key.appCode(), key.jobCode()).stream().findFirst();
+    }
+
+    public Page<WindJobView> list(String app, int page, int size) {
+        return Page.select(jdbc, COLUMNS, "FROM tianshu_job WHERE app_code = ?", "job_code",
+                (rs, row) -> mapper.mapRow(rs, row).view(), page, size, app);
+    }
+
+    public List<String> apps() {
+        return jdbc.queryForList("SELECT app_code FROM tianshu_job UNION SELECT app_code FROM tianshu_worker"
+                + " UNION SELECT app_code FROM tianshu_run UNION SELECT app_code FROM tianshu_audit ORDER BY app_code",
+                String.class);
+    }
+
+    public boolean replace(Job job, long expectedVersion) {
+        return jdbc.update("UPDATE tianshu_job SET definition = ?, version = ?, next_trigger_at = ?, buffered_trigger_at = ?"
+                        + BY_KEY + " AND version = ?", json.writeValueAsString(job.definition()), job.version(),
+                Millis.of(job.nextTriggerAt()), Millis.of(job.bufferedTriggerAt()), job.key().appCode(),
+                job.key().jobCode(), expectedVersion) == 1;
     }
 
     /**
-     * @param key     任务身份
-     * @param version 期望版本
-     * @return 条件满足并删除时为 {@code true}
+     * 以扫描时的游标和版本竞争计划点。完成驱动的计划允许从空游标恢复。
+     *
+     * @param job 推进前的快照
+     * @param plan 下一计划和缓冲
+     * @return 本事务是否获得写入权
      */
-    public boolean delete(JobKey key, long version) {
-        return jdbc.update("DELETE FROM tianshu_job WHERE app = ? AND name = ? AND version = ?",
-                key.app(), key.name(), version) == 1;
+    public boolean advance(Job job, Job.Plan plan) {
+        String sql = "UPDATE tianshu_job SET next_trigger_at = ?, buffered_trigger_at = ?" + BY_KEY + " AND version = ?";
+        if (job.nextTriggerAt() == null) {
+            return jdbc.update(sql + " AND next_trigger_at IS NULL", Millis.of(plan.nextTriggerAt()),
+                    Millis.of(plan.bufferedTriggerAt()), job.key().appCode(), job.key().jobCode(), job.version()) == 1;
+        }
+        return jdbc.update(sql + " AND next_trigger_at = ?", Millis.of(plan.nextTriggerAt()), Millis.of(plan.bufferedTriggerAt()),
+                job.key().appCode(), job.key().jobCode(), job.version(), job.nextTriggerAt().toEpochMilli()) == 1;
     }
 
-    /**
-     * @param now   当前时刻
-     * @param limit 最多返回条数
-     * @return 已到计划时刻的启用任务，按计划时刻排序
-     */
+    public void delete(JobKey key) {
+        jdbc.update("DELETE FROM tianshu_job" + BY_KEY, key.appCode(), key.jobCode());
+    }
+
     public List<Job> findDue(Instant now, int limit) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM tianshu_job WHERE enabled = TRUE AND next_fire_at <= ?"
-                + " ORDER BY next_fire_at LIMIT ?", mapper, now.toEpochMilli(), limit);
+        return jdbc.query("SELECT " + COLUMNS + " FROM tianshu_job WHERE next_trigger_at <= ?"
+                + " ORDER BY next_trigger_at, app_code, job_code LIMIT ?", mapper, now.toEpochMilli(), limit);
     }
 }

@@ -17,17 +17,21 @@
     <dependencies>
         <dependency>
             <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-api</artifactId>
+            <artifactId>wind-tianshu-core</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>
-            <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-protocol</artifactId>
-            <version>${project.version}</version>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
         </dependency>
         <dependency>
             <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <optional>true</optional>
         </dependency>
     </dependencies>
 </project>

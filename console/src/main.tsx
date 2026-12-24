@@ -7,7 +7,10 @@ import './styles.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <ConfigProvider locale={zhCN} theme={{ token: { colorPrimary: '#2459c4', borderRadius: 6, fontSize: 14, fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif' } }}>
+    <ConfigProvider locale={zhCN} theme={{ token: {
+      colorPrimary: '#3559d8', colorError: '#be3649', borderRadius: 7, controlHeight: 36, fontSize: 14,
+      fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
+    } }}>
       <App />
     </ConfigProvider>
   </React.StrictMode>,

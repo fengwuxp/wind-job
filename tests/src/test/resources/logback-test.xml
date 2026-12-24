@@ -1,0 +1,15 @@
+<configuration>
+    <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>WARN</level>
+        </filter>
+        <encoder>
+            <pattern>%level %logger %msg%n</pattern>
+        </encoder>
+    </appender>
+    <!-- 批量 INFO 日志由 Worker 采集，测试输出仅保留告警和错误。 -->
+    <logger name="order.export" level="INFO"/>
+    <root level="WARN">
+        <appender-ref ref="console"/>
+    </root>
+</configuration>

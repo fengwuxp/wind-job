@@ -1,5 +1,7 @@
 package com.wind.tianshu.server.service;
 
+import com.wind.tianshu.server.spi.WindJobTriggerStrategy;
+import com.wind.tianshu.server.spi.WindShardAllocationStrategy;
 import com.wind.tianshu.server.store.Store;
 import com.wind.tianshu.server.store.StoreSchema;
 import org.h2.jdbcx.JdbcDataSource;
@@ -10,11 +12,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
-import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneId;
-import java.time.ZoneOffset;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -26,24 +24,13 @@ final class TestScheduler {
 
     static final Instant START = Instant.parse("2026-12-23T10:00:00Z");
 
-    final MutableClock clock = new MutableClock(START);
+    final AtomicReference<Instant> clock = new AtomicReference<>(START);
 
     final AtomicInteger statements = new AtomicInteger();
 
-    final SchedulerSettings settings = new SchedulerSettings(Duration.ofSeconds(30), Duration.ofSeconds(10),
-            Duration.ofSeconds(30), Duration.ofSeconds(30), Duration.ofSeconds(1), Duration.ofMinutes(5), 100);
-
     final Store store;
 
-    final JobService jobs;
-
-    final RunService runs;
-
-    final ScheduleTrigger trigger;
-
-    final WorkerService workers;
-
-    final LeaseReaper reaper;
+    final Scheduler scheduler;
 
     TestScheduler() {
         JdbcDataSource h2 = new JdbcDataSource();
@@ -51,11 +38,13 @@ final class TestScheduler {
         DataSource counting = countingStatements(h2);
         StoreSchema.initialize(counting);
         store = Store.create(counting, JsonMapper.builder().build());
-        jobs = new JobService(store, clock);
-        runs = new RunService(store, clock);
-        trigger = new ScheduleTrigger(store, clock, settings);
-        workers = new WorkerService(store, clock, settings);
-        reaper = new LeaseReaper(store, clock, settings);
+        scheduler = replica();
+    }
+
+    Scheduler replica() {
+        return Scheduler.create(store, clock::get, SchedulerSettings.defaults(),
+                WindJobTriggerStrategy.withDefaults(),
+                WindShardAllocationStrategy.fairLoad());
     }
 
     /**
@@ -83,38 +72,6 @@ final class TestScheduler {
             return method.invoke(target, args);
         } catch (InvocationTargetException e) {
             throw e.getCause();
-        }
-    }
-
-    static final class MutableClock extends Clock {
-
-        private final AtomicReference<Instant> now;
-
-        MutableClock(Instant start) {
-            this.now = new AtomicReference<>(start);
-        }
-
-        void advance(Duration duration) {
-            now.updateAndGet(current -> current.plus(duration));
-        }
-
-        void set(Instant instant) {
-            now.set(instant);
-        }
-
-        @Override
-        public ZoneId getZone() {
-            return ZoneOffset.UTC;
-        }
-
-        @Override
-        public Clock withZone(ZoneId zone) {
-            return this;
-        }
-
-        @Override
-        public Instant instant() {
-            return now.get();
         }
     }
 }

@@ -1,62 +1,133 @@
 package com.wind.tianshu.server.store;
 
-import com.wind.tianshu.server.domain.Attempt;
-import com.wind.tianshu.server.domain.enums.AttemptOutcome;
+import com.wind.tianshu.core.enums.AttemptStatus;
+import com.wind.tianshu.core.protocol.ShardAttemptId;
+import com.wind.tianshu.server.domain.AttemptLogs;
+import com.wind.tianshu.server.domain.ShardTask;
+import com.wind.tianshu.server.domain.TaskAttempt;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.JdbcOperations;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 /**
- * 执行尝试的持久化。尝试只追加：领取时插入，结束时写入一次结果。
- *
- * @author wuxp
- * @since 2026-12-23
+ * 按代次追加执行历史。写操作持有分片锁，终态不接受日志或结果覆盖。
  */
 @NullMarked
 public final class AttemptRepository {
 
-    private final JdbcTemplate jdbc;
+    private static final String KEY = " WHERE run_id = ? AND shard_index = ? AND attempt_epoch = ?";
+    private static final String FINISH = "UPDATE tianshu_attempt SET status = ?, error_message = ?, completed_at = ?"
+            + KEY + " AND status = 'RUNNING'";
 
-    public AttemptRepository(JdbcTemplate jdbc) {
+    private final JdbcOperations jdbc;
+    private final JsonMapper json;
+
+    AttemptRepository(JdbcOperations jdbc, JsonMapper json) {
         this.jdbc = jdbc;
+        this.json = json;
     }
 
-    public void insertAll(List<Attempt> attempts) {
-        jdbc.batchUpdate("INSERT INTO tianshu_attempt (run_id, shard_index, attempt_no, worker_id, started_at)"
-                        + " VALUES (?, ?, ?, ?, ?)",
-                attempts.stream().map(attempt -> new Object[]{attempt.runId(), attempt.shardIndex(),
-                        attempt.attemptNo(), attempt.workerId(), attempt.startedAt().toEpochMilli()}).toList());
+    public void insertAll(List<TaskAttempt> attempts) {
+        if (!attempts.isEmpty()) {
+            jdbc.batchUpdate("INSERT INTO tianshu_attempt (run_id, shard_index, attempt_epoch, worker_id,"
+                            + " status, started_at, trace_id) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?)",
+                    attempts.stream().map(attempt -> new Object[]{attempt.runId(), attempt.shardIndex(),
+                            attempt.attemptEpoch(), attempt.workerId(), attempt.startedAt().toEpochMilli(),
+                            attempt.traceId()}).toList());
+        }
     }
 
     /**
-     * 写入尝试结果；已经结束的尝试保持不变。
+     * 仅写入首次终态，调用方须持有对应分片锁。
      *
-     * @param runId      运行标识
-     * @param shardIndex 分片序号
-     * @param attemptNo  执行序号
-     * @param outcome    结果
-     * @param error      摘要
-     * @param endedAt    结束时刻
+     * @param attemptId 本次结算的分片尝试标识
+     * @param status    已裁决的尝试结果
+     * @param error     失败说明，成功时可空
+     * @param now       结算时刻
+     * @throws IllegalStateException 未找到对应的在途尝试，需要回滚分片变化
      */
-    public void finish(String runId, int shardIndex, int attemptNo, AttemptOutcome outcome, @Nullable String error,
-                       Instant endedAt) {
-        jdbc.update("UPDATE tianshu_attempt SET outcome = ?, error = ?, ended_at = ?"
-                        + " WHERE run_id = ? AND shard_index = ? AND attempt_no = ? AND ended_at IS NULL",
-                outcome.name(), Attempt.truncate(error), endedAt.toEpochMilli(), runId, shardIndex, attemptNo);
+    public void finish(ShardAttemptId attemptId, AttemptStatus status, @Nullable String error, Instant now) {
+        if (jdbc.update(FINISH, status.name(), error, now.toEpochMilli(), attemptId.runId(), attemptId.shardIndex(),
+                attemptId.attemptEpoch()) != 1) {
+            throw new IllegalStateException("分片与在途尝试不一致");
+        }
     }
 
-    public List<Attempt> listByShard(String runId, int shardIndex) {
-        return jdbc.query("SELECT run_id, shard_index, attempt_no, worker_id, started_at, ended_at, outcome, error"
-                        + " FROM tianshu_attempt WHERE run_id = ? AND shard_index = ? ORDER BY attempt_no",
-                (rs, rowNum) -> {
-                    String outcome = rs.getString("outcome");
-                    return new Attempt(rs.getString("run_id"), rs.getInt("shard_index"), rs.getInt("attempt_no"),
-                            rs.getString("worker_id"), Millis.read(rs, "started_at"),
-                            Millis.readNullable(rs, "ended_at"),
-                            outcome == null ? null : AttemptOutcome.valueOf(outcome), rs.getString("error"));
-                }, runId, shardIndex);
+    /**
+     * 批量标记未确认的领取。缺少送达证据时结果保持未知。
+     *
+     * @param tasks 已在当前事务收回的孤儿租约
+     * @param now 收回时刻
+     */
+    public void finishUndelivered(List<ShardTask> tasks, Instant now) {
+        if (!tasks.isEmpty()) {
+            jdbc.batchUpdate(FINISH, tasks.stream().map(task -> new Object[]{AttemptStatus.LOST.name(),
+                    "领取响应未确认", now.toEpochMilli(), task.runId(), task.shard().index(), task.attemptEpoch()}).toList());
+        }
+    }
+
+    /**
+     * 每个代次一个有界 JSON 数组，整批读取后统一写回。调用方必须先锁定并核对分片归属。
+     *
+     * @param chunks 已通过围栏的非空增量，同一代次已合并
+     */
+    public void appendLogs(Map<ShardAttemptId, List<String>> batches) {
+        if (batches.isEmpty()) {
+            return;
+        }
+        String slots = String.join(",", Collections.nCopies(batches.size(), "(?,?,?)"));
+        List<Object> keys = new ArrayList<>();
+        for (ShardAttemptId attemptId : batches.keySet()) {
+            keys.add(attemptId.runId());
+            keys.add(attemptId.shardIndex());
+            keys.add(attemptId.attemptEpoch());
+        }
+        List<Object[]> updates = jdbc.query("SELECT run_id, shard_index, attempt_epoch, logs_json FROM tianshu_attempt"
+                + " WHERE status = 'RUNNING' AND (run_id, shard_index, attempt_epoch) IN (" + slots + ")", (rs, row) -> {
+            ShardAttemptId attemptId = new ShardAttemptId(rs.getString("run_id"), rs.getInt("shard_index"),
+                    rs.getLong("attempt_epoch"));
+            AttemptLogs merged = decode(rs.getString("logs_json")).append(batches.get(attemptId));
+            return new Object[]{json.writeValueAsString(merged.lines()), attemptId.runId(),
+                    attemptId.shardIndex(), attemptId.attemptEpoch()};
+        }, keys.toArray());
+        if (!updates.isEmpty()) {
+            jdbc.batchUpdate("UPDATE tianshu_attempt SET logs_json = ?" + KEY + " AND status = 'RUNNING'", updates);
+        }
+    }
+
+    /**
+     * 读取指定分片尝试的日志副本。
+     *
+     * @param attemptId 分片尝试唯一身份
+     * @return 未找到尝试时为空，已存在但无日志时返回零行的副本
+     */
+    public Optional<AttemptLogs> logs(ShardAttemptId attemptId) {
+        return jdbc.query("SELECT logs_json FROM tianshu_attempt" + KEY, (rs, row) -> decode(rs.getString(1)),
+                attemptId.runId(), attemptId.shardIndex(), attemptId.attemptEpoch()).stream().findFirst();
+    }
+
+    public Page<TaskAttempt> list(String runId, int index, int page, int size) {
+        return Page.select(jdbc, "run_id, shard_index, attempt_epoch, worker_id, status, started_at,"
+                        + " completed_at, error_message, trace_id",
+                "FROM tianshu_attempt WHERE run_id = ? AND shard_index = ?", "attempt_epoch",
+                (rs, row) -> new TaskAttempt(runId, index, rs.getLong("attempt_epoch"), rs.getString("worker_id"),
+                        AttemptStatus.valueOf(rs.getString("status")), Millis.read(rs, "started_at"),
+                        Millis.readNullable(rs, "completed_at"), rs.getString("error_message"), rs.getString("trace_id")),
+                page, size, runId, index);
+    }
+
+    private AttemptLogs decode(@Nullable String value) {
+        if (value == null) {
+            return new AttemptLogs(List.of());
+        }
+        return new AttemptLogs(List.of(json.readValue(value, String[].class)));
     }
 }

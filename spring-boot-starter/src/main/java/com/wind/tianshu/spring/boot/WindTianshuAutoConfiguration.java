@@ -1,9 +1,16 @@
 package com.wind.tianshu.spring.boot;
 
-import com.wind.tianshu.WindJobHandler;
+import com.wind.tianshu.core.WindJobHandler;
+import com.wind.tianshu.core.client.WindJobClient;
+import com.wind.tianshu.client.HttpWindJobClient;
+import com.wind.tianshu.client.WindJobExecutionInterceptor;
 import com.wind.tianshu.client.WindJobWorker;
+import com.wind.tianshu.core.protocol.WindTransportAuthenticator;
+import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -11,16 +18,15 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 
-import java.util.Map;
-import java.util.Objects;
+import java.time.Duration;
+import java.util.List;
+import java.util.Set;
 
 /**
- * 配置了 {@code wind.tianshu.server-url} 时装配 Worker：每个 {@link WindJobHandler} Bean 以 Bean 名称注册为处理器。
- * Worker 在应用上下文就绪后开始领取，在关闭时先于业务 Bean 优雅停止。
- *
- * @author wuxp
- * @since 2026-12-23
+ * 配置 Server 地址时提供管理客户端，有处理器时再启动 Worker。
+ * 业务 Bean 以处理器声明的名称登记，用户提供的同类组件优先。
  */
+@Slf4j
 @NullMarked
 @AutoConfiguration
 @EnableConfigurationProperties(WindTianshuProperties.class)
@@ -29,31 +35,60 @@ public class WindTianshuAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public WindJobWorker windJobWorker(WindTianshuProperties properties, Environment environment,
-                                       Map<String, WindJobHandler> handlers) {
-        String app = properties.getApp() != null ? properties.getApp()
-                : environment.getProperty("spring.application.name");
-        if (app == null) {
-            throw new IllegalStateException("请配置 wind.tianshu.app 或 spring.application.name");
+    WindTransportAuthenticator windTransportAuthenticator() {
+        return new WindTransportAuthenticator.Noop();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    WindJobClient windJobClient(WindTianshuProperties properties, Environment environment,
+                                WindTransportAuthenticator authenticator) {
+        return new HttpWindJobClient(properties.getServerUrl(), appCode(properties, environment), authenticator);
+    }
+
+    @Bean
+    @ConditionalOnBean(WindJobHandler.class)
+    @ConditionalOnMissingBean
+    WindJobWorker windJobWorker(WindTianshuProperties properties, Environment environment,
+                                WindTransportAuthenticator authenticator, List<WindJobHandler> handlers,
+                                ObjectProvider<WindJobExecutionInterceptor> interceptors) {
+        WindJobWorker.Builder builder = WindJobWorker.builder(properties.getServerUrl(), appCode(properties, environment))
+                .authenticator(authenticator)
+                .activeProfiles(Set.of(environment.getActiveProfiles()))
+                .capacity(properties.getCapacity())
+                .virtualThreads(properties.isVirtualThreads())
+                .pollWait(properties.getPollWait())
+                .shutdownAwaitTimeout(properties.getShutdownAwaitTimeout());
+        Duration interval = properties.getHeartbeatInterval();
+        if (interval != null) {
+            builder.heartbeatInterval(interval);
         }
-        WindJobWorker.Builder builder = WindJobWorker.builder(Objects.requireNonNull(properties.getServerUrl()), app)
-                .capacity(properties.getCapacity());
         handlers.forEach(builder::handler);
+        interceptors.orderedStream().forEach(builder::interceptor);
         return builder.build();
     }
 
     @Bean
-    public SmartLifecycle windJobWorkerLifecycle(WindJobWorker worker) {
+    @ConditionalOnBean(WindJobWorker.class)
+    @ConditionalOnMissingBean(name = "windJobWorkerLifecycle")
+    SmartLifecycle windJobWorkerLifecycle(WindJobWorker worker) {
         return new WorkerLifecycle(worker);
     }
 
+    private static String appCode(WindTianshuProperties properties, Environment environment) {
+        String configured = properties.getAppCode();
+        if (configured != null) {
+            return configured;
+        }
+        return environment.getRequiredProperty("spring.application.name");
+    }
+
     /**
-     * 让 Worker 跟随 Spring 生命周期：最后启动、最先停止，停止期间业务依赖仍然可用。
+     * 使用最高阶段，在业务依赖就绪后启动，在其销毁前完成租约归还。
      */
     private static final class WorkerLifecycle implements SmartLifecycle {
 
         private final WindJobWorker worker;
-
         private volatile boolean running;
 
         private WorkerLifecycle(WindJobWorker worker) {

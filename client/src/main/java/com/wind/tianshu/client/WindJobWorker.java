@@ -1,350 +1,206 @@
 package com.wind.tianshu.client;
 
-import com.wind.tianshu.WindJobHandler;
-import com.wind.tianshu.exception.WindJobCancelledException;
-import com.wind.tianshu.exception.WindJobNonRetryableException;
-import com.wind.tianshu.protocol.CompleteRequest;
-import com.wind.tianshu.protocol.ExecutionOutcome;
-import com.wind.tianshu.protocol.HeartbeatRequest;
-import com.wind.tianshu.protocol.HeartbeatResponse;
-import com.wind.tianshu.protocol.PollRequest;
-import com.wind.tianshu.protocol.PollResponse;
-import com.wind.tianshu.protocol.ShardAssignment;
-import com.wind.tianshu.protocol.ShardRef;
-import com.wind.tianshu.protocol.WorkerApi;
+import com.wind.tianshu.core.WindJob;
+import com.wind.tianshu.core.WindJobHandler;
+import com.wind.tianshu.core.definition.WindJobDefinition;
+import com.wind.tianshu.core.definition.WindJobTrigger;
+import com.wind.tianshu.core.exception.WindJobException;
+import com.wind.tianshu.core.protocol.JobRegistration;
+import com.wind.tianshu.core.protocol.WindTransportAuthenticator;
+import com.wind.tianshu.core.protocol.WorkerRegisterRequest;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-import tools.jackson.databind.json.JsonMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.support.CronExpression;
 
-import java.io.IOException;
-import java.net.InetAddress;
-import java.net.URI;
-import java.net.UnknownHostException;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
 
 /**
- * 嵌入业务应用的 Worker：长轮询领取分片、调用处理器、回报结果，并周期发送心跳续租和接收取消。
- * <p>
- * 业务只需注册处理器；领取、续租、重试回报与优雅停止由 Worker 负责。
+ * 嵌入业务应用进程的单个 Worker 生命周期协调门面。
  *
- * <pre>{@code
- * WindJobWorker worker = WindJobWorker.builder("http://tianshu:8080", "order")
- *         .handler("settle", context -> settle(context.shardIndex(), context.shardTotal()))
- *         .build();
- * worker.start();
- * }</pre>
+ * <p>内部四组件正交职责边界：
+ * <ul>
+ *   <li>{@link WindWorkerTransport}：专注协议通信、多副本故障切换与 K8s L4 长连接周期轮换（零 Netty 依赖）；</li>
+ *   <li>{@code WorkerHeartbeatSession}：负责首次注册与后台指数退避自愈、单调递增心跳续租、增量日志限流打包与失联本地自围栏；</li>
+ *   <li>{@code WorkerPollLoop}：基于 {@code capacity} 并发信号量按空闲槽位串行长轮询，并将授予的分片派发至业务执行器；</li>
+ *   <li>{@code ShardExecution}：维护单次领取代次的执行状态、两段式协作停止与线程中断保护、以及 {@link Throwable} 兜底堆栈归档。</li>
+ * </ul>
  *
- * @author wuxp
- * @since 2026-12-23
+ * <p>同一处理器实例可被并发调用，业务必须自行保证外部副作用幂等；实例调用 {@link #close()} 后不可复用。
  */
 @NullMarked
 public final class WindJobWorker implements AutoCloseable {
 
-    private static final System.Logger LOGGER = System.getLogger(WindJobWorker.class.getName());
+    private static final Logger LOG = LoggerFactory.getLogger(WindJobWorker.class);
 
-    private static final Duration RETRY_DELAY = Duration.ofSeconds(1);
-
-    private final String app;
-
-    private final String workerId;
-
-    private final int capacity;
-
-    private final Map<String, WindJobHandler> handlers;
-
-    private final Duration heartbeatInterval;
-
-    private final Duration pollWait;
-
-    private final Duration shutdownTimeout;
-
-    private final ServerConnection server;
-
-    private final Map<String, ShardExecution> running = new ConcurrentHashMap<>();
-
-    private final Semaphore slots;
-
+    private final WorkerRegisterRequest registration;
+    private final WindWorkerTransport transport;
+    private final WorkerHeartbeatSession session;
+    private final WorkerPollLoop polls;
+    private final Duration shutdownAwaitTimeout;
+    private final ThreadLocal<AttemptLogBuffer> activeLogs = new ThreadLocal<>();
     private final ExecutorService executor;
+    private final boolean ownsExecutor;
 
-    private final ScheduledExecutorService heartbeats;
-
-    private volatile boolean stopping;
-
-    private @Nullable Thread poller;
+    private @Nullable AutoCloseable capture;
+    private boolean started;
+    private boolean stopping;
 
     private WindJobWorker(Builder builder) {
-        this.app = builder.app;
-        this.workerId = builder.workerId == null ? defaultWorkerId(builder.app) : builder.workerId;
-        this.capacity = builder.capacity;
-        this.handlers = Map.copyOf(builder.handlers);
-        this.heartbeatInterval = builder.heartbeatInterval;
-        this.pollWait = builder.pollWait;
-        this.shutdownTimeout = builder.shutdownTimeout;
-        this.server = new ServerConnection(builder.servers, JsonMapper.builder().build());
-        this.slots = new Semaphore(capacity);
-        this.executor = Executors.newFixedThreadPool(capacity, Thread.ofPlatform().name("tianshu-job-", 0).factory());
-        this.heartbeats = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("tianshu-heartbeat")
-                .daemon(true).factory());
+        this.registration = builder.registration();
+        this.shutdownAwaitTimeout = builder.shutdownAwaitTimeout;
+        this.transport = builder.resolveTransport();
+        this.session = new WorkerHeartbeatSession(transport, registration, builder.heartbeatInterval);
+        this.ownsExecutor = builder.executor == null;
+        this.executor = builder.resolveExecutor();
+        this.polls = new WorkerPollLoop(transport, registration, session, builder.pollWait, executor,
+                builder.handlers, builder.interceptors, activeLogs);
     }
 
     /**
-     * @param serverUrls Server 地址，多个以逗号分隔
-     * @param app        应用名称
-     * @return 构建器
+     * 为一个应用构造 Worker。
+     *
+     * @param serverUrls 逗号分隔的调度服务地址
+     * @param appCode 应用编码，最多 256 字符
+     * @return 当前进程独占的构建器
      */
-    public static Builder builder(String serverUrls, String app) {
-        return new Builder(serverUrls, app);
+    public static Builder builder(String serverUrls, String appCode) {
+        return new Builder(serverUrls, appCode);
     }
 
     /**
-     * 先发送一次心跳声明处理器，再开始领取。
+     * 首次注册遇通信失败或服务端暂不可用时转入后台重试，注册成功后才领取分片。重复启动无副作用。
+     *
+     * @throws WindJobException 注册被明确拒绝或首次请求被中断
+     * @throws IllegalStateException 已关闭
      */
     public synchronized void start() {
-        if (poller != null) {
-            throw new IllegalStateException("Worker 已启动");
+        if (stopping) {
+            throw new IllegalStateException("已关闭的 Worker 不可重新启动");
         }
-        heartbeats.scheduleWithFixedDelay(this::heartbeat, 0, heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
-        poller = Thread.ofVirtual().name("tianshu-poller").start(this::pollLoop);
-        LOGGER.log(System.Logger.Level.INFO, "天枢 Worker 已启动：" + workerId + "，处理器 " + handlers.keySet());
+        if (started) {
+            return;
+        }
+        session.start();
+        capture = TraceLogInterceptor.attach(activeLogs);
+        polls.start();
+        started = true;
     }
 
     /**
-     * @return 本进程的 Worker 标识
+     * 获取当前 Worker 进程在应用内的唯一节点标识。
+     *
+     * @return 节点标识
      */
-    public String workerId() {
-        return workerId;
+    public String getWorkerId() {
+        return registration.workerId();
     }
 
     /**
-     * 优雅停止：不再领取新分片，等待进行中的执行最多 {@code shutdownTimeout}；超时后通知处理器取消，
-     * 再等待一个心跳间隔。仍未结束的执行由 Server 在租约到期后按结果未知处理。
+     * 停止拉取并等待本地任务排空，超时后归还租约并中断仍在运行的业务线程。
+     * 只关闭 Worker 自建的执行器，调用方注入的线程池始终由调用方管理。
      */
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (stopping) {
+            return;
+        }
         stopping = true;
-        Thread current = poller;
-        if (current != null) {
-            current.interrupt();
-        }
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(shutdownTimeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                running.values().forEach(ShardExecution::cancel);
-                executor.awaitTermination(heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
+        polls.stop(shutdownAwaitTimeout);
+        session.close();
+        if (ownsExecutor) {
             executor.shutdownNow();
-            heartbeats.shutdownNow();
         }
-    }
-
-    private void pollLoop() {
-        while (!stopping) {
-            int acquired = 0;
+        transport.close();
+        if (capture != null) {
             try {
-                slots.acquire();
-                acquired = 1 + slots.drainPermits();
-                PollResponse response = server.call(WorkerApi.POLL,
-                        new PollRequest(app, workerId, handlers.keySet(), acquired, pollWait.toMillis()),
-                        PollResponse.class, pollWait.plusSeconds(10));
-                for (ShardAssignment assignment : response.assignments()) {
-                    dispatch(assignment);
-                    acquired--;
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (IOException | RuntimeException e) {
-                LOGGER.log(System.Logger.Level.WARNING, "领取分片失败，稍后重试：" + e.getMessage());
-                sleepQuietly(RETRY_DELAY);
-            } finally {
-                slots.release(acquired);
+                capture.close();
+            } catch (Exception | LinkageError ex) {
+                LOG.debug("移除日志采集器失败", ex);
             }
         }
-    }
-
-    private void dispatch(ShardAssignment assignment) {
-        ShardExecution execution = new ShardExecution(assignment);
-        // 先登记再执行，保证下一次心跳一定上报这次执行，Server 才不会把它当作未送达而收回。
-        running.put(key(assignment.ref()), execution);
-        try {
-            executor.execute(() -> {
-                try {
-                    execute(execution);
-                } finally {
-                    running.remove(key(assignment.ref()));
-                    slots.release();
-                }
-            });
-        } catch (RuntimeException e) {
-            // 停止过程中线程池已拒绝新任务：不执行，由 Server 收回。
-            running.remove(key(assignment.ref()));
-            slots.release();
-        }
-    }
-
-    private void execute(ShardExecution execution) {
-        ShardAssignment assignment = execution.assignment();
-        WindJobHandler handler = handlers.get(assignment.handler());
-        ExecutionOutcome outcome;
-        boolean retryable = false;
-        String error = null;
-        try {
-            if (handler == null) {
-                throw new WindJobNonRetryableException("本进程未注册处理器：" + assignment.handler());
-            }
-            handler.execute(execution);
-            outcome = execution.isCancelled() ? ExecutionOutcome.CANCELLED : ExecutionOutcome.SUCCEEDED;
-        } catch (WindJobCancelledException e) {
-            outcome = ExecutionOutcome.CANCELLED;
-        } catch (WindJobNonRetryableException e) {
-            outcome = ExecutionOutcome.FAILED;
-            error = describe(e);
-        } catch (Exception e) {
-            outcome = ExecutionOutcome.FAILED;
-            retryable = true;
-            error = describe(e);
-            LOGGER.log(System.Logger.Level.WARNING, "分片执行失败：" + assignment.jobName() + "#"
-                    + assignment.shardIndex() + "，运行 " + assignment.runId(), e);
-        }
-        report(new CompleteRequest(workerId, assignment.ref(), outcome, retryable, error));
     }
 
     /**
-     * 回报结果，失败时重试；重试期间该执行仍在心跳中上报，租约不会到期。
-     */
-    private void report(CompleteRequest request) {
-        Instant giveUpAt = Instant.now().plus(heartbeatInterval.multipliedBy(3));
-        while (true) {
-            try {
-                int status = server.status(WorkerApi.COMPLETE, request, Duration.ofSeconds(10));
-                if (status == 409) {
-                    LOGGER.log(System.Logger.Level.INFO, "回报已过期，Server 已将分片交给其他执行：" + request.shard());
-                }
-                return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (IOException | RuntimeException e) {
-                if (Instant.now().isAfter(giveUpAt)) {
-                    LOGGER.log(System.Logger.Level.ERROR, "回报失败，放弃重试，Server 将按结果未知处理：" + request.shard(), e);
-                    return;
-                }
-                sleepQuietly(RETRY_DELAY);
-            }
-        }
-    }
-
-    private void heartbeat() {
-        List<ShardRef> refs = running.values().stream().map(execution -> execution.assignment().ref()).toList();
-        try {
-            HeartbeatResponse response = server.call(WorkerApi.HEARTBEAT,
-                    new HeartbeatRequest(app, workerId, handlers.keySet(), capacity, refs), HeartbeatResponse.class,
-                    Duration.ofSeconds(10));
-            for (ShardRef ref : response.cancel()) {
-                ShardExecution execution = running.get(key(ref));
-                if (execution != null && execution.attempt() == ref.attemptNo()) {
-                    execution.cancel();
-                }
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (IOException | RuntimeException e) {
-            LOGGER.log(System.Logger.Level.WARNING, "心跳失败：" + e.getMessage());
-        }
-    }
-
-    private static String describe(Exception e) {
-        return e.getClass().getName() + ": " + e.getMessage();
-    }
-
-    private static String key(ShardRef ref) {
-        return ref.runId() + "#" + ref.shardIndex();
-    }
-
-    private static void sleepQuietly(Duration duration) {
-        try {
-            Thread.sleep(duration);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    private static String defaultWorkerId(String app) {
-        String host;
-        try {
-            host = InetAddress.getLocalHost().getHostName();
-        } catch (UnknownHostException e) {
-            host = "unknown";
-        }
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        String id = app + "@" + host.replaceAll("[^A-Za-z0-9.-]", "-") + ":" + ProcessHandle.current().pid() + ":"
-                + suffix;
-        return id.length() <= 160 ? id : id.substring(id.length() - 160);
-    }
-
-    /**
-     * {@link WindJobWorker} 构建器。
+     * 汇集进程配置，构建时冻结处理器及代码定义。构建器限单线程使用。
      */
     public static final class Builder {
 
-        private final List<URI> servers;
-
-        private final String app;
-
+        private final String serverUrls;
+        private final String appCode;
         private final Map<String, WindJobHandler> handlers = new LinkedHashMap<>();
-
-        private int capacity = 4;
+        private final List<WindJobExecutionInterceptor> interceptors = new ArrayList<>();
 
         private @Nullable String workerId;
-
-        private Duration heartbeatInterval = Duration.ofSeconds(10);
-
+        private int capacity = 4;
+        private boolean virtualThreads = true;
+        private @Nullable ExecutorService executor;
+        private Duration rotationInterval = ServerConnection.DEFAULT_ROTATION;
+        private Set<String> activeProfiles = Set.of();
         private Duration pollWait = Duration.ofSeconds(30);
+        private @Nullable Duration heartbeatInterval;
+        private Duration shutdownAwaitTimeout = Duration.ofSeconds(30);
+        private WindTransportAuthenticator authenticator = new WindTransportAuthenticator.Noop();
+        private @Nullable WindWorkerTransport transport;
 
-        private Duration shutdownTimeout = Duration.ofSeconds(30);
-
-        private Builder(String serverUrls, String app) {
-            this.servers = Arrays.stream(serverUrls.split(","))
-                    .map(String::trim)
-                    .filter(url -> !url.isEmpty())
-                    .map(URI::create)
-                    .toList();
-            this.app = Objects.requireNonNull(app, "app");
+        private Builder(String serverUrls, String appCode) {
+            this.serverUrls = serverUrls;
+            this.appCode = identifier(appCode, "appCode", 256);
         }
 
         /**
-         * 注册处理器。名称需与任务配置中的 {@code handler} 一致，只能包含字母、数字、点、下划线和连字符。
+         * 按处理器声明的名称注册。仅实现 WindJob 时才同步定义。
          *
-         * @param name    处理器名称
-         * @param handler 处理器
-         * @return 构建器
+         * @param handler 支持并发调用的业务处理器
+         * @return 当前构建器
+         * @throws IllegalArgumentException 名称重复、空白或超过 256 字符
          */
-        public Builder handler(String name, WindJobHandler handler) {
-            if (handlers.putIfAbsent(name, Objects.requireNonNull(handler, "handler")) != null) {
-                throw new IllegalArgumentException("处理器名称重复：" + name);
+        public Builder handler(WindJobHandler handler) {
+            String name = identifier(handler.getName(), "handlerName", 256);
+            if (handlers.putIfAbsent(name, handler) != null) {
+                throw new IllegalArgumentException("处理器名称重复 " + name);
             }
             return this;
         }
 
         /**
-         * @param capacity 最大并发执行数，默认 4
-         * @return 构建器
+         * 注册业务拦截器，排在框架日志拦截器之后。
+         *
+         * @param interceptor 可并发执行的拦截器
+         * @return 当前构建器
+         */
+        public Builder interceptor(WindJobExecutionInterceptor interceptor) {
+            interceptors.add(interceptor);
+            return this;
+        }
+
+        /**
+         * 设置启动环境。与代码作业忽略列表有交集时仅跳过定义同步。
+         *
+         * @param activeProfiles 生效的环境名集合
+         * @return 当前构建器
+         */
+        public Builder activeProfiles(Set<String> activeProfiles) {
+            this.activeProfiles = Set.copyOf(activeProfiles);
+            return this;
+        }
+
+        /**
+         * 设置并发上限，默认 4。
+         *
+         * @param capacity 最大在途分片数
+         * @return 当前构建器
+         * @throws IllegalArgumentException 容量不是正数
          */
         public Builder capacity(int capacity) {
             if (capacity < 1) {
@@ -355,46 +211,192 @@ public final class WindJobWorker implements AutoCloseable {
         }
 
         /**
-         * @param workerId Worker 标识，默认由应用名、主机名、进程号与随机后缀组成
-         * @return 构建器
+         * 选择自建业务执行器的线程类型。默认每个分片使用独立虚拟线程，关闭后使用固定平台线程池。
+         *
+         * @param virtualThreads 是否使用虚拟线程，外部执行器优先
+         * @return 当前构建器
+         */
+        public Builder virtualThreads(boolean virtualThreads) {
+            this.virtualThreads = virtualThreads;
+            return this;
+        }
+
+        /**
+         * 指定外部业务执行器。仍按 capacity 限制在途分片，Worker 关闭时不会关闭该执行器。
+         *
+         * @param executor 由调用方维护的可用线程池，拒绝派发时应抛出异常
+         * @return 当前构建器
+         */
+        public Builder executor(ExecutorService executor) {
+            this.executor = executor;
+            return this;
+        }
+
+        /**
+         * 设置默认 HTTP 传输的连接池轮换周期，默认三分钟。已提交请求可正常结束。
+         *
+         * @param interval 正时长
+         * @return 当前构建器
+         * @throws IllegalArgumentException 周期不是正数
+         */
+        public Builder connectionRotationInterval(Duration interval) {
+            if (interval.isNegative() || interval.isZero()) {
+                throw new IllegalArgumentException("连接轮换周期必须为正");
+            }
+            this.rotationInterval = interval;
+            return this;
+        }
+
+        /**
+         * 指定进程身份。未设置时使用随机 UUID。
+         *
+         * @param workerId 应用内唯一的进程标识，重启后应更换
+         * @return 当前构建器
+         * @throws IllegalArgumentException 标识空白或超过 512 字符
          */
         public Builder workerId(String workerId) {
-            this.workerId = workerId;
+            this.workerId = identifier(workerId, "workerId", 512);
             return this;
         }
 
         /**
-         * @param heartbeatInterval 心跳间隔，必须与 Server 配置一致，默认 10s
-         * @return 构建器
+         * 允许比服务端建议值更频繁地续租。
+         *
+         * @param interval 心跳间隔上限，至少一毫秒
+         * @return 当前构建器
+         * @throws IllegalArgumentException 间隔小于一毫秒
          */
-        public Builder heartbeatInterval(Duration heartbeatInterval) {
-            this.heartbeatInterval = heartbeatInterval;
-            return this;
-        }
-
-        /**
-         * @param pollWait 长轮询等待时长，默认 30s
-         * @return 构建器
-         */
-        public Builder pollWait(Duration pollWait) {
-            this.pollWait = pollWait;
-            return this;
-        }
-
-        /**
-         * @param shutdownTimeout 停止时等待进行中执行的时长，默认 30s
-         * @return 构建器
-         */
-        public Builder shutdownTimeout(Duration shutdownTimeout) {
-            this.shutdownTimeout = shutdownTimeout;
-            return this;
-        }
-
-        public WindJobWorker build() {
-            if (handlers.isEmpty()) {
-                throw new IllegalStateException("至少注册一个处理器");
+        public Builder heartbeatInterval(Duration interval) {
+            if (interval.toMillis() < 1) {
+                throw new IllegalArgumentException("心跳间隔至少为一毫秒");
             }
+            this.heartbeatInterval = interval;
+            return this;
+        }
+
+        /**
+         * 设置一次长轮询的等待时间。
+         *
+         * @param wait 非负时长，默认 30 秒
+         * @return 当前构建器
+         * @throws IllegalArgumentException 等待时间为负
+         */
+        public Builder pollWait(Duration wait) {
+            if (wait.isNegative()) {
+                throw new IllegalArgumentException("轮询时间不能为负");
+            }
+            this.pollWait = wait;
+            return this;
+        }
+
+        /**
+         * 设置停机排空上限。
+         *
+         * @param timeout 非负时长，零表示立即归还
+         * @return 当前构建器
+         * @throws IllegalArgumentException 时长为负
+         */
+        public Builder shutdownAwaitTimeout(Duration timeout) {
+            if (timeout.isNegative()) {
+                throw new IllegalArgumentException("排空时间不能为负");
+            }
+            this.shutdownAwaitTimeout = timeout;
+            return this;
+        }
+
+        /**
+         * 向默认 HTTP 传输注入凭证。
+         *
+         * @param authenticator 凭证提供方
+         * @return 当前构建器
+         */
+        public Builder authenticator(WindTransportAuthenticator authenticator) {
+            this.authenticator = authenticator;
+            return this;
+        }
+
+        /**
+         * 替换默认 HTTP 传输。自定义传输自行处理凭证，由当前 Worker 独占并负责关闭。
+         *
+         * @param transport 并发安全的传输端口
+         * @return 当前构建器
+         */
+        public Builder transport(WindWorkerTransport transport) {
+            this.transport = transport;
+            return this;
+        }
+
+        /**
+         * 冻结当前配置并分配执行资源，调用 start 后才对外注册。
+         *
+         * @return 未启动的 Worker
+         * @throws IllegalArgumentException 缺少处理器、代码定义非法或出现重复作业
+         */
+        public WindJobWorker build() {
             return new WindJobWorker(this);
+        }
+
+        private WindWorkerTransport resolveTransport() {
+            if (transport != null) {
+                return transport;
+            }
+            return new HttpWorkerTransport(serverUrls, authenticator, rotationInterval);
+        }
+
+        private ExecutorService resolveExecutor() {
+            if (executor != null) {
+                return executor;
+            }
+            if (virtualThreads) {
+                return Executors.newVirtualThreadPerTaskExecutor();
+            }
+            return Executors.newFixedThreadPool(capacity,
+                    Thread.ofPlatform().name("tianshu-job-", 0).daemon(true).factory());
+        }
+
+        private WorkerRegisterRequest registration() {
+            if (executor != null && executor.isShutdown()) {
+                throw new IllegalArgumentException("外部执行器已关闭");
+            }
+            Map<String, JobRegistration> jobs = new LinkedHashMap<>();
+            for (WindJobHandler handler : handlers.values()) {
+                if (handler instanceof WindJob job && Collections.disjoint(job.getIgnoreProfiles(), activeProfiles)) {
+                    WindJobDefinition definition = job.toJobDefinition();
+                    validate(definition);
+                    JobRegistration entry = new JobRegistration(definition, job.isOverwrite());
+                    if (jobs.putIfAbsent(entry.definition().jobCode(), entry) != null) {
+                        throw new IllegalArgumentException("代码作业编码重复 " + entry.definition().jobCode());
+                    }
+                }
+            }
+            String processId = workerId;
+            if (processId == null) {
+                processId = UUID.randomUUID().toString();
+            }
+            return new WorkerRegisterRequest(appCode, processId, handlers.keySet(), capacity, List.copyOf(jobs.values()));
+        }
+
+        /**
+         * 在访问调度中心前校验处理器存在性及内置 Cron 表达式语法（固定周期、手动模式与分片上限已由值对象构造器守护）。
+         *
+         * @param definition 当前环境需要同步的代码定义
+         * @throws IllegalArgumentException 处理器未注册或 Cron 表达式不合法
+         */
+        private void validate(WindJobDefinition definition) {
+            if (!handlers.containsKey(definition.handlerName())) {
+                throw new IllegalArgumentException("代码作业未声明对应处理器 " + definition.handlerName());
+            }
+            WindJobTrigger trigger = definition.trigger();
+            if (WindJobTrigger.TYPE_CRON.equals(trigger.type())) {
+                CronExpression.parse(trigger.expression());
+            }
+        }
+
+        private static String identifier(String value, String field, int limit) {
+            if (value.isBlank() || value.codePointCount(0, value.length()) > limit) {
+                throw new IllegalArgumentException(field + " 不能为空白或超过 " + limit + " 字符");
+            }
+            return value;
         }
     }
 }

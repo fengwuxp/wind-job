@@ -1,7 +1,11 @@
 package com.wind.tianshu.tests;
 
-import com.wind.tianshu.WindJobHandler;
-import com.wind.tianshu.server.TianshuServer;
+import com.wind.tianshu.core.WindJobHandler;
+import com.wind.tianshu.core.client.WindJobClient;
+import com.wind.tianshu.core.definition.WindJobDefinition;
+import com.wind.tianshu.core.enums.JobRunStatus;
+import com.wind.tianshu.client.WindJobWorker;
+import com.wind.tianshu.tests.TestCluster.Handler;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.WebApplicationType;
@@ -9,37 +13,36 @@ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
-import tools.jackson.databind.JsonNode;
 
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Spring Boot 接入：只需配置 Server 地址与应用名，处理器 Bean 以 Bean 名称自动注册。
- */
 class SpringBootStarterTests {
 
-    /**
-     * Spring 应用中的处理器 Bean 被自动注册并执行手动触发的任务。
-     */
     @Test
-    void testHandlerBeanIsRegisteredAndExecuted() throws Exception {
-        TestCluster cluster = new TestCluster();
-        try (TianshuServer server = cluster.startServer();
-             ConfigurableApplicationContext context = new SpringApplicationBuilder(DemoApplication.class)
-                     .web(WebApplicationType.NONE)
-                     .properties("wind.tianshu.server-url=" + TestCluster.url(server),
-                             "spring.application.name=" + TestCluster.APP)
-                     .run()) {
-            TestCluster.createJob(server, Map.of("name", "report", "handler", "dailyReport",
-                    "jobParameter", "2026-12-22"));
-
-            JsonNode detail = TestCluster.awaitRunFinished(server, TestCluster.trigger(server, "report"));
-
-            assertEquals("SUCCEEDED", detail.at("/run/state").asString());
-            assertEquals("2026-12-22", context.getBean(DemoApplication.class).lastParameter.get());
+    void testStarterDiscoversNamedHandlerAndClosesWorkerWithContext() throws Exception {
+        try (TestCluster cluster = new TestCluster()) {
+            WindJobWorker worker;
+            try (ConfigurableApplicationContext context = new SpringApplicationBuilder(DemoApplication.class)
+                    .web(WebApplicationType.NONE)
+                    .properties("wind.tianshu.server-url=" + cluster.url, "wind.tianshu.poll-wait=1s",
+                            "wind.tianshu.virtual-threads=false",
+                            "spring.application.name=" + TestCluster.APP, "spring.main.banner-mode=off")
+                    .run()) {
+                WindJobClient jobs = context.getBean(WindJobClient.class);
+                worker = context.getBean(WindJobWorker.class);
+                assertTrue(jobs.findJob("dailyReport").isEmpty());
+                jobs.saveJob(WindJobDefinition.builder("report", "dailyReport")
+                        .manual().parameter("date", "2026-12-22").build());
+                String run = jobs.triggerJob("report");
+                assertEquals(JobRunStatus.SUCCEEDED, cluster.finished(run).status());
+                assertEquals("2026-12-22", context.getBean(DemoApplication.class).lastParameter.get());
+                assertEquals(Boolean.FALSE, context.getBean(DemoApplication.class).virtual.get());
+            }
+            assertThrows(IllegalStateException.class, worker::start);
         }
     }
 
@@ -48,10 +51,14 @@ class SpringBootStarterTests {
     static class DemoApplication {
 
         final AtomicReference<String> lastParameter = new AtomicReference<>();
+        final AtomicReference<Boolean> virtual = new AtomicReference<>();
 
         @Bean
-        WindJobHandler dailyReport() {
-            return context -> lastParameter.set(context.jobParameter());
+        WindJobHandler reportHandler() {
+            return new Handler("dailyReport", context -> {
+                virtual.set(Thread.currentThread().isVirtual());
+                lastParameter.set(context.requireParameter("date"));
+            });
         }
     }
 }
