@@ -31,6 +31,7 @@ public final class TianshuServerApplication implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(TianshuServerApplication.class);
     private static final long CALIBRATION_SECONDS = 30;
+    private static final long HISTORY_CHECK_MILLIS = 10_000;
 
     private final HikariDataSource dataSource;
     private final NettyHttpServerTransport http;
@@ -43,18 +44,18 @@ public final class TianshuServerApplication implements AutoCloseable {
     }
 
     /**
-     * 以数据库时钟和可信内网默认鉴权启动。
+     * 以数据库时钟和启动参数声明的默认鉴权策略启动。
      *
      * @param options 监听与数据库参数
      * @return 已启动的副本，调用方负责关闭
      * @throws IOException HTTP 监听失败
      */
     public static TianshuServerApplication start(ServerOptions options) throws IOException {
-        return start(options, null, new WindTransportAuthenticator.Noop());
+        return start(options, null, options.authenticator());
     }
 
     /**
-     * 使用外部时间基准运行，适用于可控时钟测试。
+     * 使用外部时间基准和启动参数声明的默认鉴权策略运行，适用于可控时钟测试。
      *
      * @param options 监听与数据库参数
      * @param clock 测试时间源
@@ -62,7 +63,7 @@ public final class TianshuServerApplication implements AutoCloseable {
      * @throws IOException HTTP 监听失败
      */
     public static TianshuServerApplication start(ServerOptions options, WindAuthoritativeClock clock) throws IOException {
-        return start(options, clock, new WindTransportAuthenticator.Noop());
+        return start(options, clock, options.authenticator());
     }
 
     /**
@@ -98,6 +99,9 @@ public final class TianshuServerApplication implements AutoCloseable {
         config.setJdbcUrl(options.jdbcUrl());
         config.setUsername(options.jdbcUser());
         config.setPassword(options.jdbcPassword());
+        if (options.maxDbPoolSize() != null) {
+            config.setMaximumPoolSize(options.maxDbPoolSize());
+        }
         HikariDataSource dataSource = new HikariDataSource(config);
         ScheduledExecutorService loops = Executors.newScheduledThreadPool(4,
                 Thread.ofPlatform().name("tianshu-loop-", 0).daemon(true).factory());
@@ -113,14 +117,20 @@ public final class TianshuServerApplication implements AutoCloseable {
             JsonMapper mapper = JsonMapper.builder().build();
             Store store = Store.create(dataSource, mapper);
             Scheduler scheduler = Scheduler.create(store, clock, options.settings(), strategy, allocation);
-            int maxRequests = Math.max(256, dataSource.getMaximumPoolSize() * 16);
+            int maxRequests = Math.max(256, dataSource.getMaximumPoolSize() * ServerOptions.REQUESTS_PER_CONNECTION);
             http = new NettyHttpServerTransport(options, scheduler, mapper, authenticator, dataSource,
-                    maxRequests, System.getenv("TIANSHU_ALLOWED_ORIGIN"));
+                    maxRequests, options.allowedOrigin());
             long period = options.settings().pollCheckInterval().toMillis();
             loops.scheduleWithFixedDelay(guard("触发", scheduler.triggers()::fireDue), period, period, TimeUnit.MILLISECONDS);
             loops.scheduleWithFixedDelay(guard("回收", scheduler.reaper()::reap), period, period, TimeUnit.MILLISECONDS);
             loops.scheduleWithFixedDelay(guard("就绪探测", scheduler.broker()::probeClusterReadiness),
                     period, period, TimeUnit.MILLISECONDS);
+            if (options.settings().historyRetention() != null) {
+                long retentionMillis = options.settings().historyRetention().toMillis();
+                long purgePeriod = Math.max(period, Math.min(retentionMillis, HISTORY_CHECK_MILLIS));
+                loops.scheduleWithFixedDelay(guard("历史清理", scheduler.reaper()::purgeHistory),
+                        purgePeriod, purgePeriod, TimeUnit.MILLISECONDS);
+            }
             http.start();
             LOG.info("天枢服务已启动，端口 {}", http.getPort());
             return new TianshuServerApplication(dataSource, http, loops);

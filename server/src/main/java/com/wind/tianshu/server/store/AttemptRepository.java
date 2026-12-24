@@ -124,6 +124,18 @@ public final class AttemptRepository {
                 page, size, runId, index);
     }
 
+    /**
+     * 按已终结运行主键前缀批量清理尝试及日志记录，调用方须确保目标运行已进入终态。
+     *
+     * @param runIds 待清理的已终结运行标识集合
+     */
+    public void deleteByRunIds(List<String> runIds) {
+        if (!runIds.isEmpty()) {
+            String slots = String.join(",", Collections.nCopies(runIds.size(), "?"));
+            jdbc.update("DELETE FROM tianshu_attempt WHERE run_id IN (" + slots + ")", runIds.toArray());
+        }
+    }
+
     private AttemptLogs decode(@Nullable String value) {
         if (value == null) {
             return new AttemptLogs(List.of());

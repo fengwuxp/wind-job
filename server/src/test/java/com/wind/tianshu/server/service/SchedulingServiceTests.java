@@ -20,12 +20,16 @@ import com.wind.tianshu.core.protocol.WorkerRegisterResponse;
 import com.wind.tianshu.core.protocol.enums.AttemptDirective;
 import com.wind.tianshu.core.protocol.enums.ProtocolErrorCode;
 import com.wind.tianshu.server.view.ShardView;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import static com.wind.tianshu.server.service.TestScheduler.START;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -407,6 +412,172 @@ class SchedulingServiceTests {
         peer.reaper().reap();
         assertEquals(JobRunStatus.CANCELLED, jobs.getRun(APP, run).status());
         assertTrue(jobs.shards(APP, run, 1, 10).items().stream().allMatch(task -> task.status() == ShardStatus.CANCELLED));
+    }
+
+    @Test
+    void testPurgeHistoryRemovesExpiredTerminalRunsCascadesDetailsAndPreservesRunningAndRecent() {
+        register(WindJobDefinition.builder(JOB).manual().sharding(2).build());
+        String requestId = "retained-request";
+        String expiredRun = jobs.triggerJob(APP, JOB, Map.of(), null, requestId, "ops");
+        for (ShardExecutionTask task : poll(2)) {
+            assertTrue(leases.complete(new WorkerCompleteRequest(APP, WORKER, task.attemptId(),
+                    AttemptStatus.SUCCEEDED, false, null, List.of("完成日志"))));
+        }
+        assertEquals(JobRunStatus.SUCCEEDED, jobs.getRun(APP, expiredRun).status());
+
+        String activeRun = trigger();
+        assertEquals(2, poll(2).size());
+
+        db.clock.set(START.plus(Duration.ofDays(6)));
+        String recentCompletedRun = trigger();
+        for (ShardExecutionTask task : poll(2)) {
+            assertTrue(leases.complete(success(task.attemptId())));
+        }
+        assertEquals(JobRunStatus.SUCCEEDED, jobs.getRun(APP, recentCompletedRun).status());
+
+        Duration retention = Duration.ofDays(7);
+        ExpiredLeaseReaper reaper = singleRunBatches(retention);
+        db.clock.set(START.plus(retention));
+        assertEquals(0, reaper.purgeHistory());
+        assertEquals(3, jobs.audits(APP, 1, 10).total());
+
+        db.clock.set(START.plus(retention).plusMillis(1));
+        assertEquals(0, singleRunBatches(null).purgeHistory());
+        assertEquals(3, jobs.audits(APP, 1, 10).total());
+        assertEquals(List.of("完成日志"), jobs.logs(APP, expiredRun, 0, 1));
+        assertEquals(expiredRun, jobs.triggerJob(APP, JOB, Map.of(), null, requestId, "ops"));
+        assertEquals(1, reaper.purgeHistory());
+        assertEquals(0, reaper.purgeHistory());
+
+        WindProtocolException missingRun = assertThrows(WindProtocolException.class, () -> jobs.getRun(APP, expiredRun));
+        assertEquals(ProtocolErrorCode.NOT_FOUND, missingRun.getProtocolErrorCode());
+        assertFalse(leases.complete(success(new ShardAttemptId(expiredRun, 0, 1))));
+        assertEquals(0, db.store.shards().byRun(expiredRun).size());
+        assertEquals(0, db.store.attempts().list(expiredRun, 0, 1, 10).total());
+
+        assertEquals(JobRunStatus.RUNNING, jobs.getRun(APP, activeRun).status());
+        assertEquals(2, jobs.shards(APP, activeRun, 1, 10).total());
+        assertEquals(AttemptStatus.RUNNING, jobs.attempts(APP, activeRun, 0, 1, 10).items().getFirst().status());
+        assertEquals(JobRunStatus.SUCCEEDED, jobs.getRun(APP, recentCompletedRun).status());
+        // START 时刻产生的两条早期触发审计已被清理，第 6 天的新触发审计仍保留。
+        assertEquals(1, jobs.audits(APP, 1, 10).total());
+        assertEquals(recentCompletedRun, jobs.audits(APP, 1, 10).items().getFirst().runId());
+
+        String newRun = jobs.triggerJob(APP, JOB, Map.of(), null, requestId, "ops");
+        assertNotEquals(expiredRun, newRun);
+        assertEquals(JobRunStatus.RUNNING, jobs.getRun(APP, newRun).status());
+    }
+
+    /**
+     * 两个副本同时清理同一毫秒完成的运行。单批一条且每轮最多十批，两个副本合计只能清理二十条。
+     *
+     * @throws Exception 副本未及时完成或并发清理失败
+     */
+    @Test
+    void testConcurrentPurgeHistoryCountsEachRunOnceAndResumesNextRound() throws Exception {
+        register(WindJobDefinition.builder(JOB).manual().build());
+        List<String> runs = new ArrayList<>();
+        for (int i = 0; i < 21; i++) {
+            runs.add(completeRun());
+        }
+        db.clock.set(START.plus(Duration.ofDays(8)));
+        ExpiredLeaseReaper first = singleRunBatches(Duration.ofDays(7));
+        ExpiredLeaseReaper second = singleRunBatches(Duration.ofDays(7));
+        CyclicBarrier start = new CyclicBarrier(2);
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<Integer> one = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return first.purgeHistory();
+            });
+            Future<Integer> two = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return second.purgeHistory();
+            });
+            assertEquals(10, one.get(5, TimeUnit.SECONDS));
+            assertEquals(10, two.get(5, TimeUnit.SECONDS));
+        }
+        assertEquals(1, jobs.runs(APP, JOB, 1, 10).total());
+        assertEquals(1, jobs.audits(APP, 1, 10).total());
+        assertEquals(1, first.purgeHistory());
+        assertEquals(0, second.purgeHistory());
+        assertEquals(0, jobs.runs(APP, JOB, 1, 10).total());
+        assertEquals(0, jobs.audits(APP, 1, 10).total());
+        for (String run : runs) {
+            assertTrue(db.store.shards().byRun(run).isEmpty());
+            assertEquals(0, db.store.attempts().list(run, 0, 1, 10).total());
+        }
+    }
+
+    /**
+     * 源运行被重跑事务锁定时，其他副本仍可清理其余过期运行，待锁释放后再清理源运行。
+     */
+    @Test
+    void testPurgeHistorySkipsLockedSourceUntilNextRound() {
+        register(WindJobDefinition.builder(JOB).manual().build());
+        String source = completeRun();
+        db.clock.set(START.plusMillis(1));
+        String other = completeRun();
+        db.clock.set(START.plus(Duration.ofDays(8)));
+        ExpiredLeaseReaper peer = singleRunBatches(Duration.ofDays(7));
+        try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+            db.store.tx().executeWithoutResult(tx -> {
+                db.store.runs().find(source, true).orElseThrow();
+                assertEquals(1, CompletableFuture.supplyAsync(peer::purgeHistory, pool)
+                        .orTimeout(5, TimeUnit.SECONDS).join());
+                assertTrue(db.store.runs().findHeader(other).isEmpty());
+                assertEquals(JobRunStatus.SUCCEEDED, jobs.getRun(APP, source).status());
+                assertEquals(1, jobs.shards(APP, source, 1, 10).total());
+                assertEquals(1, jobs.attempts(APP, source, 0, 1, 10).total());
+            });
+        }
+        assertEquals(1, peer.purgeHistory());
+        WindProtocolException missing = assertThrows(WindProtocolException.class,
+                () -> jobs.rerun(APP, source, RerunScope.ALL, null, "ops"));
+        assertEquals(ProtocolErrorCode.NOT_FOUND, missing.getProtocolErrorCode());
+    }
+
+    /**
+     * 测试表要求两个运行至少保留一个。无论先删哪个，第二批都应失败并回滚明细，第一批仍已提交。
+     */
+    @Test
+    void testPurgeHistoryRollsBackOnlyTheFailedBatch() {
+        register(WindJobDefinition.builder(JOB).manual().build());
+        String first = completeRun();
+        String second = completeRun();
+        db.jdbc.execute("""
+                CREATE TABLE retained_run (
+                    first_id VARCHAR(36) REFERENCES tianshu_run(run_id) ON DELETE SET NULL,
+                    second_id VARCHAR(36) REFERENCES tianshu_run(run_id) ON DELETE SET NULL,
+                    CHECK (first_id IS NOT NULL OR second_id IS NOT NULL)
+                )
+                """);
+        db.jdbc.update("INSERT INTO retained_run (first_id, second_id) VALUES (?, ?)", first, second);
+        db.clock.set(START.plus(Duration.ofDays(8)));
+        ExpiredLeaseReaper reaper = singleRunBatches(Duration.ofDays(7));
+
+        assertThrows(DataIntegrityViolationException.class, reaper::purgeHistory);
+        assertEquals(1, jobs.runs(APP, JOB, 1, 10).total());
+        String remaining = jobs.runs(APP, JOB, 1, 10).items().getFirst().runId();
+        String removed = remaining.equals(first) ? second : first;
+        assertTrue(db.store.runs().findHeader(removed).isEmpty());
+        assertTrue(db.store.shards().byRun(removed).isEmpty());
+        assertEquals(0, db.store.attempts().list(removed, 0, 1, 10).total());
+        assertEquals(JobRunStatus.SUCCEEDED, jobs.getRun(APP, remaining).status());
+        assertEquals(1, jobs.shards(APP, remaining, 1, 10).total());
+        assertEquals(AttemptStatus.SUCCEEDED, jobs.attempts(APP, remaining, 0, 1, 10).items().getFirst().status());
+    }
+
+    private ExpiredLeaseReaper singleRunBatches(@Nullable Duration retention) {
+        SchedulerSettings defaults = SchedulerSettings.defaults();
+        return db.replica(new SchedulerSettings(defaults.leaseDuration(), defaults.heartbeatInterval(),
+                defaults.misfireThreshold(), defaults.maxPollWait(), defaults.pollCheckInterval(),
+                defaults.workerExpiry(), 1, defaults.maxFailovers(), retention)).reaper();
+    }
+
+    private String completeRun() {
+        String run = trigger();
+        assertTrue(leases.complete(success(poll(1).getFirst().attemptId())));
+        return run;
     }
 
     private static List<Integer> countStatements(int count) {

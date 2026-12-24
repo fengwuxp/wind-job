@@ -24,6 +24,16 @@ public class WindTianshuProperties {
     private @Nullable String appCode;
 
     /**
+     * 当前进程在应用内的唯一 Worker 节点标识，未指定时启动自动生成随机 UUID。
+     */
+    private @Nullable String workerId;
+
+    /**
+     * 管理客户端与 Worker 共用的 Bearer 令牌。未提供鉴权 Bean 时生效，显式配置空白或不可传输字符会导致启动失败。
+     */
+    private @Nullable String authToken;
+
+    /**
      * 每个 Worker 的最大并发分片数，默认 4。
      */
     private int capacity = 4;
@@ -44,6 +54,11 @@ public class WindTianshuProperties {
     private Duration pollWait = Duration.ofSeconds(30);
 
     /**
+     * 管理客户端与 Worker 各自的 HTTP 连接池轮换周期。必须为正，默认 3 分钟。
+     */
+    private Duration connectionRotationInterval = Duration.ofMinutes(3);
+
+    /**
      * 停机排空上限，默认 30 秒，零表示立即请求停止。
      */
     private Duration shutdownAwaitTimeout = Duration.ofSeconds(30);
@@ -62,6 +77,22 @@ public class WindTianshuProperties {
 
     public void setAppCode(@Nullable String appCode) {
         this.appCode = appCode;
+    }
+
+    public @Nullable String getWorkerId() {
+        return workerId;
+    }
+
+    public void setWorkerId(@Nullable String workerId) {
+        this.workerId = workerId;
+    }
+
+    public @Nullable String getAuthToken() {
+        return authToken;
+    }
+
+    public void setAuthToken(@Nullable String authToken) {
+        this.authToken = authToken;
     }
 
     public int getCapacity() {
@@ -94,6 +125,14 @@ public class WindTianshuProperties {
 
     public void setPollWait(Duration pollWait) {
         this.pollWait = pollWait;
+    }
+
+    public Duration getConnectionRotationInterval() {
+        return connectionRotationInterval;
+    }
+
+    public void setConnectionRotationInterval(Duration connectionRotationInterval) {
+        this.connectionRotationInterval = connectionRotationInterval;
     }
 
     public Duration getShutdownAwaitTimeout() {

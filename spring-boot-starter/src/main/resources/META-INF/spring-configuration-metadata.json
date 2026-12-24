@@ -1,0 +1,78 @@
+{
+  "groups": [
+    {
+      "name": "wind.tianshu",
+      "type": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "description": "天枢分布式任务调度客户端与内嵌 Worker 接入配置。"
+    }
+  ],
+  "properties": [
+    {
+      "name": "wind.tianshu.server-url",
+      "type": "java.lang.String",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "",
+      "description": "天枢 Server 地址，多个副本地址以英文逗号分隔。"
+    },
+    {
+      "name": "wind.tianshu.app-code",
+      "type": "java.lang.String",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "description": "当前应用编码，未配置时默认读取 spring.application.name。"
+    },
+    {
+      "name": "wind.tianshu.worker-id",
+      "type": "java.lang.String",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "description": "当前进程在应用内的唯一节点标识，未配置时启动自动生成随机 UUID。"
+    },
+    {
+      "name": "wind.tianshu.auth-token",
+      "type": "java.lang.String",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "description": "管理客户端和 Worker 共用的 Bearer 令牌。使用非空、无空格的可见 ASCII 字符。自定义 WindTransportAuthenticator Bean 优先。"
+    },
+    {
+      "name": "wind.tianshu.capacity",
+      "type": "java.lang.Integer",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": 4,
+      "description": "单个 Worker 允许并发执行的分片上限。"
+    },
+    {
+      "name": "wind.tianshu.virtual-threads",
+      "type": "java.lang.Boolean",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": true,
+      "description": "是否默认使用虚拟线程执行业务分片；设为 false 时使用固定大小平台线程池。"
+    },
+    {
+      "name": "wind.tianshu.heartbeat-interval",
+      "type": "java.time.Duration",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "description": "Worker 心跳间隔上限，未配置时采用服务端注册响应返回的心跳周期。"
+    },
+    {
+      "name": "wind.tianshu.poll-wait",
+      "type": "java.time.Duration",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "30s",
+      "description": "单次分片领取长轮询的最长挂起等待时长。"
+    },
+    {
+      "name": "wind.tianshu.connection-rotation-interval",
+      "type": "java.time.Duration",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "3m",
+      "description": "管理客户端与 Worker 各自的 HTTP 连接池轮换周期，必须为正。"
+    },
+    {
+      "name": "wind.tianshu.shutdown-await-timeout",
+      "type": "java.time.Duration",
+      "sourceType": "com.wind.tianshu.spring.boot.WindTianshuProperties",
+      "defaultValue": "30s",
+      "description": "应用停机时等待在途分片优雅排空的最长时长。"
+    }
+  ]
+}

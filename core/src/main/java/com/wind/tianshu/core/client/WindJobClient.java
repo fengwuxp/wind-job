@@ -87,7 +87,8 @@ public interface WindJobClient {
     }
 
     /**
-     * 按给定参数与延迟时长手动触发作业；网络结果未知时可使用同一 {@code requestId} 安全重放。
+     * 按给定参数与延迟时长手动触发作业。原运行仍保留时可使用同一 {@code requestId} 重放。
+     * 运行清理后防重记录一并失效，重试前须核对业务结果。
      *
      * @param jobCode    应用内作业编码，最多 256 字符
      * @param parameters 本次运行动态覆盖参数
@@ -123,7 +124,8 @@ public interface WindJobClient {
      * 沿用源运行冻结的定义、合并参数和 {@code scheduledAt} 计划时间重跑。
      *
      * <p>{@link RerunScope#UNSUCCEEDED} 保留原未成功分片（{@code FAILED} 与 {@code CANCELLED}）的序号、总片数和映射参数；
-     * 广播模式全量重跑重新采样当前在线节点，局部重跑要求原目标节点仍在线。网络结果未知时可使用同一 {@code requestId} 幂等重试。
+     * 广播模式全量重跑重新采样当前在线节点，局部重跑要求原目标节点仍在线。
+     * 源运行和重跑记录均保留时可使用同一 {@code requestId} 幂等重试，源运行已清理时返回不存在。
      *
      * @param runId     已结束的源运行标识
      * @param scope     重跑分片范围

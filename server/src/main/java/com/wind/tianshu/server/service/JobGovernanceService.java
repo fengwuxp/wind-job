@@ -196,17 +196,18 @@ public final class JobGovernanceService {
      * @param requestId 作业内的重跑幂等请求号，为空时独立受理
      * @param operator  操作者
      * @return 新运行标识，或同一请求号重放时的既有运行标识
-     * @throws WindProtocolException 源运行未结束、作业已删除、无符合条件分片或广播目标离线
+     * @throws WindProtocolException 源运行已清理或未结束、作业已删除、无符合条件分片或广播目标离线
      */
     public String rerun(String app, String runId, RerunScope scope, @Nullable String requestId, String operator) {
         String triggerKey = requestKey(TriggerType.RERUN, requestId);
         return store.tx().execute(tx -> {
-            JobRun source = runs.requireRun(app, runId, false);
+            JobKey key = runs.requireRunHeader(app, runId).key();
+            runs.lockJob(key);
+            // 保持作业、运行的锁序，防止清理在读取快照和原分片之间删除源运行。
+            JobRun source = runs.requireRun(app, runId, true);
             if (source.status() == JobRunStatus.RUNNING) {
                 throw WindProtocolException.conflict("只能重跑已结束的运行");
             }
-            JobKey key = source.key();
-            runs.lockJob(key);
             JobRun existing = store.runs().findByTriggerKey(key, triggerKey).orElse(null);
             if (existing != null) {
                 return existing.runId();
@@ -270,11 +271,19 @@ public final class JobGovernanceService {
     }
 
     public Page<WindJobRunView> runs(String app, @Nullable String jobCode, int page, int size) {
+        return runs(app, jobCode, null, page, size);
+    }
+
+    /**
+     * 在指定应用内查询运行。未指定的作业和状态不参与筛选，总数与当前页使用同一组条件。
+     */
+    public Page<WindJobRunView> runs(String app, @Nullable String jobCode, @Nullable JobRunStatus status,
+                                    int page, int size) {
         JobKey.validate(app, "appCode");
         if (jobCode != null) {
             JobKey.validate(jobCode, "jobCode");
         }
-        return store.runs().list(app, jobCode, page, size);
+        return store.runs().list(app, jobCode, status, page, size);
     }
 
     public WindJobRunView getRun(String app, String runId) {

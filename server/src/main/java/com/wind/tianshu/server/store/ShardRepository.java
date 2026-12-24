@@ -259,6 +259,18 @@ public final class ShardRepository {
     }
 
     /**
+     * 按已终结运行主键前缀批量清理分片记录，调用方须确保目标运行已进入终态。
+     *
+     * @param runIds 待清理的已终结运行标识集合
+     */
+    public void deleteByRunIds(List<String> runIds) {
+        if (!runIds.isEmpty()) {
+            String slots = String.join(",", Collections.nCopies(runIds.size(), "?"));
+            jdbc.update("DELETE FROM tianshu_shard WHERE run_id IN (" + slots + ")", runIds.toArray());
+        }
+    }
+
+    /**
      * 仅扫描失联裁决所需的身份，避免在周期扫描中加载分片参数。
      *
      * @param now 到期判定时刻

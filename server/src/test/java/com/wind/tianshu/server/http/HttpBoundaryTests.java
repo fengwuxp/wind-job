@@ -129,6 +129,17 @@ class HttpBoundaryTests {
         String run = request("POST", JOBS + "/daily/trigger", "{}", 200).asString();
         assertEquals(0, get(APP + "/runs?jobCode=weekly").path("total").asInt());
         assertEquals(run, get(APP + "/runs?jobCode=daily").at("/items/0/runId").asString());
+        assertEquals(1, get(APP + "/runs?status=RUNNING").path("total").asInt());
+        assertEquals(0, get(APP + "/runs?status=FAILED").path("total").asInt());
+        request("GET", APP + "/runs?status=INVALID", null, 400);
+        request("GET", APP + "/runs?status=", null, 400);
+        request("GET", APP + "/runs?status=FAILED&status=RUNNING", null, 400);
+        request("POST", JOBS + "/weekly/trigger", null, 200);
+        request("POST", APPS + "/beta/jobs/daily/trigger", null, 200);
+        JsonNode filtered = get(APP + "/runs?jobCode=daily&status=RUNNING&size=1");
+        assertEquals(1, filtered.path("total").asInt());
+        assertEquals(run, filtered.at("/items/0/runId").asString());
+        assertEquals(0, get(APP + "/runs?jobCode=daily&status=CANCELLED").path("total").asInt());
         assertEquals(1, get(APP + "/runs/" + run + "/shards").path("total").asInt());
         String foreign = APPS + "/beta/runs/" + run + "/shards";
         request("GET", foreign, null, 404);

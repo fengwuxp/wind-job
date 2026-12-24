@@ -24,14 +24,34 @@ npm --prefix console run dev
 
 | 配置 | 作用 |
 | --- | --- |
-| `TIANSHU_PORT` | 默认 8080 |
+| `TIANSHU_HOST`、`TIANSHU_PORT` | 默认监听所有网卡的 `8080` 端口。端口设为 `0` 时选择随机端口，默认绑定回环地址 |
 | `TIANSHU_JDBC_URL` | 默认 `jdbc:h2:file:./data/tianshu`，相对进程工作目录，只用于单 Server |
 | `TIANSHU_JDBC_USER`、`TIANSHU_JDBC_PASSWORD` | 由运行环境提供数据库凭证 |
+| `TIANSHU_DB_POOL_SIZE` | 可选，覆盖 HikariCP 最大连接数 |
+| `TIANSHU_AUTH_TOKEN` | 启用共享 Bearer 鉴权。只填写令牌本身，使用不含空格的可见 ASCII 字符。显式空值或非法字符会使启动失败 |
+| `TIANSHU_LEASE_DURATION`、`TIANSHU_HEARTBEAT_INTERVAL`、`TIANSHU_POLL_CHECK_INTERVAL` | ISO-8601 时长，至少 1 毫秒，默认分别为 `PT30S`、`PT10S`、`PT1S`。租约至少覆盖 3 个心跳周期 |
+| `TIANSHU_HISTORY_RETENTION` | 已终结运行与审计保留时长，默认 `P7D`。设为 `none`、`off`、`0` 或零时长可禁用自动清理 |
 | `TIANSHU_ALLOWED_ORIGIN` | 指定允许跨域访问管理 API 的完整前端来源，缺省使用同源代理 |
 
-多副本使用同一 MySQL 8 库，如 `jdbc:mysql://mysql:3306/tianshu`。使用 InnoDB、16 KiB 页和 utf8mb4。启动时按数据库类型执行 [H2](server/src/main/resources/tianshu/schema-h2.sql) 或 [MySQL](server/src/main/resources/tianshu/schema-mysql.sql) 初始化脚本。请使用全新库，v2 不迁移旧表或旧接口。
+多副本使用同一 MySQL 8 库，如 `jdbc:mysql://mysql:3306/tianshu`。使用 InnoDB、16 KiB 页和 utf8mb4。启动时按数据库类型执行 [H2](server/src/main/resources/tianshu/schema-h2.sql) 或 [MySQL](server/src/main/resources/tianshu/schema-mysql.sql) 初始化脚本。容器镜像与部署参考清单见 [Server Dockerfile](server/Dockerfile)、[Console Dockerfile](console/Dockerfile)、[Docker Compose](deploy/docker-compose.yml) 及 [Kubernetes 清单](deploy/k8s.yaml)。请使用全新库，v2 不迁移旧表或旧接口。
 
-默认 `WindTransportAuthenticator.Noop` 仅适用于可信内网。自定义鉴权时将实现传给 `TianshuServerApplication.start(options, null, authenticator)`，在 Worker 与管理客户端配置同一凭证约定。审计中的 `X-Operator` 仅表示请求声明的来源。
+未配置令牌时使用 `WindTransportAuthenticator.noop()`，仅限隔离的可信内网。各 Server 副本配置相同的 `TIANSHU_AUTH_TOKEN` 后，Worker 和管理请求均需携带 `Authorization: Bearer <token>`。健康探测和允许来源的管理接口 OPTIONS 预检免验。Starter 配置 `wind.tianshu.auth-token`，Console 在顶栏“访问令牌”中设置或清除。令牌仅保存在页面内存，刷新后需重新输入。凭证通过运行环境提供，跨网络传输应使用 HTTPS。
+
+自定义鉴权时将实现传给 `TianshuServerApplication.start(options, null, authenticator)`，在 Worker 与管理客户端配置同一凭证约定。Starter 优先使用自定义 `WindTransportAuthenticator` Bean。共享令牌不区分应用或角色，审计中的 `X-Operator` 仅表示请求声明的来源。
+
+## 容器与多副本
+
+Server 镜像直接复制上述 Maven 构建的 `server/target/*-exec.jar`，无需将私有 Wind parent 仓库凭证放入镜像。先完成打包，再在仓库根目录构建。默认 JRE 镜像缺少 curl 时会通过 apt 安装它。容器使用固定端口，须允许回环探测 `/health`。
+
+```sh
+docker build -t wind-tianshu-server:1.0.0-SNAPSHOT server
+docker build -t wind-tianshu-console:1.0.0-SNAPSHOT console
+```
+
+- Compose 联调前在宿主环境提供 `MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`，可选提供 `TIANSHU_AUTH_TOKEN`。运行 `docker compose -f deploy/docker-compose.yml up --build`。仅绑定宿主回环地址，两个 Server 分别在 8080、8081，共用 13306 映射的 MySQL。8090 的 Console 代理到第一个副本，可用第二个副本核对运行状态。
+- K8s 样例使用外部 MySQL。预先准备集群可拉取的镜像和同命名空间的 `tianshu-db-secret`，提供 `jdbc-url`、`jdbc-user`、`jdbc-password`，可选 `auth-token`。省略令牌即免鉴权。服务端就绪探测访问含数据库检查的 `/health`，存活探测检查 TCP 监听。两个 Service 均使用集群内 8080 端口。
+- 两份清单均为 Server 设置 60 秒停机宽限。Server 先停止接收请求、结清挂起轮询并等待在途事务，网络写回最多再等 5 秒。慢 SQL 和连接等待可能延长停机时间，部署时按实际排空耗时调整。业务进程中的 Worker 有独立的停机期限。
+- 默认测试包括 H2 MySQL 模式与两套建表脚本的结构核对。真实 MySQL 8 用例仅在提供 `TIANSHU_TEST_MYSQL_URL` 时运行，凭证变量为 `TIANSHU_TEST_MYSQL_USER` 和 `TIANSHU_TEST_MYSQL_PASSWORD`。必须使用本次测试独占的全新空库，用例会建表、推进测试时钟并实际提交全库历史清理，运行后保留表结构。
 
 ## Spring Boot 接入
 
@@ -45,7 +65,9 @@ wind.tianshu.virtual-threads: true
 wind.tianshu.shutdown-await-timeout: 30s
 ```
 
-应用编码可用 `wind.tianshu.app-code` 覆盖。以 `getName()` 作为处理器名。下面的 Bean 按服务器可识别的时区和六段 Cron 创建两片作业，保留控制台后续改配。
+应用编码可用 `wind.tianshu.app-code` 覆盖。Worker 可配置 `worker-id`、`heartbeat-interval`、`poll-wait`。多个进程不能共用同一个 Worker 标识，缺省时自动生成。管理客户端与 Worker 共用 `auth-token` 和 `connection-rotation-interval` 配置，各自轮换连接池。Starter 内置 `spring-configuration-metadata.json` 提供 IDE 提示。
+
+以 `getName()` 作为处理器名。下面的 Bean 按服务器可识别的时区和六段 Cron 创建两片作业，保留控制台后续改配。
 
 ```java
 import com.wind.tianshu.core.WindJob;
@@ -117,5 +139,7 @@ Server 使用 Netty 4.2 HTTP 和受限的 JDK 25 虚拟线程。Worker 请求路
 - `complete` 在回收前仍匹配持有者和代次时采纳真实结果，已回收或已改派则返回 `409 LEASE_FENCED`。失联回收记为 `LOST`，排空超时主动归还记为 `WORKER_SHUTDOWN`。两者不消耗业务重试预算，广播分片不跨节点转移。
 - `TIMED_OUT` 表示执行超时，`CANCELLED` 表示主动取消。失联满租约时长，Worker 会自行停止。收到停止指令后先设置 `isStopRequested()`，一个心跳间隔后仍在执行才尝试中断线程。阻塞调用仍需设置业务超时。
 - 处理器或拦截器抛错时保存至多 2,048 字符的摘要及有界堆栈日志。普通异常按 `WindJobRetryPolicy` 退避，`WindJobNonRetryableException` 和 `Error` 不重试。`VirtualMachineError` 尽力回报后继续抛出。
-- `jobs.rerun(runId, RerunScope.UNSUCCEEDED, requestId)` 只重跑未成功分片（`FAILED`、`CANCELLED`），保留原输入、计划时间、分片编号和总数。结果未知时用同一请求号重试，省略请求号则每次创建新运行。广播局部重跑要求原目标仍在线且支持处理器，否则返回 `409 CONFLICT`。全量广播重跑（`RerunScope.ALL`）按当前在线节点重新规划。
+- 运行历史可按作业和状态组合筛选，例如 `GET /tianshu/api/v1/apps/order/runs?jobCode=report&status=FAILED`。终态运行从完成时起计留存期，分片、尝试和日志随运行一同清理。在途运行始终保留，操作审计从创建时起独立计时。
+- 手动触发和重跑的请求号随对应运行记录保留。记录仍在时可用同一请求号重试。记录清理后复用请求号可能再次执行，须先核实业务结果。省略请求号每次独立受理。
+- `jobs.rerun(runId, RerunScope.UNSUCCEEDED, requestId)` 只重跑未成功分片（`FAILED`、`CANCELLED`），保留原输入、计划时间、分片编号和总数。源运行已清理时返回 404。广播局部重跑要求原目标仍在线且支持处理器，否则返回 `409 CONFLICT`。全量广播重跑（`RerunScope.ALL`）按当前在线节点重新规划。
 - 可执行示例见 [处理器与游标](tests/src/test/java/com/wind/tianshu/tests/WorkerEndToEndTests.java)、[Spring 装配](tests/src/test/java/com/wind/tianshu/tests/SpringBootStarterTests.java) 和 [多副本与租约故障](tests/src/test/java/com/wind/tianshu/tests/LeaseProtocolTests.java)。

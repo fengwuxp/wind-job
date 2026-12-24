@@ -39,7 +39,7 @@ public final class HttpWindJobClient implements WindJobClient, AutoCloseable {
      * @param appCode 应用编码
      */
     public HttpWindJobClient(String serverUrls, String appCode) {
-        this(serverUrls, appCode, new WindTransportAuthenticator.Noop());
+        this(serverUrls, appCode, WindTransportAuthenticator.noop());
     }
 
     /**
@@ -51,8 +51,22 @@ public final class HttpWindJobClient implements WindJobClient, AutoCloseable {
      * @throws IllegalArgumentException 服务地址或应用编码无效
      */
     public HttpWindJobClient(String serverUrls, String appCode, WindTransportAuthenticator authenticator) {
+        this(serverUrls, appCode, authenticator, ServerConnection.DEFAULT_ROTATION);
+    }
+
+    /**
+     * 按指定周期轮换管理请求的连接池，在途请求仍使用原连接完成。
+     *
+     * @param serverUrls 逗号分隔的服务地址
+     * @param appCode 应用编码，最多 256 字符
+     * @param authenticator 并发安全的凭证提供方
+     * @param rotationInterval 连接池轮换周期
+     * @throws IllegalArgumentException 服务地址、应用编码无效或轮换周期非正
+     */
+    public HttpWindJobClient(String serverUrls, String appCode, WindTransportAuthenticator authenticator,
+                             Duration rotationInterval) {
         this.basePath = "/tianshu/api/v1/apps/" + segment(appCode);
-        this.server = new ServerConnection(serverUrls, authenticator);
+        this.server = new ServerConnection(serverUrls, authenticator, rotationInterval);
     }
 
     @Override

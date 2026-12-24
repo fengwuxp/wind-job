@@ -1,0 +1,132 @@
+# 预先在同一命名空间创建 tianshu-db-secret，包含 jdbc-url、jdbc-user、jdbc-password 和可选 auth-token。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tianshu-server
+  labels:
+    app: tianshu-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tianshu-server
+  template:
+    metadata:
+      labels:
+        app: tianshu-server
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: server
+          image: wind-tianshu-server:1.0.0-SNAPSHOT
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: TIANSHU_PORT
+              value: "8080"
+            - name: TIANSHU_JDBC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tianshu-db-secret
+                  key: jdbc-url
+            - name: TIANSHU_JDBC_USER
+              valueFrom:
+                secretKeyRef:
+                  name: tianshu-db-secret
+                  key: jdbc-user
+            - name: TIANSHU_JDBC_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tianshu-db-secret
+                  key: jdbc-password
+            - name: TIANSHU_HISTORY_RETENTION
+              value: "P7D"
+            - name: TIANSHU_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tianshu-db-secret
+                  key: auth-token
+                  optional: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          # 调度库不可用时移出就绪端点，避免所有副本因共享依赖故障而反复重启。
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tianshu-server
+spec:
+  selector:
+    app: tianshu-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tianshu-console
+  labels:
+    app: tianshu-console
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tianshu-console
+  template:
+    metadata:
+      labels:
+        app: tianshu-console
+    spec:
+      containers:
+        - name: console
+          image: wind-tianshu-console:1.0.0-SNAPSHOT
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: TIANSHU_SERVER_URL
+              value: "http://tianshu-server:8080"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tianshu-console
+spec:
+  selector:
+    app: tianshu-console
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

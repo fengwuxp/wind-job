@@ -12,7 +12,7 @@ import org.jspecify.annotations.NullMarked;
  * @param governance 管理与控制台治理用例服务
  * @param leases     Worker 节点注册、领取、心跳与完成结算协调器
  * @param triggers   作业定义保存与到期计划触发协调器
- * @param reaper     过期租约与离线节点回收器
+ * @param reaper     回收过期租约和离线节点，按留存期清理历史与审计
  * @param broker     异步长轮询挂起与唤醒协调器
  */
 @NullMarked

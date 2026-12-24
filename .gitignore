@@ -36,6 +36,7 @@ build/
 .DS_Store
 **/dependency-reduced-pom.xml
 .serena
+/data/
 docs/*
 !docs/项目宗旨.md
 !docs/设计.md

@@ -1,10 +1,10 @@
 package com.wind.tianshu.spring.boot;
 
-import com.wind.tianshu.core.WindJobHandler;
-import com.wind.tianshu.core.client.WindJobClient;
 import com.wind.tianshu.client.HttpWindJobClient;
 import com.wind.tianshu.client.WindJobExecutionInterceptor;
 import com.wind.tianshu.client.WindJobWorker;
+import com.wind.tianshu.core.WindJobHandler;
+import com.wind.tianshu.core.client.WindJobClient;
 import com.wind.tianshu.core.protocol.WindTransportAuthenticator;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
@@ -35,15 +35,20 @@ public class WindTianshuAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    WindTransportAuthenticator windTransportAuthenticator() {
-        return new WindTransportAuthenticator.Noop();
+    WindTransportAuthenticator windTransportAuthenticator(WindTianshuProperties properties) {
+        String token = properties.getAuthToken();
+        if (token == null) {
+            return WindTransportAuthenticator.noop();
+        }
+        return WindTransportAuthenticator.bearerToken(token);
     }
 
     @Bean
     @ConditionalOnMissingBean
     WindJobClient windJobClient(WindTianshuProperties properties, Environment environment,
                                 WindTransportAuthenticator authenticator) {
-        return new HttpWindJobClient(properties.getServerUrl(), appCode(properties, environment), authenticator);
+        return new HttpWindJobClient(properties.getServerUrl(), appCode(properties, environment), authenticator,
+                properties.getConnectionRotationInterval());
     }
 
     @Bean
@@ -58,7 +63,12 @@ public class WindTianshuAutoConfiguration {
                 .capacity(properties.getCapacity())
                 .virtualThreads(properties.isVirtualThreads())
                 .pollWait(properties.getPollWait())
+                .connectionRotationInterval(properties.getConnectionRotationInterval())
                 .shutdownAwaitTimeout(properties.getShutdownAwaitTimeout());
+        String workerId = properties.getWorkerId();
+        if (workerId != null && !workerId.isBlank()) {
+            builder.workerId(workerId.trim());
+        }
         Duration interval = properties.getHeartbeatInterval();
         if (interval != null) {
             builder.heartbeatInterval(interval);
@@ -77,8 +87,8 @@ public class WindTianshuAutoConfiguration {
 
     private static String appCode(WindTianshuProperties properties, Environment environment) {
         String configured = properties.getAppCode();
-        if (configured != null) {
-            return configured;
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
         }
         return environment.getRequiredProperty("spring.application.name");
     }

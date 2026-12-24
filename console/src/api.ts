@@ -2,6 +2,15 @@ import type { ApiResponse, Parameters } from './types';
 
 const origin = (import.meta.env.VITE_TIANSHU_API_ORIGIN ?? '').replace(/\/$/, '');
 const base = origin + '/tianshu/api/v1';
+let accessToken = '';
+
+// 仅在当前页面内存中保存，空串表示清除。
+export function setAccessToken(value: string) {
+  if (value && !/^[\x21-\x7e]+$/.test(value)) {
+    throw new Error('访问令牌只能包含可见的 ASCII 字符，不能含空格。');
+  }
+  accessToken = value;
+}
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string | null) {
@@ -20,14 +29,18 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   signal?.addEventListener('abort', abort);
   try {
     const response = await fetch(base + path, {
-      method, cache: 'no-store', signal: controller.signal,
+      method, cache: 'no-store', redirect: 'error', signal: controller.signal,
       headers: {
         Accept: 'application/json',
+        ...(accessToken && { Authorization: 'Bearer ' + accessToken }),
         ...(method !== 'GET' && { 'X-Operator': 'console' }),
         ...(body !== undefined && { 'Content-Type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    if (response.status === 401) {
+      throw new ApiError('访问令牌缺失或无效（401）。请在顶栏「访问令牌」中设置后重试。', 401, 'UNAUTHORIZED');
+    }
     const result: ApiResponse<T> = await response.json();
     if (!response.ok || result?.success !== true) {
       const detail = result?.errorMessage || '服务器响应异常（HTTP ' + response.status + '）';

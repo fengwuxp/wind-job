@@ -146,6 +146,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f8fc; borde
   h1 { font-size: 22px; }
   .scope { width: 100%; gap: 7px; }
   .scope .ant-input { min-width: 0; width: 0; flex: 1; }
+  .scope .token-button { width: 100%; }
   .listing > .toolbar { padding: 14px 12px; }
   .toolbar h2 { font-size: 15px; }
   .toolbar .actions { gap: 6px; }

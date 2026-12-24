@@ -148,6 +148,7 @@ class NettyHttpServerTransportTests {
         assertEquals(204, approved.statusCode());
         assertEquals(ORIGIN, approved.headers().firstValue("Access-Control-Allow-Origin").orElseThrow());
         assertTrue(approved.headers().firstValue("Access-Control-Allow-Methods").orElseThrow().contains("POST"));
+        assertTrue(approved.headers().firstValue("Access-Control-Allow-Headers").orElseThrow().contains("Authorization"));
 
         HttpResponse<String> foreign = preflight(APPS, "https://foreign.example");
         assertEquals(401, foreign.statusCode());

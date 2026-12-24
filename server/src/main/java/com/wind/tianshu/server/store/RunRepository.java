@@ -13,9 +13,11 @@ import org.springframework.jdbc.core.RowMapper;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -105,14 +107,63 @@ public final class RunRepository {
     }
 
     public Page<WindJobRunView> list(String app, @Nullable String jobCode, int page, int size) {
-        String from = "FROM tianshu_run WHERE app_code = ?";
-        Object[] args = {app};
+        return list(app, jobCode, null, page, size);
+    }
+
+    /**
+     * 在指定应用内按创建时间、运行标识倒序分页。作业和状态筛选同时生效。
+     *
+     * @param app      应用编码
+     * @param jobCode  作业编码，空表示所有作业
+     * @param status   运行状态，空表示所有状态
+     * @param page     从 1 开始的页号
+     * @param size     每页 1 到 200 条
+     * @return 当前页及同一筛选条件下的总数
+     * @throws IllegalArgumentException 页号或每页条数超出范围
+     */
+    public Page<WindJobRunView> list(String app, @Nullable String jobCode, @Nullable JobRunStatus status,
+                                    int page, int size) {
+        StringBuilder from = new StringBuilder("FROM tianshu_run WHERE app_code = ?");
+        List<Object> args = new ArrayList<>(3);
+        args.add(app);
         if (jobCode != null) {
-            from += " AND job_code = ?";
-            args = new Object[]{app, jobCode};
+            from.append(" AND job_code = ?");
+            args.add(jobCode);
         }
-        return Page.select(jdbc, COLUMNS, from, "created_at DESC, run_id DESC",
-                (rs, row) -> mapper.mapRow(rs, row).view(), page, size, args);
+        if (status != null) {
+            from.append(" AND status = ?");
+            args.add(status.name());
+        }
+        return Page.select(jdbc, COLUMNS, from.toString(), "created_at DESC, run_id DESC",
+                (rs, row) -> mapper.mapRow(rs, row).view(), page, size, args.toArray());
+    }
+
+    /**
+     * 在清理事务内锁定一批过期终态运行，跳过其他事务已锁定的行。
+     *
+     * @param before 过期截止时刻（早于该时刻完成的终态运行可清理）
+     * @param limit  每批最多锁定的运行数，跳过其他事务已锁行时可能扫描更多记录
+     * @return 已锁定的终态运行标识，不承诺批内顺序
+     */
+    public List<String> lockExpiredCompletedIds(Instant before, int limit) {
+        // H2 会在排序前锁住所有候选行，直接限制可锁定的行数才能保持小批次。
+        return jdbc.queryForList("SELECT run_id FROM tianshu_run WHERE status <> 'RUNNING' AND completed_at < ?"
+                + " LIMIT ? FOR UPDATE SKIP LOCKED", String.class, before.toEpochMilli(), limit);
+    }
+
+    /**
+     * 按主键批量删除已进入终态的运行记录。
+     *
+     * @param runIds 本事务已锁定且已删除明细的终态运行标识集合
+     * @return 实际删除的运行行数
+     */
+    public int deleteCompletedByIds(List<String> runIds) {
+        if (runIds.isEmpty()) {
+            return 0;
+        }
+        String slots = String.join(",", Collections.nCopies(runIds.size(), "?"));
+        return jdbc.update("DELETE FROM tianshu_run WHERE status <> 'RUNNING' AND run_id IN (" + slots + ")",
+                runIds.toArray());
     }
 
     /**

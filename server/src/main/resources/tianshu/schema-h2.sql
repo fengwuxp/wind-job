@@ -26,8 +26,10 @@ CREATE TABLE IF NOT EXISTS tianshu_run (
     PRIMARY KEY (run_id),
     CONSTRAINT uk_run_trigger UNIQUE (app_code, job_code, trigger_key)
 );
-CREATE INDEX IF NOT EXISTS idx_run_job ON tianshu_run (app_code, job_code, status);
+CREATE INDEX IF NOT EXISTS idx_run_job ON tianshu_run (app_code, job_code, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_run_status ON tianshu_run (app_code, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_run_history ON tianshu_run (app_code, created_at);
+CREATE INDEX IF NOT EXISTS idx_run_completed ON tianshu_run (completed_at);
 
 CREATE TABLE IF NOT EXISTS tianshu_shard (
     run_id VARCHAR(36) NOT NULL,
@@ -89,3 +91,4 @@ CREATE TABLE IF NOT EXISTS tianshu_audit (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_app ON tianshu_audit (app_code, audit_id);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON tianshu_audit (created_at);

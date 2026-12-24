@@ -19,7 +19,8 @@
 ## 必须保持的调度语义
 
 - Job、JobRun、ShardTask、TaskAttempt 各有身份；重试不改写历史，重跑生成新 Run。
-- 触发防重依赖条件更新加唯一键。手动触发和重跑按应用、作业、操作类型和 `requestId` 防重。局部重跑保留 `FAILED` 与 `CANCELLED` 的原切片。全量广播重新采样在线目标，局部广播原目标离线时拒绝重投。
+- 触发防重依赖条件更新加唯一键。手动触发和重跑在对应运行记录保留期间按应用、作业、操作类型和 `requestId` 防重。重跑须锁定仍存在的源运行。局部重跑保留 `FAILED` 与 `CANCELLED` 的原切片。全量广播重新采样在线目标，局部广播原目标离线时拒绝重投。
+- 历史清理只处理超过留存期的终态运行及所属明细，审计按创建时间独立过期。多副本分批取锁、跳过已锁记录，每批独立提交。
 - 领取先按集群和运行配额分配。非广播分片滞留满两个探测周期才允许用剩余槽位补领。多 Server 并发执行任一循环都必须安全。
 - 租约至少覆盖三个心跳周期。每次注册重置 `heartbeat_seq`，旧序号只返回各尝试标识对应的指令。未确认、未上报的领取经过两个心跳周期方可按孤儿收回，不扣预算。
 - 续租与回报校验持有者和 `attemptEpoch`。回收器按 Job、JobRun、ShardTask 的顺序取锁后复核租约到期时间。仍持有当前代次的真实回报即使略晚于到期时间也应采纳。已结算或改派返回 `409 LEASE_FENCED`。
@@ -51,6 +52,7 @@
 
   当前机器已验证的 Maven 为 `/Users/wuxp/Development/apache-maven-3.6.3/bin/mvn`，JDK 为 `/Users/wuxp/Library/Java/JavaVirtualMachines/temurin-25.0.4.1/Contents/Home`。离线构建要求依赖已缓存，缺依赖与代码失败分开报告。
 - 测试验证外显行为：状态、持久化事实、协议响应与并发/故障边界；不断言私有调用顺序。领域规则用纯单元测试，存储与用例用 H2 内存库，跨进程场景放在 `tests`。
+- `TIANSHU_TEST_MYSQL_URL` 会启用真实建表和全库清理测试，仅可指向获授权、本次独占的全新 MySQL 空库。未配置时该项跳过，H2 兼容模式不能证明真实 MySQL 行为。
 - Java 源码执行 `check_wind_conventions.py --profile java --root .`，Console 从仓库根目录运行 `npm --prefix console run build`。
 - 公共契约用 JDK 25 的 `javadoc -Xdoclint:all,-missing` 检查 `core`。Record 文档使用 `@param` 时必须覆盖全部组件。
 - 项目规则不授予推送、部署、生产数据或破坏性操作权限。

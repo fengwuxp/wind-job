@@ -5,6 +5,8 @@ import com.wind.tianshu.server.spi.WindShardAllocationStrategy;
 import com.wind.tianshu.server.store.Store;
 import com.wind.tianshu.server.store.StoreSchema;
 import org.h2.jdbcx.JdbcDataSource;
+import org.springframework.jdbc.core.JdbcOperations;
+import org.springframework.jdbc.core.JdbcTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
@@ -28,6 +30,8 @@ final class TestScheduler {
 
     final AtomicInteger statements = new AtomicInteger();
 
+    final JdbcOperations jdbc;
+
     final Store store;
 
     final Scheduler scheduler;
@@ -37,12 +41,17 @@ final class TestScheduler {
         h2.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
         DataSource counting = countingStatements(h2);
         StoreSchema.initialize(counting);
+        jdbc = new JdbcTemplate(counting);
         store = Store.create(counting, JsonMapper.builder().build());
         scheduler = replica();
     }
 
     Scheduler replica() {
-        return Scheduler.create(store, clock::get, SchedulerSettings.defaults(),
+        return replica(SchedulerSettings.defaults());
+    }
+
+    Scheduler replica(SchedulerSettings settings) {
+        return Scheduler.create(store, clock::get, settings,
                 WindJobTriggerStrategy.withDefaults(),
                 WindShardAllocationStrategy.fairLoad());
     }

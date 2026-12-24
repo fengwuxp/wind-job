@@ -1,0 +1,53 @@
+# 本地联调使用两个 Server 副本共享 MySQL。先打包 Server，凭证设置见 README。
+x-server: &server
+  build: ../server
+  environment:
+    TIANSHU_PORT: "8080"
+    TIANSHU_JDBC_URL: jdbc:mysql://mysql:3306/tianshu?useSSL=false&allowPublicKeyRetrieval=true
+    TIANSHU_JDBC_USER: tianshu
+    TIANSHU_JDBC_PASSWORD: ${MYSQL_PASSWORD:?请设置本地 MySQL 应用密码}
+    TIANSHU_AUTH_TOKEN:
+    TIANSHU_HISTORY_RETENTION: P7D
+  stop_grace_period: 60s
+  depends_on:
+    mysql:
+      condition: service_healthy
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请设置本地 MySQL 管理密码}
+      MYSQL_DATABASE: tianshu
+      MYSQL_USER: tianshu
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请设置本地 MySQL 应用密码}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_bin
+    ports:
+      - "127.0.0.1:13306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$${MYSQL_PASSWORD}" mysql -h127.0.0.1 -utianshu -Dtianshu -e "SELECT 1"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  tianshu-server-1:
+    <<: *server
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  tianshu-server-2:
+    <<: *server
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  tianshu-console:
+    build: ../console
+    environment:
+      TIANSHU_SERVER_URL: http://tianshu-server-1:8080
+    ports:
+      - "127.0.0.1:8090:8080"
+    depends_on:
+      tianshu-server-1:
+        condition: service_healthy

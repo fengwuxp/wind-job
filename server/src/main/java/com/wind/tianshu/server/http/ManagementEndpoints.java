@@ -123,7 +123,7 @@ final class ManagementEndpoints {
         List<String> path = request.path();
         if (path.size() == 3) {
             request.requireMethod("GET");
-            return jobs.runs(app, request.query().get("jobCode"), request.page(), request.size());
+            return jobs.runs(app, request.query().get("jobCode"), request.runStatus(), request.page(), request.size());
         }
         String runId = path.get(3);
         if (path.size() == 4) {

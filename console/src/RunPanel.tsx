@@ -5,6 +5,8 @@ import Listing, { Status, Time, useQuery } from './Listing';
 import AttemptLogs from './AttemptLogs';
 import type { ShardView, TaskAttempt, WindJobRunView } from './types';
 
+export const triggerTypes = { MANUAL: '手动触发', RERUN: '重跑', SCHEDULED: '计划触发' };
+
 function Attempts({ path, index }: { path: string; index: number }) {
   const [attempt, setAttempt] = useState<TaskAttempt>();
   return <>
@@ -42,6 +44,7 @@ export default function RunPanel({ appCode, runId, onClose }: Props) {
     {run && <>
       <dl className="facts">
         <div><dt>运行状态</dt><dd><Status value={run.status} /> {run.cancelRequested && '已请求取消'}</dd></div>
+        <div><dt>触发来源</dt><dd>{triggerTypes[run.triggerType]}</dd></div>
         <div><dt>计划时间</dt><dd><Time value={run.scheduledAt} /></dd></div>
         <div><dt>完成时间</dt><dd><Time value={run.completedAt} /></dd></div>
       </dl>

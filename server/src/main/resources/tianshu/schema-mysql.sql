@@ -25,8 +25,10 @@ CREATE TABLE IF NOT EXISTS tianshu_run (
     source_run_id VARCHAR(36),
     PRIMARY KEY (run_id),
     CONSTRAINT uk_run_trigger UNIQUE (app_code, job_code, trigger_key),
-    INDEX idx_run_job (app_code, job_code, status),
-    INDEX idx_run_history (app_code, created_at)
+    INDEX idx_run_job (app_code, job_code, status, created_at),
+    INDEX idx_run_status (app_code, status, created_at),
+    INDEX idx_run_history (app_code, created_at),
+    INDEX idx_run_completed (completed_at)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS tianshu_shard (
@@ -87,5 +89,6 @@ CREATE TABLE IF NOT EXISTS tianshu_audit (
     operator_name VARCHAR(256) NOT NULL,
     reason MEDIUMTEXT,
     created_at BIGINT NOT NULL,
-    INDEX idx_audit_app (app_code, audit_id)
+    INDEX idx_audit_app (app_code, audit_id),
+    INDEX idx_audit_created (created_at)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

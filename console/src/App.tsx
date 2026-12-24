@@ -1,13 +1,13 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { Alert, Button, Input } from 'antd';
-import { appPath, errorMessage, identifier } from './api';
+import { Alert, Button, Input, Modal, Select } from 'antd';
+import { appPath, errorMessage, identifier, setAccessToken } from './api';
 import Listing, { Status, Time, useQuery } from './Listing';
 import WorkerPanel from './WorkerPanel';
 import JobEditor from './JobEditor';
 import CommandEditor from './CommandEditor';
-import RunPanel from './RunPanel';
-import type { Command, OperationAudit, WindJobRunView, WindJobView } from './types';
+import RunPanel, { triggerTypes } from './RunPanel';
+import type { Command, OperationAudit, RunStatus, WindJobRunView, WindJobView } from './types';
 
 const panels = {
   jobs: { title: '作业管理', description: '配置触发计划、分发方式和失败重试策略。', icon: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z' },
@@ -17,9 +17,15 @@ const panels = {
 };
 type Panel = keyof typeof panels;
 
-const triggerTypes = { MANUAL: '手动触发', RERUN: '重跑', SCHEDULED: '计划触发' };
 const modeNames = { STANDALONE: '单机', SHARDING: '静态分片', BROADCAST: '广播' };
 const scheduleNames = { CRON: 'Cron', FIXED_DELAY: '完成后延迟', FIXED_RATE: '固定频率', MANUAL: '手动' };
+const runStatusOptions: { value: '' | RunStatus; label: string }[] = [
+  { value: '', label: '全部状态' },
+  { value: 'RUNNING', label: '运行中' },
+  { value: 'FAILED', label: '失败' },
+  { value: 'SUCCEEDED', label: '成功' },
+  { value: 'CANCELLED', label: '已取消' },
+];
 
 interface WorkspaceProps {
   appCode: string;
@@ -32,9 +38,15 @@ interface WorkspaceProps {
 function Workspace({ appCode, panel, filter, history, reloadApps }: WorkspaceProps) {
   const [command, setCommand] = useState<Command>();
   const [runId, setRunId] = useState<string>();
+  const [statusFilter, setStatusFilter] = useState<'' | RunStatus>('');
   const [notice, setNotice] = useState('');
   const [revision, setRevision] = useState(0);
   const base = appPath(appCode);
+  const editingJob = command?.kind === 'edit' ? command.job : undefined;
+  const runParams = new URLSearchParams();
+  if (filter) runParams.set('jobCode', filter);
+  if (statusFilter) runParams.set('status', statusFilter);
+  const runsPath = base + '/runs' + (runParams.size ? '?' + runParams : '');
   const editor = {
     appCode,
     onClose() {
@@ -74,9 +86,13 @@ function Workspace({ appCode, panel, filter, history, reloadApps }: WorkspacePro
           </div></td>
         </tr>;
       }} />}
-    {panel === 'runs' && <Listing<WindJobRunView> refreshKey={revision} path={base + '/runs' + (filter ? '?' + new URLSearchParams({ jobCode: filter }) : '')}
-      title={filter || '全部运行'} empty="暂无运行记录。"
-      actions={filter && <Button onClick={() => history('')}>查看全部作业</Button>}
+    {panel === 'runs' && <Listing<WindJobRunView> key={runsPath} refreshKey={revision} path={runsPath}
+      title={filter || '全部运行'} empty="暂无符合筛选条件的运行记录。"
+      actions={<>
+        <Select aria-label="按运行状态筛选" value={statusFilter} options={runStatusOptions}
+          onChange={value => setStatusFilter(value)} style={{ minWidth: 120 }} />
+        {filter && <Button onClick={() => history('')}>查看全部作业</Button>}
+      </>}
       columns={['作业 / 运行标识', '来源', '状态', '计划时间', '创建 / 完成时间', '操作']}
       row={run => <tr key={run.runId}>
         <td><strong>{run.jobCode}</strong><small><code>{run.runId}</code></small></td>
@@ -100,13 +116,13 @@ function Workspace({ appCode, panel, filter, history, reloadApps }: WorkspacePro
         <td>{audit.reason || '—'}</td>
       </tr>} />}
     {command && (command.kind === 'create' || command.kind === 'edit'
-      ? <JobEditor {...editor} job={command.kind === 'edit' ? command.job : undefined} />
+      ? <JobEditor {...editor} job={editingJob} />
       : <CommandEditor {...editor} command={command} />)}
     {runId && <RunPanel runId={runId} appCode={appCode} onClose={() => { setRunId(undefined); setRevision(n => n + 1); }} />}
   </>;
 }
 
-export default function App() {
+function Console({ configured, onEditToken }: { configured: boolean; onEditToken: () => void }) {
   const apps = useQuery<string[]>('/apps');
   const [selection, setSelection] = useState('');
   const [filter, setFilter] = useState('');
@@ -148,18 +164,59 @@ export default function App() {
           <datalist id="applications">{apps.data?.map(app => <option key={app} value={app} />)}</datalist>
           <Button htmlType="submit" type="primary">切换</Button>
           <Button onClick={() => { setSelection(appCode); apps.refresh(); }} loading={apps.loading} title="刷新应用列表" aria-label="刷新应用列表">↻</Button>
+          <Button className="token-button" onClick={onEditToken}>访问令牌{configured && ' · 已设置'}</Button>
         </form>
       </header>
       {(apps.error || error) && <Alert type="error" title={error || apps.error} showIcon />}
       {appCode ? <>
         <p className="scope-label">当前应用 <code>{appCode}</code></p>
-        <Workspace key={JSON.stringify([appCode, panel, filter])} appCode={appCode} panel={panel} filter={filter}
+        <Workspace key={JSON.stringify([appCode, panel])} appCode={appCode} panel={panel} filter={filter}
           history={code => { setFilter(code); setPanel('runs'); }} reloadApps={() => { setSelection(appCode); apps.refresh(); }} />
-      </> : !apps.loading && <div className="welcome">
+      </> : !apps.loading && !apps.error && <div className="welcome">
         <img src="/favicon.svg" width={54} height={54} alt="" />
         <h2>选择一个应用开始</h2>
         <p>输入应用标识并点击「切换」，即可管理该应用下的作业与节点。</p>
       </div>}
     </main>
+  </>;
+}
+
+export default function App() {
+  const [session, setSession] = useState({ id: 0, configured: false });
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState('');
+
+  function updateToken(value: string) {
+    try {
+      setAccessToken(value);
+      // 切换凭证后卸载旧查询及明细，只重新读取数据，不重放管理操作。
+      setSession({ id: session.id + 1, configured: !!value });
+      setEditing(false);
+    } catch (cause) { setError(errorMessage(cause)); }
+  }
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    updateToken(String(new FormData(event.currentTarget).get('token')));
+  }
+
+  return <>
+    <Console key={session.id} configured={session.configured} onEditToken={() => { setError(''); setEditing(true); }} />
+    {editing && <Modal open title="访问令牌" footer={null} onCancel={() => setEditing(false)}>
+      <form onSubmit={save} autoComplete="off">
+        <fieldset className="stack">
+          <label>访问令牌
+            <Input type="password" name="token" autoComplete="off" required placeholder="只输入令牌，无需 Bearer 前缀" />
+            <small>仅保存在当前页面内存中，刷新或关闭页面后清除。更新令牌后将重新读取应用列表。</small>
+          </label>
+        </fieldset>
+        {error && <Alert type="error" title={error} showIcon />}
+        <div className="dialog-actions">
+          {session.configured && <Button danger onClick={() => updateToken('')}>清除令牌</Button>}
+          <Button onClick={() => setEditing(false)}>取消</Button>
+          <Button type="primary" htmlType="submit">保存令牌</Button>
+        </div>
+      </form>
+    </Modal>}
   </>;
 }

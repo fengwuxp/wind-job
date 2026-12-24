@@ -61,8 +61,10 @@ public final class JobRepository {
     }
 
     public List<String> apps() {
-        return jdbc.queryForList("SELECT app_code FROM tianshu_job UNION SELECT app_code FROM tianshu_worker"
-                + " UNION SELECT app_code FROM tianshu_run UNION SELECT app_code FROM tianshu_audit ORDER BY app_code",
+        return jdbc.queryForList("SELECT DISTINCT app_code FROM tianshu_job"
+                + " UNION SELECT DISTINCT app_code FROM tianshu_worker"
+                + " UNION SELECT DISTINCT app_code FROM tianshu_run"
+                + " UNION SELECT DISTINCT app_code FROM tianshu_audit ORDER BY app_code",
                 String.class);
     }
 

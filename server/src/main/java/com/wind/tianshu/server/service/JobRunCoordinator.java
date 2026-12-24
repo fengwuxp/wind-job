@@ -158,7 +158,11 @@ final class JobRunCoordinator {
         if (job == null) {
             return false;
         }
-        JobRun run = requireRun(observed.appCode(), attemptId.runId(), true);
+        // 等待作业锁期间，另一个副本可能已结算并清理该运行。旧代次仍应收到围栏指令。
+        JobRun run = store.runs().find(attemptId.runId(), true).orElse(null);
+        if (run == null || run.status() != JobRunStatus.RUNNING) {
+            return false;
+        }
         ShardTask held = store.shards().lock(attemptId).orElse(null);
         if (held == null || !workerId.equals(held.leaseOwner())) {
             return false;

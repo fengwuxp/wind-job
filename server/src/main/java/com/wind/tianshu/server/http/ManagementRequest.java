@@ -1,5 +1,6 @@
 package com.wind.tianshu.server.http;
 
+import com.wind.tianshu.core.enums.JobRunStatus;
 import com.wind.tianshu.core.protocol.WindProtocolException;
 import com.wind.tianshu.core.protocol.enums.ProtocolErrorCode;
 import io.netty.handler.codec.http.HttpRequest;
@@ -70,6 +71,21 @@ record ManagementRequest(String method, List<String> path, Map<String, String> q
             throw new IllegalArgumentException("每页条数需在 1 到 200 之间");
         }
         return value;
+    }
+
+    /**
+     * 只有省略状态时才查询全部运行，避免错误的筛选条件静默放宽查询范围。
+     */
+    @Nullable JobRunStatus runStatus() {
+        String value = query.get("status");
+        if (value == null) {
+            return null;
+        }
+        try {
+            return JobRunStatus.valueOf(value);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("status 必须为 " + Arrays.toString(JobRunStatus.values()), invalid);
+        }
     }
 
     boolean overwrite() {
