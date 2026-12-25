@@ -5,19 +5,19 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>com.wind.tianshu</groupId>
-        <artifactId>wind-tianshu</artifactId>
+        <groupId>com.wind.job</groupId>
+        <artifactId>wind-job</artifactId>
         <version>${revision}</version>
     </parent>
 
-    <artifactId>wind-tianshu-spring-boot-starter</artifactId>
-    <name>Wind Tianshu Spring Boot Starter</name>
-    <description>天枢 Worker 的 Spring Boot 自动装配</description>
+    <artifactId>wind-job-spring-boot-starter</artifactId>
+    <name>Wind Job Spring Boot Starter</name>
+    <description>璇玑 Worker 的 Spring Boot 自动装配</description>
 
     <dependencies>
         <dependency>
-            <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-client</artifactId>
+            <groupId>com.wind.job</groupId>
+            <artifactId>wind-job-client</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

@@ -5,12 +5,12 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>com.wind.tianshu</groupId>
-        <artifactId>wind-tianshu</artifactId>
+        <groupId>com.wind.job</groupId>
+        <artifactId>wind-job</artifactId>
         <version>${revision}</version>
     </parent>
 
-    <artifactId>wind-tianshu-core</artifactId>
-    <name>Wind Tianshu Core</name>
-    <description>天枢核心能力契约、调度规格模型与节点通信协议</description>
+    <artifactId>wind-job-core</artifactId>
+    <name>Wind Job Core</name>
+    <description>璇玑核心能力契约、调度规格模型与节点通信协议</description>
 </project>

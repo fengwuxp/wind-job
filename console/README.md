@@ -1,6 +1,6 @@
-# 天枢控制台
+# 璇玑控制台
 
-控制台使用 React、TypeScript、Vite 和 Ant Design。Java 管理客户端与页面共用 [管理 REST 契约](../docs/设计.md)，浏览器只访问 `/tianshu/api/v1/`，无需访问 Worker 端点或调度数据库。
+控制台使用 React、TypeScript、Vite 和 Ant Design。Java 管理客户端与页面共用 [管理 REST 契约](../docs/设计.md)，浏览器只访问 `/wind-job/api/v1/`，无需访问 Worker 端点或调度数据库。
 
 ## 本地运行
 
@@ -8,7 +8,7 @@
 
 ```sh
 npm --prefix console ci
-TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev
+WIND_JOB_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev
 ```
 
 打开 <http://127.0.0.1:8090>。可信内网默认无需令牌。Server 启用鉴权或页面提示 401 时，点击顶栏“访问令牌”，输入不含空格的可见 ASCII 令牌并保存，无需输入 `Bearer` 前缀。令牌只保存在当前页面内存中，刷新或关闭页面后需重新输入。
@@ -28,14 +28,14 @@ TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run dev
 
 ```sh
 npm --prefix console run build
-TIANSHU_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run preview
+WIND_JOB_SERVER_URL=http://127.0.0.1:8080 npm --prefix console run preview
 ```
 
-构建先执行 TypeScript 类型检查，静态文件输出到 `console/dist/`。Vite 开发和预览均代理管理 API，目标默认为 `http://127.0.0.1:8080`。独立 Nginx 镜像保留同源代理，`TIANSHU_SERVER_URL` 只能配置可信的 HTTP(S) 服务根地址。
+构建先执行 TypeScript 类型检查，静态文件输出到 `console/dist/`。Vite 开发和预览均代理管理 API，目标默认为 `http://127.0.0.1:8080`。独立 Nginx 镜像保留同源代理，`WIND_JOB_SERVER_URL` 只能配置可信的 HTTP(S) 服务根地址。
 
 ```sh
-docker build -t wind-tianshu-console:local console
-docker run --rm -p 8090:8080 -e TIANSHU_SERVER_URL=http://tianshu-server:8080 wind-tianshu-console:local
+docker build -t wind-job-console:local console
+docker run --rm -p 8090:8080 -e WIND_JOB_SERVER_URL=http://wind-job-server:8080 wind-job-console:local
 ```
 
-如需在不同来源的静态站点直接访问 Server，构建时设置 `VITE_TIANSHU_API_ORIGIN` 为 Server 的 HTTP(S) 根地址。在 Server 启动环境中设置 `TIANSHU_ALLOWED_ORIGIN` 为前端的完整来源（协议、主机、端口，不带尾部斜杠）。静态站点的 CSP 需在 `connect-src` 中允许该 Server。随附的 Nginx 与预览配置默认仅允许同源请求。
+如需在不同来源的静态站点直接访问 Server，构建时设置 `VITE_WIND_JOB_API_ORIGIN` 为 Server 的 HTTP(S) 根地址。在 Server 启动环境中设置 `WIND_JOB_ALLOWED_ORIGIN` 为前端的完整来源（协议、主机、端口，不带尾部斜杠）。静态站点的 CSP 需在 `connect-src` 中允许该 Server。随附的 Nginx 与预览配置默认仅允许同源请求。

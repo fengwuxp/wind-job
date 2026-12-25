@@ -11,7 +11,11 @@ COPY public/ public/
 RUN npm run build
 
 FROM ${NGINX_IMAGE}
-ENV TIANSHU_SERVER_URL=http://tianshu-server:8080
+ENV WIND_JOB_SERVER_URL=http://wind-job-server:8080
+RUN sed -i 's|/var/run/nginx.pid|/tmp/nginx.pid|g; s|/run/nginx.pid|/tmp/nginx.pid|g' /etc/nginx/nginx.conf \
+    && mkdir -p /var/cache/nginx /var/log/nginx /etc/nginx/conf.d \
+    && chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist/ /usr/share/nginx/html/
+USER nginx
 EXPOSE 8080

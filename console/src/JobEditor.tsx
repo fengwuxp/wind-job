@@ -7,11 +7,15 @@ import type { DispatchMode, EditorProps, MisfirePolicy, OverlapPolicy, Schedule,
 const schedules = { CRON: 'Cron 表达式', FIXED_RATE: '固定频率', FIXED_DELAY: '完成后延迟', MANUAL: '仅手动' };
 const modes = { STANDALONE: '单机', SHARDING: '静态分片', BROADCAST: '广播' };
 
-function seconds(duration: string | null | undefined) {
+function seconds(duration: string | null | undefined): number | '' {
   if (!duration) return '';
-  const parts = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/.exec(duration);
-  if (!parts) return '';
-  return Number(parts[1] || 0) * 3600 + Number(parts[2] || 0) * 60 + Number(parts[3] || 0);
+  const parts = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(duration);
+  if (!parts || (!parts[1] && !parts[2] && !parts[3] && !parts[4])) return '';
+  const millis = Number(parts[1] || 0) * 86_400_000
+    + Number(parts[2] || 0) * 3_600_000
+    + Number(parts[3] || 0) * 60_000
+    + Math.round(Number(parts[4] || 0) * 1000);
+  return millis / 1000;
 }
 
 function definition(form: FormData): WindJobDefinition {
@@ -94,10 +98,10 @@ export default function JobEditor({ appCode, job, onClose, onSuccess }: EditorPr
     <form onSubmit={save}>
       <fieldset disabled={writing} className="form-grid">
         <h3>基本信息 <small>应用 · {appCode}</small></h3>
-        <label>作业标识<Input name="jobCode" required readOnly={!!job} defaultValue={original?.jobCode} placeholder="daily-report" /></label>
-        <label>处理器名称<Input name="handlerName" required defaultValue={original?.handlerName} placeholder="与 Worker 声明一致" /></label>
-        <label>作业名称<Input name="name" defaultValue={original?.name} placeholder="默认使用作业标识" /></label>
-        <label>描述<Input name="description" defaultValue={original?.description} /></label>
+        <label>作业标识<Input name="jobCode" required maxLength={256} readOnly={!!job} defaultValue={original?.jobCode} placeholder="daily-report" /></label>
+        <label>处理器名称<Input name="handlerName" required maxLength={256} defaultValue={original?.handlerName} placeholder="与 Worker 声明一致" /></label>
+        <label>作业名称<Input name="name" maxLength={256} defaultValue={original?.name} placeholder="默认使用作业标识" /></label>
+        <label>描述<Input name="description" maxLength={4096} defaultValue={original?.description} /></label>
         <h3>触发计划</h3>
         <label>触发方式<select name="type" value={type} onChange={e => setType(e.target.value)}>
           {Object.entries(schedules).map(([value, label]) => <option key={value} value={value}>{label} · {value}</option>)}
@@ -106,7 +110,7 @@ export default function JobEditor({ appCode, job, onClose, onSuccess }: EditorPr
         <label>计划时区<Input name="zoneId" defaultValue={trigger?.zoneId} placeholder="默认使用服务端时区" /></label>
         {type === 'FIXED_DELAY' || type === 'FIXED_RATE'
           ? <label className="wide">间隔（秒）<Input name="interval" type="number" min="0.001" step="0.001" required
-            defaultValue={seconds(trigger?.expression) || 60} /></label>
+            defaultValue={(() => { const s = (trigger?.type === 'FIXED_DELAY' || trigger?.type === 'FIXED_RATE') ? seconds(trigger.expression) : ''; return s === '' ? 60 : s; })()} /></label>
           : type !== 'MANUAL' && <label className="wide">触发表达式<Input name="expression" required
             defaultValue={trigger?.type === type ? trigger.expression : ''} placeholder="0 0 2 * * ?（每天 02:00）" /></label>}
         <label>运行重叠<select name="overlapPolicy" key={type} defaultValue={trigger?.overlapPolicy ?? overlap}>
@@ -126,8 +130,9 @@ export default function JobEditor({ appCode, job, onClose, onSuccess }: EditorPr
             defaultValue={original && JSON.stringify(original.dispatch.shardParameters, null, 2)} /></label>
         </>}
         <label>最大重试次数<Input name="maxRetries" type="number" min="0" max="2147483647" required defaultValue={original?.retryPolicy.maxRetries ?? 0} /></label>
-        <label>重试退避（秒）<Input name="backoff" type="number" min="0" step="0.001" required defaultValue={seconds(original?.retryPolicy.backoff) || 0} /></label>
-        <label>执行超时（秒）<Input name="timeout" type="number" min="0.001" step="0.001" placeholder="不限" defaultValue={seconds(original?.executionTimeout)} /></label>
+        <label>重试退避（秒）<Input name="backoff" type="number" min="0" max="31536000" step="0.001" required
+          defaultValue={(() => { const s = seconds(original?.retryPolicy.backoff); return s === '' ? 0 : s; })()} /></label>
+        <label>执行超时（秒）<Input name="timeout" type="number" min="0.001" max="31536000" step="0.001" placeholder="不限" defaultValue={seconds(original?.executionTimeout)} /></label>
         <label className="wide">默认参数（JSON）<Input.TextArea name="parameters" rows={3} defaultValue={JSON.stringify(original?.parameters ?? {}, null, 2)} /></label>
         <label className="check"><input type="checkbox" name="enabled" defaultChecked={original?.enabled ?? true} />启用作业</label>
         <label className="check"><input type="checkbox" name="failover" defaultChecked={original?.retryPolicy.failover ?? true} />

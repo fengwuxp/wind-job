@@ -10,7 +10,7 @@ export const triggerTypes = { MANUAL: '手动触发', RERUN: '重跑', SCHEDULED
 function Attempts({ path, index }: { path: string; index: number }) {
   const [attempt, setAttempt] = useState<TaskAttempt>();
   return <>
-    <Listing<TaskAttempt> title={'分片 ' + index + ' · 尝试记录'} path={path}
+    <Listing<TaskAttempt> key={path} title={'分片 ' + index + ' · 尝试记录'} path={path}
       columns={['代次', 'Worker', '状态', '开始 / 结束', '错误摘要', '操作']} empty="该分片暂未被领取。"
       row={item => <tr key={item.attemptEpoch}>
         <td>#{item.attemptEpoch}</td><td><code>{item.workerId}</code></td>

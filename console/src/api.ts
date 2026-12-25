@@ -1,7 +1,7 @@
 import type { ApiResponse, Parameters } from './types';
 
-const origin = (import.meta.env.VITE_TIANSHU_API_ORIGIN ?? '').replace(/\/$/, '');
-const base = origin + '/tianshu/api/v1';
+const origin = (import.meta.env.VITE_WIND_JOB_API_ORIGIN ?? '').replace(/\/$/, '');
+const base = origin + '/wind-job/api/v1';
 let accessToken = '';
 
 // 仅在当前页面内存中保存，空串表示清除。

@@ -10,12 +10,12 @@
         <version>4.1.0-SNAPSHOT</version>
     </parent>
 
-    <groupId>com.wind.tianshu</groupId>
-    <artifactId>wind-tianshu</artifactId>
+    <groupId>com.wind.job</groupId>
+    <artifactId>wind-job</artifactId>
     <version>${revision}</version>
     <packaging>pom</packaging>
-    <name>Wind Tianshu</name>
-    <description>天枢：云原生分布式任务调度器</description>
+    <name>Wind Job</name>
+    <description>璇玑：云原生分布式任务调度器</description>
 
     <properties>
         <revision>1.0.0-SNAPSHOT</revision>

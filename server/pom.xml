@@ -5,19 +5,19 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>com.wind.tianshu</groupId>
-        <artifactId>wind-tianshu</artifactId>
+        <groupId>com.wind.job</groupId>
+        <artifactId>wind-job</artifactId>
         <version>${revision}</version>
     </parent>
 
-    <artifactId>wind-tianshu-server</artifactId>
-    <name>Wind Tianshu Server</name>
-    <description>天枢调度服务：触发、领取、回收与管理 API</description>
+    <artifactId>wind-job-server</artifactId>
+    <name>Wind Job Server</name>
+    <description>璇玑调度服务：触发、领取、回收与管理 API</description>
 
     <dependencies>
         <dependency>
-            <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-core</artifactId>
+            <groupId>com.wind.job</groupId>
+            <artifactId>wind-job-core</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>
@@ -64,7 +64,7 @@
                 <version>4.1.0</version>
                 <configuration>
                     <classifier>exec</classifier>
-                    <mainClass>com.wind.tianshu.server.TianshuServerApplication</mainClass>
+                    <mainClass>com.wind.job.server.WindJobServerApplication</mainClass>
                 </configuration>
                 <executions>
                     <execution>

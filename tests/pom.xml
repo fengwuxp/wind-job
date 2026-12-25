@@ -5,14 +5,14 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>com.wind.tianshu</groupId>
-        <artifactId>wind-tianshu</artifactId>
+        <groupId>com.wind.job</groupId>
+        <artifactId>wind-job</artifactId>
         <version>${revision}</version>
     </parent>
 
-    <artifactId>wind-tianshu-tests</artifactId>
-    <name>Wind Tianshu Tests</name>
-    <description>天枢跨模块端到端验证</description>
+    <artifactId>wind-job-tests</artifactId>
+    <name>Wind Job Tests</name>
+    <description>璇玑跨模块端到端验证</description>
 
     <properties>
         <maven.deploy.skip>true</maven.deploy.skip>
@@ -20,14 +20,14 @@
 
     <dependencies>
         <dependency>
-            <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-server</artifactId>
+            <groupId>com.wind.job</groupId>
+            <artifactId>wind-job-server</artifactId>
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
-            <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-spring-boot-starter</artifactId>
+            <groupId>com.wind.job</groupId>
+            <artifactId>wind-job-spring-boot-starter</artifactId>
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>

@@ -63,11 +63,11 @@ export default function CommandEditor({ appCode, command, onSuccess, onClose }: 
         {kind === 'enable' && <p>启用后将根据当前配置计算下一次计划时间。</p>}
         {kind === 'disable' && <p>停用会清除计划与缓冲，不会取消已创建的运行，仍可手动触发。</p>}
         {kind === 'delete' && <p>删除配置后仍可查询历史记录。此操作无法撤销。</p>}
-        {kind === 'cancel' && <label>取消原因<Input.TextArea rows={3} name="reason" placeholder="可选，写入操作审计" /></label>}
+        {kind === 'cancel' && <label>取消原因<Input.TextArea rows={3} maxLength={2048} name="reason" placeholder="可选，写入操作审计" /></label>}
         {kind === 'trigger' && <>
           <label>动态参数（JSON）<Input.TextArea rows={5} name="parameters" defaultValue="{}" />
             <small>同名键将覆盖作业默认参数，仅对本次运行有效。</small></label>
-          <label>延迟执行（秒）<Input name="delay" type="number" min="0" step="0.001" defaultValue="0" /></label>
+          <label>延迟执行（秒）<Input name="delay" type="number" min="0" max="31536000" step="0.001" defaultValue="0" /></label>
         </>}
         {kind === 'rerun' && <>
           <label>重跑范围<select name="scope" defaultValue={canRerunPartial ? 'UNSUCCEEDED' : 'ALL'}>

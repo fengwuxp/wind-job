@@ -5,19 +5,19 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>com.wind.tianshu</groupId>
-        <artifactId>wind-tianshu</artifactId>
+        <groupId>com.wind.job</groupId>
+        <artifactId>wind-job</artifactId>
         <version>${revision}</version>
     </parent>
 
-    <artifactId>wind-tianshu-client</artifactId>
-    <name>Wind Tianshu Client</name>
-    <description>嵌入业务应用的天枢 Worker</description>
+    <artifactId>wind-job-client</artifactId>
+    <name>Wind Job Client</name>
+    <description>嵌入业务应用的璇玑 Worker</description>
 
     <dependencies>
         <dependency>
-            <groupId>com.wind.tianshu</groupId>
-            <artifactId>wind-tianshu-core</artifactId>
+            <groupId>com.wind.job</groupId>
+            <artifactId>wind-job-core</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

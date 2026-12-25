@@ -53,7 +53,9 @@ interface ListingProps<T> {
 }
 
 export default function Listing<T>({ path, title, columns, empty, actions, row, refreshKey }: ListingProps<T>) {
-  const [page, setPage] = useState(1);
+  const [paging, setPaging] = useState({ path, page: 1 });
+  const page = paging.path === path ? paging.page : 1;
+  const setPage = (next: number) => setPaging({ path, page: next });
   const query = path + (path.includes('?') ? '&' : '?') + new URLSearchParams({ page: String(page), size: '20' });
   const { data, loading, error, refresh } = useQuery<Page<T>>(query, refreshKey);
   const pages = data ? Math.max(1, Math.ceil(data.total / data.size)) : page;

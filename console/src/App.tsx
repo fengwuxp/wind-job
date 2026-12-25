@@ -143,7 +143,7 @@ function Console({ configured, onEditToken }: { configured: boolean; onEditToken
 
   return <>
     <aside>
-      <div className="brand"><img src="/favicon.svg" alt="" width={38} height={38} /><span>天枢<small>WIND TIANSHU</small></span></div>
+      <div className="brand"><img src="/favicon.svg" alt="" width={38} height={38} /><span>璇玑<small>WIND JOB</small></span></div>
       <nav aria-label="调度管理">
         {(Object.keys(panels) as Panel[]).map(key => <button key={key} aria-current={panel === key ? 'page' : undefined}
           onClick={() => { setPanel(key); setFilter(''); }}>
