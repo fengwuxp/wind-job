@@ -48,8 +48,8 @@ public final class ExpiredLeaseReaper {
         Instant now = clock.now();
         int count = 0;
         for (ExpiredLease lease : store.shards().expired(now, settings.batchSize())) {
-            Boolean settled = store.tx().execute(tx -> runs.settle(lease.appCode(), lease.workerId(), lease.attemptId(),
-                    AttemptStatus.LOST, false, "租约到期，执行结果未知", List.of()));
+            Boolean settled = store.tx().execute(tx -> runs.settle(lease.namespace(), lease.appCode(),
+                    lease.workerId(), lease.attemptId(), AttemptStatus.LOST, false, "租约到期，执行结果未知", List.of()));
             if (Boolean.TRUE.equals(settled)) {
                 count++;
             }

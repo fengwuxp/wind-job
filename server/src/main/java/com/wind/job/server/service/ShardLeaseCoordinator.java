@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * Worker 四原语的事务边界。节点行串行化同进程的容量判断，代次和持有者共同隔离旧执行。
+ * Worker 四原语的事务边界。节点行按 {@code (namespace, appCode, workerId)} 串行化同进程的容量判断，代次和持有者共同隔离旧执行。
  * 每次领取只做一次短事务尝试，等待和唤醒交给长轮询协调器。
  */
 @NullMarked
@@ -75,25 +75,26 @@ public final class ShardLeaseCoordinator {
     }
 
     /**
-     * 原子同步节点声明与代码作业。相同定义的重复注册保留版本和计划游标。
+     * 原子同步节点声明与代码任务。相同定义的重复注册保留版本和计划游标。
      *
-     * @param request 当前进程的处理器与允许同步的定义
+     * @param request 当前进程的命名空间、应用、处理器与允许同步的定义
      * @return 本集群心跳间隔及租约时长
-     * @throws IllegalArgumentException 同步重复作业或引用未声明的处理器
+     * @throws IllegalArgumentException 同步重复任务或引用未声明的处理器
      */
     public WorkerRegisterResponse register(WorkerRegisterRequest request) {
-        WorkerNode node = new WorkerNode(request.appCode(), request.workerId(), request.handlers(),
-                request.capacity(), clock.now());
+        WorkerNode node = new WorkerNode(request.namespace(), request.appCode(), request.workerId(),
+                request.handlers(), request.capacity(), clock.now());
         List<JobRegistration> entries = request.jobs().stream()
                 .sorted(Comparator.comparing(entry -> entry.definition().jobCode())).toList();
         store.tx().executeWithoutResult(tx -> {
+            store.apps().ensurePresent(node.namespace(), node.appCode(), node.lastHeartbeatAt());
             store.workers().save(node);
             Set<String> codes = new HashSet<>();
             for (JobRegistration entry : entries) {
                 if (!node.handlers().contains(entry.definition().handlerName()) || !codes.add(entry.definition().jobCode())) {
-                    throw new IllegalArgumentException("同步作业重复或未声明对应处理器");
+                    throw new IllegalArgumentException("同步任务重复或未声明对应处理器");
                 }
-                triggers.save(node.appCode(), entry.definition(), entry.overwrite(), null);
+                triggers.save(node.namespace(), node.appCode(), entry.definition(), entry.overwrite(), null);
             }
         });
         return new WorkerRegisterResponse(settings.heartbeatInterval().toMillis(), settings.leaseDuration().toMillis());
@@ -113,14 +114,14 @@ public final class ShardLeaseCoordinator {
     /**
      * 在查询候选之前将本次锁定的处理器快照交给长轮询协调器，避免挂起时再次访问节点表。
      *
-     * @param request 本次领取请求
+     * @param request  本次领取请求
      * @param handlers 只记录节点能力的非阻塞回调
      * @return 本次短事务授予的租约
      * @throws WindProtocolException 进程未注册或已被清理
      */
     WorkerPollResponse tryClaim(WorkerPollRequest request, Consumer<Set<String>> handlers) {
         return store.tx().execute(tx -> {
-            WorkerNode node = store.workers().lock(request.appCode(), request.workerId())
+            WorkerNode node = store.workers().lock(request.namespace(), request.appCode(), request.workerId())
                     .orElseThrow(WindProtocolException::workerUnregistered);
             handlers.accept(node.handlers());
             return new WorkerPollResponse(claim(request, node));
@@ -134,7 +135,8 @@ public final class ShardLeaseCoordinator {
         if (candidates.isEmpty()) {
             return List.of();
         }
-        List<WorkerNode> active = store.workers().active(node.appCode(), now.minus(settings.activeWorkerWindow()));
+        List<WorkerNode> active = store.workers().active(node.namespace(), node.appCode(),
+                now.minus(settings.activeWorkerWindow()));
         Map<String, Integer> activeByHandler = new HashMap<>();
         int matchingWorkers = 0;
         for (WorkerNode worker : active) {
@@ -149,7 +151,8 @@ public final class ShardLeaseCoordinator {
                 matchingWorkers++;
             }
         }
-        ClusterLoadSnapshot load = store.shards().load(node.appCode(), matchingWorkers, activeByHandler, now);
+        ClusterLoadSnapshot load = store.shards().load(node.namespace(), node.appCode(), matchingWorkers,
+                activeByHandler, now);
         int slots = Math.min(request.maxShards(), node.capacity() - load.workerTotalActive(node.workerId()));
         if (slots <= 0) {
             return List.of();
@@ -217,9 +220,9 @@ public final class ShardLeaseCoordinator {
      */
     public WorkerHeartbeatResponse heartbeat(WorkerHeartbeatRequest request) {
         return store.tx().execute(tx -> {
-            long previous = store.workers().lockHeartbeatSequence(request.appCode(), request.workerId())
+            long previous = store.workers().lockHeartbeatSequence(request.namespace(), request.appCode(), request.workerId())
                     .orElseThrow(WindProtocolException::workerUnregistered);
-            List<ShardTask> held = store.shards().lockHeld(request.appCode(), request.workerId());
+            List<ShardTask> held = store.shards().lockHeld(request.namespace(), request.appCode(), request.workerId());
             Map<String, Instant> cancellations = store.runs().cancellations(held.stream()
                     .map(ShardTask::runId).distinct().toList());
             Instant now = clock.now();
@@ -228,7 +231,7 @@ public final class ShardLeaseCoordinator {
                 directives.put(task.attemptId(), task.evaluateDirective(now, cancellations.get(task.runId())));
             }
             if (request.sequence() >= previous) {
-                store.workers().heartbeat(request.appCode(), request.workerId(), request.sequence(), now);
+                store.workers().heartbeat(request.namespace(), request.appCode(), request.workerId(), request.sequence(), now);
                 reconcile(request, held, cancellations, directives, now);
             }
             List<ShardAttemptDirective> results = request.running().stream()
@@ -242,11 +245,11 @@ public final class ShardLeaseCoordinator {
     /**
      * 超过宽限期且从未确认的遗漏租约，若回收器尚未结算，仍按未送达收回。取消中的分片不能重新发放。
      *
-     * @param request 已通过序号校验的心跳
-     * @param held 本事务锁定的租约
+     * @param request       已通过序号校验的心跳
+     * @param held          本事务锁定的租约
      * @param cancellations 运行的首次取消时刻
-     * @param directives 所持代次在裁决时刻的指令
-     * @param now 本批共用的裁决时刻
+     * @param directives    所持代次在裁决时刻的指令
+     * @param now           本批共用的裁决时刻
      */
     private void reconcile(WorkerHeartbeatRequest request, List<ShardTask> held, Map<String, Instant> cancellations,
                            Map<ShardAttemptId, AttemptDirective> directives, Instant now) {
@@ -282,8 +285,8 @@ public final class ShardLeaseCoordinator {
             }
             List<JobAlertEvent> events = alerts.isEnabled() && !lostAttempts.isEmpty()
                     ? store.attempts().findAlertSummaries(lostAttempts).stream()
-                            .map(summary -> JobAlertEvent.attemptLost(summary.appCode(), summary.jobCode(),
-                                    summary.runId(), summary.triggerType(), summary.shardIndex(),
+                            .map(summary -> JobAlertEvent.attemptLost(summary.namespace(), summary.appCode(),
+                                    summary.jobCode(), summary.runId(), summary.triggerType(), summary.shardIndex(),
                                     summary.attemptEpoch(), summary.workerId(), summary.traceId(),
                                     AttemptRepository.UNDELIVERED_REASON, now))
                             .toList()
@@ -292,7 +295,7 @@ public final class ShardLeaseCoordinator {
             JobRunCoordinator.afterCommit(() -> {
                 metrics.recordAttemptsCompleted(AttemptStatus.LOST, lostCount);
                 events.forEach(alerts::publish);
-                broker.notifyAppReady(request.appCode());
+                broker.notifyAppReady(request.namespace(), request.appCode());
             });
         }
         Map<ShardAttemptId, List<String>> logs = new HashMap<>();
@@ -308,7 +311,7 @@ public final class ShardLeaseCoordinator {
     }
 
     /**
-     * 结算仍匹配持有者和代次的租约。主动停机同时移除节点，阻止尚未返回的长轮询重新领取。
+     * 结算仍匹配命名空间、应用、持有者和代次的租约。主动停机同时移除节点，阻止尚未返回的长轮询重新领取。
      *
      * @param request 结果与最后一批日志
      * @return 当前代次首次结算成功返回 true，重复或已被回收的代次不写入并返回 false
@@ -317,10 +320,10 @@ public final class ShardLeaseCoordinator {
         return Boolean.TRUE.equals(store.tx().execute(tx -> {
             boolean shutdown = request.status() == AttemptStatus.WORKER_SHUTDOWN;
             if (shutdown) {
-                store.workers().lock(request.appCode(), request.workerId());
+                store.workers().lock(request.namespace(), request.appCode(), request.workerId());
             }
-            return runs.settle(request.appCode(), request.workerId(), request.attemptId(), request.status(),
-                    request.retryable(), request.errorMessage(), request.logs());
+            return runs.settle(request.namespace(), request.appCode(), request.workerId(), request.attemptId(),
+                    request.status(), request.retryable(), request.errorMessage(), request.logs());
         }));
     }
 }

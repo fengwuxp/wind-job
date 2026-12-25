@@ -105,7 +105,7 @@ public record Job(JobKey key, WindJobDefinition definition, long version,
      * @return 作业管理状态视图
      */
     public WindJobView view() {
-        return new WindJobView(key.appCode(), definition, version, nextTriggerAt, bufferedTriggerAt);
+        return new WindJobView(key.namespace(), key.appCode(), definition, version, nextTriggerAt, bufferedTriggerAt);
     }
 
     /**

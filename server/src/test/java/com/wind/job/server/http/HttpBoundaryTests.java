@@ -15,8 +15,11 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -202,6 +205,63 @@ class HttpBoundaryTests {
         assertEquals(0, get(APP + "/workers").path("total").asInt());
     }
 
+    @Test
+    void testThreeModeConsoleSessionGateOperatorBindingAndEndpointIsolation() throws Exception {
+        // 1. 内网免密态探测与 SSO X-Forwarded-User 审计回退
+        JsonNode openSession = get("/wind-job/api/v1/session");
+        assertFalse(openSession.path("authRequired").asBoolean());
+        assertTrue(openSession.path("authenticated").asBoolean());
+
+        // 2. 独立控制台账号 + 机器共享令牌双轨隔离与 8 小时过期验证
+        AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-25T06:00:00Z"));
+        ServerOptions securedOptions = new ServerOptions("127.0.0.1", 0,
+                "jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", null, null,
+                SchedulerSettings.defaults(), 4, null, "machine-shared-token", null, null, null,
+                Map.of("wuxp", "console-s3cr3t"), "https://trace.internal/view/{traceId}");
+        try (WindJobServerApplication secured = WindJobServerApplication.start(securedOptions, now::get)) {
+            String base = "http://127.0.0.1:" + secured.getPort();
+            JsonNode unauthProbe = rawJson(base, "GET", "/wind-job/api/v1/session", null, null, "spoofed", 200);
+            assertTrue(unauthProbe.at("/data/authRequired").asBoolean());
+            assertTrue(unauthProbe.at("/data/consoleUsersConfigured").asBoolean());
+            assertFalse(unauthProbe.at("/data/authenticated").asBoolean());
+            assertTrue(unauthProbe.at("/data/traceUrlTemplate").isNull());
+
+            rawJson(base, "GET", "/wind-job/api/v1/namespaces", null, null, "spoofed", 401);
+            rawJson(base, "POST", "/wind-job/api/v1/session/login", "{\"username\":\"wuxp\",\"password\":\"wrong\"}",
+                    null, "spoofed", 401);
+
+            JsonNode login = rawJson(base, "POST", "/wind-job/api/v1/session/login",
+                    "{\"username\":\"wuxp\",\"password\":\"console-s3cr3t\"}", null, "spoofed", 200);
+            String sessionToken = login.at("/data/token").asString();
+            assertTrue(sessionToken.startsWith("wjcs."));
+            assertEquals("wuxp", login.at("/data/operator").asString());
+
+            JsonNode authedProbe = rawJson(base, "GET", "/wind-job/api/v1/session", null, sessionToken, "spoofed", 200);
+            assertTrue(authedProbe.at("/data/authenticated").asBoolean());
+            assertEquals("wuxp", authedProbe.at("/data/operator").asString());
+            assertEquals("https://trace.internal/view/{traceId}", authedProbe.at("/data/traceUrlTemplate").asString());
+
+            // 控制台会话票据强制绑定已认证 operator，防客户端请求头伪造
+            rawJson(base, "POST", "/wind-job/api/v1/namespaces/sit/apps/nobe/jobs", DEFINITION,
+                    sessionToken, "attacker-header", 200);
+            JsonNode audits = rawJson(base, "GET", "/wind-job/api/v1/namespaces/sit/apps/nobe/audits",
+                    null, sessionToken, "attacker-header", 200);
+            assertEquals("wuxp", audits.at("/data/items/0/operator").asString());
+            assertEquals("sit", audits.at("/data/items/0/namespace").asString());
+
+            // 控制台会话票据严禁访问 Worker 四原语或 /metrics
+            rawJson(base, "POST", WORKER + "poll", "{\"appCode\":\"nobe\",\"workerId\":\"w1\",\"maxShards\":1,\"waitMillis\":0}",
+                    sessionToken, "wuxp", 401);
+            HttpResponse<String> metricsAttempt = client.send(HttpRequest.newBuilder(URI.create(base + "/metrics"))
+                    .header("Authorization", "Bearer " + sessionToken).GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(401, metricsAttempt.statusCode());
+
+            // 推进时钟超过 8 小时后会话票据立即失效
+            now.updateAndGet(t -> t.plus(Duration.ofHours(8).plusSeconds(1)));
+            rawJson(base, "GET", "/wind-job/api/v1/namespaces", null, sessionToken, "wuxp", 401);
+        }
+    }
+
     private JsonNode get(String path) throws IOException, InterruptedException {
         return request("GET", path, null, 200);
     }
@@ -239,5 +299,23 @@ class HttpBoundaryTests {
             assertFalse(envelope.path("errorMessage").asString().isBlank());
         }
         return envelope.path("data");
+    }
+
+    private JsonNode rawJson(String base, String method, String path, @Nullable String body,
+                             @Nullable String bearerToken, String operator, int expected)
+            throws IOException, InterruptedException {
+        HttpRequest.BodyPublisher input = body == null ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(body);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json")
+                .header("X-Operator", operator)
+                .method(method, input);
+        if (bearerToken != null) {
+            builder.header("Authorization", "Bearer " + bearerToken);
+        }
+        HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(expected, response.statusCode(), () -> method + " " + path + " " + response.body());
+        return JSON.readTree(response.body());
     }
 }

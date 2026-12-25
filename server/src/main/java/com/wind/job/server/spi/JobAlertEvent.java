@@ -1,6 +1,7 @@
 package com.wind.job.server.spi;
 
 import com.wind.job.core.enums.TriggerType;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -12,15 +13,16 @@ import java.util.UUID;
  *
  * <p>仅在两类高信号异常终态产生：
  * <ul>
- *   <li>{@link AlertType#RUN_FAILED}：单次作业运行的所有重试与故障转移均已收口，最终运行状态聚合为 {@code FAILED}；</li>
+ *   <li>{@link AlertType#RUN_FAILED}：单次任务运行的所有重试与故障转移均已收口，最终运行状态聚合为 {@code FAILED}；</li>
  *   <li>{@link AlertType#ATTEMPT_LOST}：分片尝试因租约到期失联或领取响应未确认被服务端收回，外部执行结果未知，需关注业务幂等核实。</li>
  * </ul>
  *
  * @param eventId      全局唯一告警事件标识（可用于接收端幂等去重）
  * @param type         异常告警类型
  * @param occurredAt   服务端权威裁决时刻
+ * @param namespace    所属命名空间（为空时自动归一化为 {@code default}）
  * @param appCode      所属应用编码
- * @param jobCode      所属作业编码
+ * @param jobCode      所属任务编码
  * @param runId        所属运行唯一标识
  * @param triggerType  本次运行的触发来源
  * @param shardIndex   分片序号，运行级告警为空
@@ -31,16 +33,17 @@ import java.util.UUID;
  */
 @NullMarked
 public record JobAlertEvent(String eventId, AlertType type, Instant occurredAt,
-                            String appCode, String jobCode, String runId, TriggerType triggerType,
-                            @Nullable Integer shardIndex, @Nullable Long attemptEpoch,
+                            @Nullable String namespace, String appCode, String jobCode, String runId,
+                            TriggerType triggerType, @Nullable Integer shardIndex, @Nullable Long attemptEpoch,
                             @Nullable String workerId, @Nullable String traceId,
                             @Nullable String reason) {
 
     public static final int MAX_REASON_LENGTH = 2048;
 
     public JobAlertEvent {
+        namespace = ProtocolPreconditions.normalizeNamespace(namespace);
         if (eventId.isBlank() || appCode.isBlank() || jobCode.isBlank() || runId.isBlank()) {
-            throw new IllegalArgumentException("告警事件的事件号、应用、作业与运行标识不能为空白");
+            throw new IllegalArgumentException("告警事件的事件号、应用、任务与运行标识不能为空白");
         }
         if (type == AlertType.ATTEMPT_LOST
                 && (shardIndex == null || shardIndex < 0
@@ -53,28 +56,49 @@ public record JobAlertEvent(String eventId, AlertType type, Instant occurredAt,
         }
     }
 
+    public JobAlertEvent(String eventId, AlertType type, Instant occurredAt,
+                         String appCode, String jobCode, String runId, TriggerType triggerType,
+                         @Nullable Integer shardIndex, @Nullable Long attemptEpoch,
+                         @Nullable String workerId, @Nullable String traceId,
+                         @Nullable String reason) {
+        this(eventId, type, occurredAt, ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, jobCode, runId,
+                triggerType, shardIndex, attemptEpoch, workerId, traceId, reason);
+    }
+
+    @Override
+    public String namespace() {
+        return namespace == null ? ProtocolPreconditions.DEFAULT_NAMESPACE : namespace;
+    }
+
     /**
-     * 构造作业运行最终失败（{@link AlertType#RUN_FAILED}）告警事件。
+     * 构造任务运行最终失败（{@link AlertType#RUN_FAILED}）告警事件。
      *
+     * @param namespace   所属命名空间
      * @param appCode     所属应用编码
-     * @param jobCode     所属作业编码
+     * @param jobCode     所属任务编码
      * @param runId       运行唯一标识
      * @param triggerType 触发来源
      * @param reason      失败原因摘要
      * @param occurredAt  聚合完成时刻
      * @return 运行终态失败告警事件
      */
+    public static JobAlertEvent runFailed(String namespace, String appCode, String jobCode, String runId,
+                                          TriggerType triggerType, @Nullable String reason, Instant occurredAt) {
+        return new JobAlertEvent(UUID.randomUUID().toString(), AlertType.RUN_FAILED, occurredAt,
+                namespace, appCode, jobCode, runId, triggerType, null, null, null, null, reason);
+    }
+
     public static JobAlertEvent runFailed(String appCode, String jobCode, String runId, TriggerType triggerType,
                                           @Nullable String reason, Instant occurredAt) {
-        return new JobAlertEvent(UUID.randomUUID().toString(), AlertType.RUN_FAILED, occurredAt,
-                appCode, jobCode, runId, triggerType, null, null, null, null, reason);
+        return runFailed(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, jobCode, runId, triggerType, reason, occurredAt);
     }
 
     /**
      * 构造分片尝试结果未知失联（{@link AlertType#ATTEMPT_LOST}）告警事件。
      *
+     * @param namespace    所属命名空间
      * @param appCode      所属应用编码
-     * @param jobCode      所属作业编码
+     * @param jobCode      所属任务编码
      * @param runId        运行唯一标识
      * @param triggerType  触发来源
      * @param shardIndex   零基分片序号
@@ -85,11 +109,19 @@ public record JobAlertEvent(String eventId, AlertType type, Instant occurredAt,
      * @param occurredAt   回收裁决时刻
      * @return 分片尝试失联告警事件
      */
+    public static JobAlertEvent attemptLost(String namespace, String appCode, String jobCode, String runId,
+                                            TriggerType triggerType, int shardIndex, long attemptEpoch,
+                                            String workerId, @Nullable String traceId, @Nullable String reason,
+                                            Instant occurredAt) {
+        return new JobAlertEvent(UUID.randomUUID().toString(), AlertType.ATTEMPT_LOST, occurredAt,
+                namespace, appCode, jobCode, runId, triggerType, shardIndex, attemptEpoch, workerId, traceId, reason);
+    }
+
     public static JobAlertEvent attemptLost(String appCode, String jobCode, String runId, TriggerType triggerType,
                                             int shardIndex, long attemptEpoch, String workerId,
                                             @Nullable String traceId, @Nullable String reason, Instant occurredAt) {
-        return new JobAlertEvent(UUID.randomUUID().toString(), AlertType.ATTEMPT_LOST, occurredAt,
-                appCode, jobCode, runId, triggerType, shardIndex, attemptEpoch, workerId, traceId, reason);
+        return attemptLost(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, jobCode, runId, triggerType,
+                shardIndex, attemptEpoch, workerId, traceId, reason, occurredAt);
     }
 
     /**
@@ -97,7 +129,7 @@ public record JobAlertEvent(String eventId, AlertType type, Instant occurredAt,
      */
     public enum AlertType {
         /**
-         * 作业运行最终聚合为失败。
+         * 任务运行最终聚合为失败。
          */
         RUN_FAILED,
         /**

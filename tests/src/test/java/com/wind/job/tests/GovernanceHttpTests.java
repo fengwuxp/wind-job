@@ -8,6 +8,7 @@ import com.wind.job.core.enums.RerunScope;
 import com.wind.job.core.exception.WindJobException;
 import com.wind.job.client.HttpWindJobClient;
 import com.wind.job.client.WindJobWorker;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.WindProtocolException;
 import com.wind.job.core.protocol.WindTransportAuthenticator;
 import com.wind.job.core.protocol.WorkerRegisterRequest;
@@ -103,7 +104,7 @@ class GovernanceHttpTests {
         String app = "a".repeat(256);
         String code = "j".repeat(256);
         String handler = "h".repeat(256);
-        String worker = "🛰".repeat(512);
+        String worker = "🛰".repeat(ProtocolPreconditions.MAX_WORKER_ID_LENGTH);
         String request = "📄".repeat(256);
         try (TestCluster cluster = new TestCluster(); HttpWindJobClient client = new HttpWindJobClient(cluster.url, app)) {
             WorkerRegisterRequest registration = new WorkerRegisterRequest(app, worker, Set.of(handler), 1, List.of());
@@ -164,6 +165,110 @@ class GovernanceHttpTests {
             String run = cluster.jobs.triggerJob("signed");
             assertEquals(JobRunStatus.SUCCEEDED, cluster.finished(run).status());
             assertEquals(run, seen.get());
+        }
+    }
+
+    @Test
+    void testCrossNamespaceIsolationFuzzySearchAndOverview() throws Exception {
+        try (TestCluster cluster = new TestCluster();
+             HttpWindJobClient devClient = new HttpWindJobClient(cluster.url, "dev", "nobe");
+             HttpWindJobClient sitClient = new HttpWindJobClient(cluster.url, "sit", "nobe")) {
+            AtomicReference<String> devExecuted = new AtomicReference<>();
+            AtomicReference<String> sitExecuted = new AtomicReference<>();
+
+            cluster.start(WindJobWorker.builder(cluster.url, "nobe").namespace("dev").workerId("nobe-dev-01")
+                    .heartbeatInterval(TestCluster.HEARTBEAT).pollWait(java.time.Duration.ofSeconds(1))
+                    .handler(new Handler("achSettlementSync", ctx -> devExecuted.set(ctx.requireParameter("env")))));
+            cluster.start(WindJobWorker.builder(cluster.url, "nobe").namespace("sit").workerId("nobe-sit-01")
+                    .heartbeatInterval(TestCluster.HEARTBEAT).pollWait(java.time.Duration.ofSeconds(1))
+                    .handler(new Handler("achSettlementSync", ctx -> sitExecuted.set(ctx.requireParameter("env")))));
+
+            devClient.saveJob(WindJobDefinition.builder("achSettlementSync")
+                    .name("ACH 清算批次同步").manual().parameter("env", "dev-env").build());
+            devClient.saveJob(WindJobDefinition.builder("vccCardReconcile", "achSettlementSync")
+                    .name("VCC 卡交易日终对账").cron("0 0 2 * * *").build().withEnabled(false));
+            sitClient.saveJob(WindJobDefinition.builder("achSettlementSync")
+                    .name("ACH 清算批次同步（联调）").manual().parameter("env", "sit-env").build());
+
+            // 相同 requestId 在 dev 与 sit 命名空间内互不干扰
+            String devRun = devClient.triggerJob("achSettlementSync", Map.of(), "same-req-001");
+            String sitRun = sitClient.triggerJob("achSettlementSync", Map.of(), "same-req-001");
+            assertFalse(devRun.equals(sitRun));
+
+            TestCluster.await("dev 运行完成", () -> devClient.findRun(devRun).orElseThrow().status() == JobRunStatus.SUCCEEDED);
+            TestCluster.await("sit 运行完成", () -> sitClient.findRun(sitRun).orElseThrow().status() == JobRunStatus.SUCCEEDED);
+            assertEquals("dev-env", devExecuted.get());
+            assertEquals("sit-env", sitExecuted.get());
+            assertTrue(devClient.findRun(sitRun).isEmpty(), "跨命名空间禁止读取对方的 runId");
+
+            // 校验 32 位小写十六进制 traceId、命名空间列表、态势总览以及中英文模糊搜索
+            JsonNode namespaces = cluster.request(cluster.url, "GET", "/wind-job/api/v1/namespaces", null, 200).path("data");
+            assertEquals(List.of("default", "dev", "sit"),
+                    TestCluster.JSON.treeToValue(namespaces, List.class));
+
+            JsonNode devOverview = cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/dev/apps/nobe/overview", null, 200).path("data");
+            assertEquals(2, devOverview.path("totalJobs").asInt());
+            assertEquals(1, devOverview.path("enabledJobs").asInt());
+            assertEquals(1, devOverview.path("onlineWorkers").asInt());
+
+            JsonNode searchByChinese = cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/dev/apps/nobe/jobs?keyword=%E5%AF%B9%E8%B4%A6&enabled=false", null, 200)
+                    .path("data");
+            assertEquals(1, searchByChinese.path("total").asInt());
+            assertEquals("vccCardReconcile", searchByChinese.at("/items/0/definition/jobCode").asString());
+
+            JsonNode runSearch = cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/dev/apps/nobe/runs?keyword=%E6%B8%85%E7%AE%97", null, 200).path("data");
+            assertEquals(1, runSearch.path("total").asInt());
+            assertEquals("ACH 清算批次同步", runSearch.at("/items/0/jobName").asString());
+
+            JsonNode attemptNode = cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/dev/apps/nobe/runs/" + devRun + "/shards/0/attempts", null, 200)
+                    .at("/data/items/0");
+            String attemptTraceId = attemptNode.path("traceId").asString();
+            assertTrue(attemptTraceId.matches("^[0-9a-f]{32}$"), "traceId 必须为 32 位小写十六进制: " + attemptTraceId);
+
+            // 验证应用管理：自动发现保留人工编辑元数据、新建新空间应用、搜索过滤与安全退役删除门禁
+            JsonNode updatedNobe = cluster.request(cluster.url, "PUT",
+                    "/wind-job/api/v1/namespaces/dev/apps/nobe",
+                    Map.of("appName", "Nobe 虚拟卡核心", "owner", "wuxp", "description", "虚拟卡发卡与清算任务"), 200)
+                    .path("data");
+            assertEquals("Nobe 虚拟卡核心", updatedNobe.path("appName").asString());
+            assertEquals("wuxp", updatedNobe.path("owner").asString());
+            assertEquals(2, updatedNobe.path("totalJobs").asInt());
+
+            // Worker 再次注册不得覆盖人工已维护的应用名称与负责人
+            cluster.request(cluster.url, "POST", WORKER + "register",
+                    new WorkerRegisterRequest("dev", "nobe", "nobe-dev-01", Set.of("achSettlementSync"), 4, List.of()), 200);
+            JsonNode refetchedNobe = cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/dev/apps/nobe", null, 200).path("data");
+            assertEquals("Nobe 虚拟卡核心", refetchedNobe.path("appName").asString());
+            assertEquals("wuxp", refetchedNobe.path("owner").asString());
+
+            // 仍存在任务或在线节点时禁止删除应用（409 CONFLICT）
+            cluster.request(cluster.url, "DELETE", "/wind-job/api/v1/namespaces/dev/apps/nobe", null, 409);
+
+            // 在全新命名空间 uat 预登记新应用并验证搜索与空应用退役删除闭环
+            cluster.request(cluster.url, "POST", "/wind-job/api/v1/namespaces/uat/apps",
+                    Map.of("appCode", "clearing-core", "appName", "清结算中心", "owner", "fin-team",
+                            "description", "渠道清分与日终对账"), 200);
+            cluster.request(cluster.url, "POST", "/wind-job/api/v1/namespaces/uat/apps",
+                    Map.of("appCode", "clearing-core", "appName", "重复创建"), 409);
+            assertTrue(TestCluster.JSON.treeToValue(
+                    cluster.request(cluster.url, "GET", "/wind-job/api/v1/namespaces", null, 200).path("data"),
+                    List.class).contains("uat"));
+
+            JsonNode uatSummary = cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/uat/app-summaries?keyword=%E6%B8%85%E7%BB%93%E7%AE%97", null, 200)
+                    .path("data");
+            assertEquals(1, uatSummary.path("total").asInt());
+            assertEquals("clearing-core", uatSummary.at("/items/0/appCode").asString());
+            assertEquals("fin-team", uatSummary.at("/items/0/owner").asString());
+
+            cluster.request(cluster.url, "DELETE", "/wind-job/api/v1/namespaces/uat/apps/clearing-core", null, 200);
+            assertEquals(0, cluster.request(cluster.url, "GET",
+                    "/wind-job/api/v1/namespaces/uat/app-summaries", null, 200).at("/data/total").asInt());
         }
     }
 }

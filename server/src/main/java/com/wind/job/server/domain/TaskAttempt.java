@@ -33,7 +33,7 @@ public record TaskAttempt(String runId, int shardIndex, long attemptEpoch, Strin
     }
 
     /**
-     * 为成功授予的租约代次创建运行中尝试记录并分配独立追踪号。
+     * 为成功授予的租约代次创建运行中尝试记录并分配独立 32 位小写十六进制追踪号（兼容 WindTraceContext 与 W3C OpenTelemetry）。
      *
      * @param attemptId 本次分片尝试唯一身份
      * @param workerId  获得租约的节点标识
@@ -41,7 +41,8 @@ public record TaskAttempt(String runId, int shardIndex, long attemptEpoch, Strin
      * @return 运行中的尝试记录
      */
     public static TaskAttempt start(ShardAttemptId attemptId, String workerId, Instant now) {
+        String traceId = UUID.randomUUID().toString().replace("-", "");
         return new TaskAttempt(attemptId.runId(), attemptId.shardIndex(), attemptId.attemptEpoch(), workerId,
-                AttemptStatus.RUNNING, now, null, null, UUID.randomUUID().toString());
+                AttemptStatus.RUNNING, now, null, null, traceId);
     }
 }

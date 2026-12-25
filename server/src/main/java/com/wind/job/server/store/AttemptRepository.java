@@ -110,12 +110,13 @@ public final class AttemptRepository {
                 keys.add(attemptId.shardIndex());
                 keys.add(attemptId.attemptEpoch());
             }
-            results.addAll(jdbc.query("SELECT r.app_code, r.job_code, a.run_id, r.trigger_type, a.shard_index,"
+            results.addAll(jdbc.query("SELECT r.namespace, r.app_code, r.job_code, a.run_id, r.trigger_type, a.shard_index,"
                             + " a.attempt_epoch, a.worker_id, a.trace_id FROM wind_job_attempt a"
                             + " JOIN wind_job_run r ON r.run_id = a.run_id"
                             + " WHERE (a.run_id, a.shard_index, a.attempt_epoch) IN (" + slots + ")",
-                    (rs, row) -> new AttemptAlertSummary(rs.getString("app_code"), rs.getString("job_code"),
-                            rs.getString("run_id"), TriggerType.valueOf(rs.getString("trigger_type")),
+                    (rs, row) -> new AttemptAlertSummary(rs.getString("namespace"), rs.getString("app_code"),
+                            rs.getString("job_code"), rs.getString("run_id"),
+                            TriggerType.valueOf(rs.getString("trigger_type")),
                             rs.getInt("shard_index"), rs.getLong("attempt_epoch"),
                             rs.getString("worker_id"), rs.getString("trace_id")),
                     keys.toArray()));
@@ -211,8 +212,9 @@ public final class AttemptRepository {
     /**
      * 分片尝试关联的运行归属与追踪标识投影。
      *
+     * @param namespace    所属命名空间
      * @param appCode      所属应用编码
-     * @param jobCode      所属作业编码
+     * @param jobCode      所属任务编码
      * @param runId        所属运行标识
      * @param triggerType  运行触发来源
      * @param shardIndex   分片序号
@@ -220,8 +222,9 @@ public final class AttemptRepository {
      * @param workerId     持有节点标识
      * @param traceId      尝试追踪标识
      */
-    public record AttemptAlertSummary(String appCode, String jobCode, String runId, TriggerType triggerType,
-                                      int shardIndex, long attemptEpoch, String workerId, String traceId) {
+    public record AttemptAlertSummary(String namespace, String appCode, String jobCode, String runId,
+                                      TriggerType triggerType, int shardIndex, long attemptEpoch,
+                                      String workerId, String traceId) {
     }
 
     /**

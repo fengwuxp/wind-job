@@ -10,7 +10,8 @@ import java.time.Duration;
  * 绑定 {@code wind.job} 前缀的客户端与内嵌 Worker 自动装配配置项。
  *
  * <p>仅当显式配置 {@code wind.job.server-url} 时触发 {@link WindJobAutoConfiguration}；
- * {@code auth-token} 与 {@code connection-rotation-interval} 由自动装配的管理客户端（{@code WindJobClient}）与内嵌 {@code WindJobWorker} 共同消费。
+ * {@code namespace}、{@code app-code}、{@code auth-token} 与 {@code connection-rotation-interval}
+ * 由自动装配的管理客户端（{@code WindJobClient}）与内嵌 {@code WindJobWorker} 共同消费。
  */
 @NullMarked
 @ConfigurationProperties(prefix = "wind.job")
@@ -22,12 +23,17 @@ public class WindJobProperties {
     private String serverUrl = "";
 
     /**
+     * 所属命名空间（如 dev、sit、uat），未指定时优先读取首个合法的 spring.profiles.active，无匹配时回退至 default。
+     */
+    private @Nullable String namespace;
+
+    /**
      * 应用编码，未指定时读取 spring.application.name。
      */
     private @Nullable String appCode;
 
     /**
-     * 当前进程在应用内的唯一 Worker 节点标识，未指定时启动自动生成随机 UUID。
+     * 当前进程在命名空间与应用内的唯一 Worker 节点标识，未指定时启动自动生成随机 UUID。
      */
     private @Nullable String workerId;
 
@@ -45,6 +51,11 @@ public class WindJobProperties {
      * 业务分片默认运行在虚拟线程上，关闭后使用固定平台线程池。
      */
     private boolean virtualThreads = true;
+
+    /**
+     * 是否启用分片尝试增量日志采集与上报（默认 true；关闭时自动注入 {@code WindJobLogCollector.noop()}）。
+     */
+    private boolean logCaptureEnabled = true;
 
     /**
      * 心跳间隔上限，省略时使用注册响应的建议间隔。
@@ -72,6 +83,14 @@ public class WindJobProperties {
 
     public void setServerUrl(String serverUrl) {
         this.serverUrl = serverUrl;
+    }
+
+    public @Nullable String getNamespace() {
+        return namespace;
+    }
+
+    public void setNamespace(@Nullable String namespace) {
+        this.namespace = namespace;
     }
 
     public @Nullable String getAppCode() {
@@ -112,6 +131,14 @@ public class WindJobProperties {
 
     public void setVirtualThreads(boolean virtualThreads) {
         this.virtualThreads = virtualThreads;
+    }
+
+    public boolean isLogCaptureEnabled() {
+        return logCaptureEnabled;
+    }
+
+    public void setLogCaptureEnabled(boolean logCaptureEnabled) {
+        this.logCaptureEnabled = logCaptureEnabled;
     }
 
     public @Nullable Duration getHeartbeatInterval() {

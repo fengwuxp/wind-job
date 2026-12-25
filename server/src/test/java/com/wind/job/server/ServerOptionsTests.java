@@ -178,12 +178,38 @@ class ServerOptionsTests {
             assertThrows(IllegalArgumentException.class, () -> ServerOptions.fromEnvironment(
                     Map.of("WIND_JOB_ALERT_WEBHOOK_URL", invalidUrl)));
         }
-        for (String invalidSecret : List.of("", " ", " leading", "trailing ", "bad\nline", "bad\rline", "bad\u0007")) {
+            for (String invalidSecret : List.of("", " ", " leading", "trailing ", "bad\nline", "bad\rline", "bad\u0007")) {
             IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                     () -> ServerOptions.fromEnvironment(Map.of(
                             "WIND_JOB_ALERT_WEBHOOK_URL", "https://hooks.internal/alert",
                             "WIND_JOB_ALERT_WEBHOOK_SECRET", invalidSecret)));
             assertFalse(failure.getMessage().contains("bad"));
+        }
+    }
+
+    @Test
+    void testConsoleUsersAndTraceUrlTemplateValidationAndRedaction() {
+        String consolePass = "console-pass-" + UUID.randomUUID();
+        ServerOptions configured = ServerOptions.fromEnvironment(Map.of(
+                "WIND_JOB_CONSOLE_USERS", " wuxp:" + consolePass + " , oncall:ops:pass#2 ",
+                "WIND_JOB_TRACE_URL_TEMPLATE", " https://skywalking.internal/trace/{traceId} "
+        ));
+        assertEquals(Map.of("wuxp", consolePass, "oncall", "ops:pass#2"), configured.consoleUsers());
+        assertEquals("https://skywalking.internal/trace/{traceId}", configured.traceUrlTemplate());
+        assertFalse(configured.toString().contains(consolePass));
+        assertFalse(configured.toString().contains("wuxp"));
+        assertTrue(configured.toString().contains("consoleUsersCount=2"));
+        assertTrue(configured.toString().contains("traceUrlConfigured=true"));
+
+        for (String invalidUsers : List.of("", " ", "wuxp", ":secret", "wuxp:", "wuxp: ", "a:1,a:2", "a:bad\npass")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> ServerOptions.fromEnvironment(Map.of("WIND_JOB_CONSOLE_USERS", invalidUsers)), invalidUsers);
+        }
+        for (String invalidTemplate : List.of("", " ", "ftp://trace/{traceId}", "https://trace.internal/no-placeholder",
+                "javascript:alert('{traceId}')", "https://trace.internal/{traceId} bad")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> ServerOptions.fromEnvironment(Map.of("WIND_JOB_TRACE_URL_TEMPLATE", invalidTemplate)),
+                    invalidTemplate);
         }
     }
 }

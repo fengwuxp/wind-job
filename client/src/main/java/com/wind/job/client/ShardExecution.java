@@ -4,6 +4,7 @@ import com.wind.job.core.WindJobContext;
 import com.wind.job.core.WindJobHandler;
 import com.wind.job.core.enums.AttemptStatus;
 import com.wind.job.core.exception.WindJobNonRetryableException;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.ShardAttemptId;
 import com.wind.job.core.protocol.ShardExecutionTask;
 import com.wind.job.core.protocol.WorkerCompleteRequest;
@@ -30,6 +31,7 @@ final class ShardExecution {
     private static final int MAX_ERROR_LENGTH = 2048;
     private static final int MAX_MESSAGE_LENGTH = 512;
 
+    private final String namespace;
     private final String appCode;
     private final String workerId;
     private final ShardExecutionTask task;
@@ -49,6 +51,12 @@ final class ShardExecution {
 
     ShardExecution(String appCode, String workerId, ShardExecutionTask task, ScheduledExecutorService timers,
                    long leaseMillis, long graceMillis) {
+        this(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, workerId, task, timers, leaseMillis, graceMillis);
+    }
+
+    ShardExecution(String namespace, String appCode, String workerId, ShardExecutionTask task,
+                   ScheduledExecutorService timers, long leaseMillis, long graceMillis) {
+        this.namespace = ProtocolPreconditions.normalizeNamespace(namespace);
         this.appCode = appCode;
         this.workerId = workerId;
         this.task = task;
@@ -149,9 +157,9 @@ final class ShardExecution {
     /**
      * 将处理器和拦截器的所有异常封存为本次尝试的失败。终态归还或代次失效后不再执行。
      *
-     * @param handler 本地处理器，缺失时不可重试
+     * @param handler      本地处理器，缺失时不可重试
      * @param interceptors 已冻结的拦截器链
-     * @param activeLogs 当前线程的日志采集入口
+     * @param activeLogs   当前线程的日志采集入口
      * @return 终态回报，空值表示已失效或停机流程负责回报
      * @throws VirtualMachineError 封存失败状态后交给调用方回报并继续抛出
      */
@@ -201,11 +209,11 @@ final class ShardExecution {
     }
 
     /**
-     * 在尝试的日志上下文中按声明顺序执行拦截器，进入处理器前再检查停止信号。
+     * 在尝试的日志与追踪上下文中按声明顺序执行拦截器，进入处理器前再检查停止信号。
      *
-     * @param handler 本地处理器，缺失时终结本片
+     * @param handler      本地处理器，缺失时终结本片
      * @param interceptors 执行拦截器
-     * @param activeLogs 当前线程的采集入口
+     * @param activeLogs   当前线程的采集入口
      * @throws Exception 处理器缺失或调用链执行失败
      */
     private void invoke(@Nullable WindJobHandler handler, List<WindJobExecutionInterceptor> interceptors,
@@ -220,17 +228,46 @@ final class ShardExecution {
                 .parameters(task.parameters())
                 .stopSignal(() -> shutdown || directive != AttemptDirective.CONTINUE)
                 .build();
-        WindJobExecutionInterceptor.Chain chain = () -> {
+        WindJobExecutionInterceptor.Chain chain = wrapChain(() -> {
             if (!context.isStopRequested()) {
                 handler.execute(context);
             }
-        };
+        });
         for (WindJobExecutionInterceptor interceptor : interceptors.reversed()) {
             WindJobExecutionInterceptor.Chain next = chain;
-            chain = () -> interceptor.intercept(context, next);
+            chain = wrapChain(() -> interceptor.intercept(context, next));
         }
-        WindJobExecutionInterceptor tracing = new TraceLogInterceptor(activeLogs, logs, task.traceId());
+        WindJobExecutionInterceptor tracing = new TraceLogInterceptor(activeLogs, logs, namespace, appCode, task.traceId());
         tracing.intercept(context, chain);
+    }
+
+    private WindJobExecutionInterceptor.Chain wrapChain(ThrowingAction action) {
+        return new WindJobExecutionInterceptor.Chain() {
+            @Override
+            public void proceed() throws Exception {
+                action.run();
+            }
+
+            @Override
+            public String namespace() {
+                return namespace;
+            }
+
+            @Override
+            public String appCode() {
+                return appCode;
+            }
+
+            @Override
+            public ShardAttemptId attemptId() {
+                return task.attemptId();
+            }
+
+            @Override
+            public String traceId() {
+                return task.traceId();
+            }
+        };
     }
 
     /**
@@ -289,9 +326,9 @@ final class ShardExecution {
     /**
      * 原子封存回报及尾批日志，已接收的停止原因优先于业务返回值。
      *
-     * @param result 业务执行结果或停机归还
-     * @param retryable 本次失败是否可重试
-     * @param error 失败摘要
+     * @param result       业务执行结果或停机归还
+     * @param retryable    本次失败是否可重试
+     * @param errorMessage 失败摘要
      * @return 首次封存的回报，失效或已经封存时为空
      */
     private synchronized @Nullable WorkerCompleteRequest finish(AttemptStatus result, boolean retryable,
@@ -307,7 +344,13 @@ final class ShardExecution {
             result = AttemptStatus.CANCELLED;
             retryable = false;
         }
-        completion = new WorkerCompleteRequest(appCode, workerId, attemptId(), result, retryable, errorMessage, logs.drain());
+        completion = new WorkerCompleteRequest(namespace, appCode, workerId, attemptId(), result,
+                retryable, errorMessage, logs.drain());
         return completion;
+    }
+
+    @FunctionalInterface
+    private interface ThrowingAction {
+        void run() throws Exception;
     }
 }

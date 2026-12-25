@@ -5,6 +5,7 @@ import com.wind.job.core.definition.WindJobDefinition;
 import com.wind.job.core.enums.JobRunStatus;
 import com.wind.job.core.enums.ShardStatus;
 import com.wind.job.core.enums.TriggerType;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -13,13 +14,14 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * 单次触发的冻结作业定义输入与运行聚合结果。重跑创建新运行并通过 {@code sourceRunId} 关联源运行，绝不重开已终结运行。
+ * 单次触发的冻结任务定义输入与运行聚合结果。重跑创建新运行并通过 {@code sourceRunId} 关联源运行，绝不重开已终结运行。
  *
+ * @param namespace         所属命名空间（为空时自动归一化为 {@code default}）
  * @param appCode           所属应用编码
  * @param runId             运行全局唯一标识
- * @param definition        运行创建时冻结的作业定义（已合并手动触发动态参数）
+ * @param definition        运行创建时冻结的任务定义（已合并手动触发动态参数）
  * @param triggerType       触发来源
- * @param triggerKey        应用与作业内唯一的触发幂等键
+ * @param triggerKey        命名空间、应用与任务内唯一的触发幂等键
  * @param scheduledAt       计划触发时刻（业务时间窗基准）
  * @param createdAt         运行创建时刻
  * @param status            运行聚合状态
@@ -28,37 +30,62 @@ import java.util.UUID;
  * @param sourceRunId       重跑关联的源运行标识，首次触发为空
  */
 @NullMarked
-public record JobRun(String appCode, String runId, WindJobDefinition definition, TriggerType triggerType,
-                     String triggerKey, Instant scheduledAt, Instant createdAt, JobRunStatus status,
-                     @Nullable Instant cancelRequestedAt, @Nullable Instant completedAt,
+public record JobRun(@Nullable String namespace, String appCode, String runId, WindJobDefinition definition,
+                     TriggerType triggerType, String triggerKey, Instant scheduledAt, Instant createdAt,
+                     JobRunStatus status, @Nullable Instant cancelRequestedAt, @Nullable Instant completedAt,
                      @Nullable String sourceRunId) {
 
     public JobRun {
+        namespace = ProtocolPreconditions.normalizeNamespace(namespace);
         if ((status == JobRunStatus.RUNNING) != (completedAt == null)) {
             throw new IllegalArgumentException("终态与结束时间不一致");
         }
     }
 
+    public JobRun(String appCode, String runId, WindJobDefinition definition, TriggerType triggerType,
+                  String triggerKey, Instant scheduledAt, Instant createdAt, JobRunStatus status,
+                  @Nullable Instant cancelRequestedAt, @Nullable Instant completedAt,
+                  @Nullable String sourceRunId) {
+        this(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, runId, definition, triggerType, triggerKey,
+                scheduledAt, createdAt, status, cancelRequestedAt, completedAt, sourceRunId);
+    }
+
+    @Override
+    public String namespace() {
+        return namespace == null ? ProtocolPreconditions.DEFAULT_NAMESPACE : namespace;
+    }
+
     /**
      * 创建新的运行中批次，冻结当时的定义快照与业务时间窗基准。
      *
+     * @param namespace   所属命名空间
      * @param appCode     所属应用编码
-     * @param definition  本次运行冻结的作业定义
+     * @param definition  本次运行冻结的任务定义
      * @param type        触发来源
-     * @param triggerKey  应用与作业内的触发去重键
+     * @param triggerKey  命名空间、应用与任务内的触发去重键
      * @param scheduledAt 计划触发时间
      * @param now         运行创建时刻
      * @param sourceRunId 重跑时的源运行标识，非重跑为 {@code null}
      * @return 新建的运行实体
      */
+    public static JobRun start(String namespace, String appCode, WindJobDefinition definition, TriggerType type,
+                               String triggerKey, Instant scheduledAt, Instant now, @Nullable String sourceRunId) {
+        return new JobRun(namespace, appCode, UUID.randomUUID().toString(), definition, type, triggerKey,
+                scheduledAt, now, JobRunStatus.RUNNING, null, null, sourceRunId);
+    }
+
     public static JobRun start(String appCode, WindJobDefinition definition, TriggerType type, String triggerKey,
                                Instant scheduledAt, Instant now, @Nullable String sourceRunId) {
-        return new JobRun(appCode, UUID.randomUUID().toString(), definition, type, triggerKey, scheduledAt, now,
-                JobRunStatus.RUNNING, null, null, sourceRunId);
+        return start(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, definition, type, triggerKey,
+                scheduledAt, now, sourceRunId);
     }
 
     public JobKey key() {
-        return new JobKey(appCode, definition.jobCode());
+        return new JobKey(namespace(), appCode, definition.jobCode());
+    }
+
+    public AppScope scope() {
+        return new AppScope(namespace(), appCode);
     }
 
     /**
@@ -71,8 +98,8 @@ public record JobRun(String appCode, String runId, WindJobDefinition definition,
         if (status != JobRunStatus.RUNNING || cancelRequestedAt != null) {
             return this;
         }
-        return new JobRun(appCode, runId, definition, triggerType, triggerKey, scheduledAt, createdAt, status, now,
-                null, sourceRunId);
+        return new JobRun(namespace(), appCode, runId, definition, triggerType, triggerKey, scheduledAt, createdAt,
+                status, now, null, sourceRunId);
     }
 
     /**
@@ -96,8 +123,8 @@ public record JobRun(String appCode, String runId, WindJobDefinition definition,
         } else if (states.contains(ShardStatus.CANCELLED)) {
             result = JobRunStatus.CANCELLED;
         }
-        return new JobRun(appCode, runId, definition, triggerType, triggerKey, scheduledAt, createdAt, result,
-                cancelRequestedAt, now, sourceRunId);
+        return new JobRun(namespace(), appCode, runId, definition, triggerType, triggerKey, scheduledAt, createdAt,
+                result, cancelRequestedAt, now, sourceRunId);
     }
 
     /**
@@ -106,7 +133,8 @@ public record JobRun(String appCode, String runId, WindJobDefinition definition,
      * @return 运行管理状态视图
      */
     public WindJobRunView view() {
-        return new WindJobRunView(appCode, definition.jobCode(), runId, triggerType, status, scheduledAt, createdAt,
-                completedAt, cancelRequestedAt != null, sourceRunId, definition.parameters());
+        return new WindJobRunView(namespace(), appCode, definition.jobCode(), definition.name(), runId, triggerType,
+                status, scheduledAt, createdAt, completedAt, cancelRequestedAt != null, sourceRunId,
+                definition.parameters());
     }
 }

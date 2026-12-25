@@ -218,8 +218,9 @@ final class WorkerHeartbeatSession implements AutoCloseable {
         CountDownLatch pending = new CountDownLatch(1);
         try {
             Map<ShardAttemptId, ShardExecution> snapshot = Map.copyOf(running);
-            WorkerHeartbeatRequest request = new WorkerHeartbeatRequest(registration.appCode(), registration.workerId(),
-                    ++sequence, List.copyOf(snapshot.keySet()), collectLogs(snapshot.values(), pending));
+            WorkerHeartbeatRequest request = new WorkerHeartbeatRequest(registration.namespace(),
+                    registration.appCode(), registration.workerId(), ++sequence, List.copyOf(snapshot.keySet()),
+                    collectLogs(snapshot.values(), pending));
             WorkerHeartbeatResponse response = transport.heartbeat(request);
             Set<ShardAttemptId> remaining = new HashSet<>(snapshot.keySet());
             for (ShardAttemptDirective command : response.directives()) {
@@ -276,8 +277,8 @@ final class WorkerHeartbeatSession implements AutoCloseable {
         if (closed) {
             return null;
         }
-        ShardExecution execution = new ShardExecution(registration.appCode(), registration.workerId(),
-                task, timers, leaseMillis, intervalMillis);
+        ShardExecution execution = new ShardExecution(registration.namespace(), registration.appCode(),
+                registration.workerId(), task, timers, leaseMillis, intervalMillis);
         if (running.putIfAbsent(task.attemptId(), execution) != null) {
             return null;
         }

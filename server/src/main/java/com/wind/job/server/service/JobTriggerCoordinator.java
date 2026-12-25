@@ -1,6 +1,7 @@
 package com.wind.job.server.service;
 
 import com.wind.job.core.definition.WindJobDefinition;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.WindProtocolException;
 import com.wind.job.server.clock.WindAuthoritativeClock;
 import com.wind.job.server.domain.Job;
@@ -36,7 +37,7 @@ public final class JobTriggerCoordinator {
     }
 
     /**
-     * 每个到期作业单独提交，扫描结果过时则放弃该计划点。
+     * 每个到期任务单独提交，扫描结果过时则放弃该计划点。
      *
      * @return 本轮创建的运行数
      */
@@ -62,7 +63,12 @@ public final class JobTriggerCoordinator {
     }
 
     Job save(String app, WindJobDefinition definition, boolean overwrite, @Nullable Long expectedVersion) {
-        JobKey key = new JobKey(app, definition.jobCode());
+        return save(ProtocolPreconditions.DEFAULT_NAMESPACE, app, definition, overwrite, expectedVersion);
+    }
+
+    Job save(String namespace, String app, WindJobDefinition definition, boolean overwrite,
+             @Nullable Long expectedVersion) {
+        JobKey key = new JobKey(namespace, app, definition.jobCode());
         Job current = store.jobs().find(key, true).orElse(null);
         if (current == null) {
             if (expectedVersion != null && expectedVersion != 0) {
@@ -73,7 +79,7 @@ public final class JobTriggerCoordinator {
                 store.jobs().insert(initial);
                 return initial;
             } catch (DuplicateKeyException race) {
-                // 多实例首次注册同一作业，由主键裁决后再按覆盖策略处理。
+                // 多实例首次注册同一任务，由主键裁决后再按覆盖策略处理。
                 current = store.jobs().find(key, true).orElseThrow(() -> race);
             }
         }

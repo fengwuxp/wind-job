@@ -58,8 +58,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class MySqlCompatibilityTests {
 
     private static final int INNODB_MAX_KEY_BYTES = 3072;
-    private static final Set<String> UNICODE_IDENTIFIERS = Set.of("app_code", "job_code", "handler_name",
-            "worker_id", "target_worker_id", "lease_owner", "operator_name");
+    private static final Set<String> UNICODE_IDENTIFIERS = Set.of("app_code", "app_name", "owner_name",
+            "job_code", "job_name", "handler_name", "worker_id", "target_worker_id", "lease_owner", "operator_name");
     private static final Pattern TABLE_BLOCK = Pattern.compile(
             "CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)\\s*\\((.*?)\\)\\s*(?:ENGINE=[^;]+)?;",
             Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
@@ -84,7 +84,7 @@ class MySqlCompatibilityTests {
         Map<String, TableSpec> mysqlTables = parseSchema(readResource(new MySqlDialect().schemaResource()));
 
         assertEquals(h2Tables.keySet(), mysqlTables.keySet(), "H2 与 MySQL 表集合必须完全一致");
-        assertEquals(6, mysqlTables.size());
+        assertEquals(7, mysqlTables.size());
 
         for (Map.Entry<String, TableSpec> entry : mysqlTables.entrySet()) {
             String tableName = entry.getKey();
@@ -207,6 +207,7 @@ class MySqlCompatibilityTests {
             assertEquals(0, store.audits().list(app, 1, 10).total());
             store.jobs().delete(new JobKey(app, "syncOrders"));
             store.workers().remove(app, "node-1");
+            scheduler.governance().deleteApp(app, "tester");
             assertTrue(scheduler.governance().apps().isEmpty());
         }
         assertEquals(3, capturedAlerts.size());

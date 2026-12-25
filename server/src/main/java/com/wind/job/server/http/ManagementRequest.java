@@ -21,14 +21,19 @@ import java.util.Map;
 @NullMarked
 record ManagementRequest(String method, List<String> path, Map<String, String> query, String operator) {
 
+    static ManagementRequest parse(HttpRequest exchange, URI uri) {
+        return parse(exchange, uri, null);
+    }
+
     /**
-     * 独立解码每个路径段，防止标识中的斜杠被当作子资源。
+     * 独立解码每个路径段，防止标识中的斜杠被当作子资源；已登录控制台会话票据的 {@code authenticatedOperator} 优先于请求头。
      *
-     * @param exchange 管理请求头和方法
-     * @param uri 未经解码的请求地址
+     * @param exchange              管理请求头和方法
+     * @param uri                   未经解码的请求地址
+     * @param authenticatedOperator 会话票据已认证的操作人，非会话票据放行时为空
      * @return 管理路由参数
      */
-    static ManagementRequest parse(HttpRequest exchange, URI uri) {
+    static ManagementRequest parse(HttpRequest exchange, URI uri, @Nullable String authenticatedOperator) {
         String raw = uri.getRawPath();
         if (!raw.startsWith(ManagementEndpoints.PREFIX)) {
             throw missing();
@@ -40,17 +45,31 @@ record ManagementRequest(String method, List<String> path, Map<String, String> q
         if (path.stream().anyMatch(String::isBlank)) {
             throw new IllegalArgumentException("路径段不能为空");
         }
-        String operator = exchange.headers().get("X-Operator");
-        if (operator == null || operator.isBlank()) {
-            operator = "client";
-        } else {
-            operator = operator.trim();
-            if (operator.codePointCount(0, operator.length()) > 256
-                    || operator.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7f)) {
-                throw new IllegalArgumentException("X-Operator 不能包含控制字符或超过 256 字符");
-            }
-        }
+        String operator = authenticatedOperator != null
+                ? authenticatedOperator
+                : resolveHeaderOperator(exchange, "client");
         return new ManagementRequest(exchange.method().name(), path, parameters(uri.getRawQuery()), operator);
+    }
+
+    static String resolveHeaderOperator(HttpRequest exchange, String fallback) {
+        String declared = exchange.headers().get("X-Operator");
+        if (declared != null && !declared.isBlank()) {
+            return validateHeaderOperator(declared, "X-Operator");
+        }
+        String ssoUser = exchange.headers().get("X-Forwarded-User");
+        if (ssoUser != null && !ssoUser.isBlank()) {
+            return validateHeaderOperator(ssoUser, "X-Forwarded-User");
+        }
+        return fallback;
+    }
+
+    private static String validateHeaderOperator(String raw, String headerName) {
+        String trimmed = raw.trim();
+        if (trimmed.codePointCount(0, trimmed.length()) > 256
+                || trimmed.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7f)) {
+            throw new IllegalArgumentException(headerName + " 不能包含控制字符或超过 256 字符");
+        }
+        return trimmed;
     }
 
     static WindProtocolException missing() {
@@ -77,6 +96,39 @@ record ManagementRequest(String method, List<String> path, Map<String, String> q
             throw new IllegalArgumentException("每页条数需在 1 到 200 之间");
         }
         return value;
+    }
+
+    @Nullable String keyword() {
+        String value = query.get("keyword");
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    @Nullable Boolean enabledFilter() {
+        String value = query.get("enabled");
+        if (value == null) {
+            return null;
+        }
+        return switch (value) {
+            case "true" -> Boolean.TRUE;
+            case "false" -> Boolean.FALSE;
+            default -> throw new IllegalArgumentException("enabled 必须为 true 或 false");
+        };
+    }
+
+    @Nullable String triggerTypeFilter() {
+        String value = query.get("triggerType");
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("triggerType 不能为空白");
+        }
+        return trimmed;
     }
 
     /**
@@ -107,10 +159,10 @@ record ManagementRequest(String method, List<String> path, Map<String, String> q
         Long version = value == null ? null : Long.valueOf(value);
         if (method.equals("PUT")) {
             if (version == null || version < 1) {
-                throw new IllegalArgumentException("编辑作业需要有效的 expectedVersion");
+                throw new IllegalArgumentException("编辑任务需要有效的 expectedVersion");
             }
         } else if (version != null && version != 0) {
-            throw new IllegalArgumentException("新建作业时 expectedVersion 只能是 0");
+            throw new IllegalArgumentException("新建任务时 expectedVersion 只能是 0");
         }
         return version;
     }

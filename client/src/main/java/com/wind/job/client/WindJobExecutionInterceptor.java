@@ -1,7 +1,10 @@
 package com.wind.job.client;
 
 import com.wind.job.core.WindJobContext;
+import com.wind.job.core.protocol.ProtocolPreconditions;
+import com.wind.job.core.protocol.ShardAttemptId;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Worker 侧分片执行环绕拦截器扩展点（用于统一注入链路追踪、租户上下文、监控计时或资源清理）。
@@ -28,6 +31,7 @@ public interface WindJobExecutionInterceptor {
 
     /**
      * 单次分片调用独占的后续执行链句柄，末端触发目标 {@code WindJobHandler#execute}。
+     * 同时向可观测/追踪拦截器只读暴露部署与尝试元数据（不污染纯业务 {@link WindJobContext}）。
      */
     @FunctionalInterface
     interface Chain {
@@ -38,5 +42,41 @@ public interface WindJobExecutionInterceptor {
          * @throws Exception 下游拦截器或业务处理器抛出的异常
          */
         void proceed() throws Exception;
+
+        /**
+         * 获取当前 Worker 所属的命名空间标识。
+         *
+         * @return 命名空间标识，默认 {@code default}
+         */
+        default String namespace() {
+            return ProtocolPreconditions.DEFAULT_NAMESPACE;
+        }
+
+        /**
+         * 获取当前 Worker 所属的应用编码。
+         *
+         * @return 应用编码
+         */
+        default String appCode() {
+            return "";
+        }
+
+        /**
+         * 获取当前分片尝试的唯一租约代次身份。
+         *
+         * @return 分片尝试标识，脱离 Worker 直接单测调用时可为空
+         */
+        default @Nullable ShardAttemptId attemptId() {
+            return null;
+        }
+
+        /**
+         * 获取服务端为本次分片尝试分配的 32 位小写十六进制追踪标识。
+         *
+         * @return 追踪标识，脱离 Worker 直接单测调用时可为空
+         */
+        default @Nullable String traceId() {
+            return null;
+        }
     }
 }

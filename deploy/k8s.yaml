@@ -1,4 +1,4 @@
-# 预先在同一命名空间创建 wind-job-db-secret，包含 jdbc-url、jdbc-user、jdbc-password，可选提供 auth-token、metrics-auth-token、alert-webhook-url、alert-webhook-secret。
+# 预先在同一命名空间创建 wind-job-db-secret，包含 jdbc-url、jdbc-user、jdbc-password，可选提供 auth-token、console-users、metrics-auth-token、trace-url-template、alert-webhook-url、alert-webhook-secret。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -63,11 +63,23 @@ spec:
                   name: wind-job-db-secret
                   key: auth-token
                   optional: true
+            - name: WIND_JOB_CONSOLE_USERS
+              valueFrom:
+                secretKeyRef:
+                  name: wind-job-db-secret
+                  key: console-users
+                  optional: true
             - name: WIND_JOB_METRICS_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: wind-job-db-secret
                   key: metrics-auth-token
+                  optional: true
+            - name: WIND_JOB_TRACE_URL_TEMPLATE
+              valueFrom:
+                secretKeyRef:
+                  name: wind-job-db-secret
+                  key: trace-url-template
                   optional: true
             - name: WIND_JOB_ALERT_WEBHOOK_URL
               valueFrom:

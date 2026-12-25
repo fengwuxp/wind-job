@@ -70,8 +70,8 @@ final class WorkerPollLoop {
                 slots.acquire();
                 reserved = 1 + slots.drainPermits();
                 long generation = session.awaitRegistration();
-                WorkerPollRequest request = new WorkerPollRequest(registration.appCode(), registration.workerId(),
-                        reserved, waitMillis);
+                WorkerPollRequest request = new WorkerPollRequest(registration.namespace(), registration.appCode(),
+                        registration.workerId(), reserved, waitMillis);
                 List<ShardExecutionTask> tasks;
                 try {
                     tasks = transport.poll(request).tasks();

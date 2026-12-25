@@ -1,10 +1,12 @@
 package com.wind.job.server.service;
 
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.WindProtocolException;
 import com.wind.job.core.protocol.WorkerPollRequest;
 import com.wind.job.core.protocol.WorkerPollResponse;
 import com.wind.job.core.protocol.enums.ProtocolErrorCode;
 import com.wind.job.server.clock.WindAuthoritativeClock;
+import com.wind.job.server.domain.AppScope;
 import com.wind.job.server.observability.ServerMetrics;
 import com.wind.job.server.store.ShardRepository;
 import org.jspecify.annotations.NullMarked;
@@ -28,7 +30,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 单副本的异步长轮询。监视器只保护请求登记和派发，事务与响应回调均在锁外执行。
- * 每个请求至多有一次领取在途，查空后只保留能力快照、完成信号和一个超时任务。
+ * 等待桶按 {@code (namespace, appCode)} 二级坐标隔离，每个请求至多有一次领取在途。
  */
 @NullMarked
 public final class WindJobLongPollBroker implements AutoCloseable {
@@ -45,7 +47,7 @@ public final class WindJobLongPollBroker implements AutoCloseable {
     private final Semaphore slots = new Semaphore(MAX_CONCURRENT_CLAIMS);
     private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
             Thread.ofPlatform().daemon().name("wind-job-poll-timeout").factory());
-    private final Map<String, Set<PendingPoll>> byApp = new HashMap<>();
+    private final Map<AppScope, Set<PendingPoll>> byScope = new HashMap<>();
     private final LinkedHashSet<PendingPoll> ready = new LinkedHashSet<>();
     private int count;
     private boolean closed;
@@ -67,7 +69,7 @@ public final class WindJobLongPollBroker implements AutoCloseable {
      * 首次入队按并发上限异步领取，未命中时按请求上限挂起等待。取消返回的 Future 会摘除等待项。
      *
      * @param request 进程标识、空闲槽位与最长等待时间
-     * @param leases 当前副本的租约事务入口
+     * @param leases  当前副本的租约事务入口
      * @return 领取结果，超时或关停为空列表，挂起总数超限以 SERVER_BUSY 异常完成
      */
     public synchronized CompletableFuture<WorkerPollResponse> holdOrClaim(WorkerPollRequest request,
@@ -79,9 +81,10 @@ public final class WindJobLongPollBroker implements AutoCloseable {
             metrics.recordHttpRejected(ServerMetrics.RejectReason.SERVER_BUSY);
             return CompletableFuture.failedFuture(new WindProtocolException(ProtocolErrorCode.SERVER_BUSY, "领取请求过多"));
         }
+        AppScope scope = AppScope.of(request.namespace(), request.appCode());
         long wait = Math.min(request.waitMillis(), maxWaitMillis);
-        PendingPoll poll = new PendingPoll(request, leases, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(wait));
-        byApp.computeIfAbsent(request.appCode(), key -> new HashSet<>()).add(poll);
+        PendingPoll poll = new PendingPoll(scope, request, leases, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(wait));
+        byScope.computeIfAbsent(scope, key -> new HashSet<>()).add(poll);
         count++;
         poll.result.whenComplete((response, error) -> remove(poll));
         ready.add(poll);
@@ -90,41 +93,51 @@ public final class WindJobLongPollBroker implements AutoCloseable {
     }
 
     /**
-     * 在本地事务提交后只唤醒支持该处理器的进程。
+     * 在本地事务提交后只唤醒同一命名空间与应用内支持该处理器的进程。
      *
-     * @param appCode 有可领取分片的应用
+     * @param namespace   所属命名空间
+     * @param appCode     有可领取分片的应用
      * @param handlerName 对应的处理器名
      */
+    public void notifyReady(String namespace, String appCode, String handlerName) {
+        wake(new AppScope(namespace, appCode), Set.of(handlerName));
+    }
+
     public void notifyReady(String appCode, String handlerName) {
-        wake(appCode, Set.of(handlerName));
+        notifyReady(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, handlerName);
     }
 
     /**
-     * 一批孤儿租约被收回时按应用唤醒，不额外查询每片的处理器。
+     * 一批孤儿租约被收回时按命名空间与应用唤醒，不额外查询每片的处理器。
      *
-     * @param appCode 发生回收的应用
+     * @param namespace 发生回收的命名空间
+     * @param appCode   发生回收的应用
      */
+    public void notifyAppReady(String namespace, String appCode) {
+        wake(new AppScope(namespace, appCode), Set.of());
+    }
+
     public void notifyAppReady(String appCode) {
-        wake(appCode, Set.of());
+        notifyAppReady(ProtocolPreconditions.DEFAULT_NAMESPACE, appCode);
     }
 
     /**
-     * 由本副本唯一的周期任务调用。只对确有等待者的应用执行一次合并查询。
+     * 由本副本唯一的周期任务调用。只对确有等待者的作用域执行一次合并查询。
      */
     public void probeClusterReadiness() {
-        Set<String> apps = new HashSet<>();
+        Set<AppScope> scopes = new HashSet<>();
         synchronized (this) {
             if (closed) {
                 return;
             }
-            byApp.forEach((app, polls) -> {
+            byScope.forEach((scope, polls) -> {
                 if (polls.stream().anyMatch(poll -> poll.parked)) {
-                    apps.add(app);
+                    scopes.add(scope);
                 }
             });
         }
-        if (!apps.isEmpty()) {
-            shards.readyHandlers(apps, clock.now()).forEach(this::wake);
+        if (!scopes.isEmpty()) {
+            shards.readyHandlers(scopes, clock.now()).forEach(this::wake);
         }
     }
 
@@ -134,20 +147,20 @@ public final class WindJobLongPollBroker implements AutoCloseable {
      * @return 当前副本的等待项数量
      */
     public synchronized int pendingCount() {
-        return (int) byApp.values().stream().flatMap(Set::stream).filter(poll -> poll.parked).count();
+        return (int) byScope.values().stream().flatMap(Set::stream).filter(poll -> poll.parked).count();
     }
 
     /**
      * 合并同一等待者在挂起与领取期间收到的就绪通知。已在待派发队列中的请求无需重复入队。
      *
-     * @param app 就绪应用
-     * @param handlers 已就绪的处理器集合，空集表示按应用唤醒
+     * @param scope    就绪的命名空间与应用坐标
+     * @param handlers 已就绪的处理器集合，空集表示按作用域唤醒
      */
-    private synchronized void wake(String app, Set<String> handlers) {
+    private synchronized void wake(AppScope scope, Set<String> handlers) {
         if (closed) {
             return;
         }
-        for (PendingPoll poll : byApp.getOrDefault(app, Set.of())) {
+        for (PendingPoll poll : byScope.getOrDefault(scope, Set.of())) {
             Set<String> supported = poll.handlers;
             if (supported != null && !handlers.isEmpty() && Collections.disjoint(handlers, supported)) {
                 continue;
@@ -243,14 +256,13 @@ public final class WindJobLongPollBroker implements AutoCloseable {
     }
 
     private synchronized void remove(PendingPoll poll) {
-        String app = poll.request.appCode();
-        Set<PendingPoll> polls = byApp.get(app);
+        Set<PendingPoll> polls = byScope.get(poll.scope);
         if (polls == null || !polls.remove(poll)) {
             return;
         }
         count--;
         if (polls.isEmpty()) {
-            byApp.remove(app);
+            byScope.remove(poll.scope);
         }
         ready.remove(poll);
         if (poll.timeout != null) {
@@ -267,7 +279,7 @@ public final class WindJobLongPollBroker implements AutoCloseable {
         synchronized (this) {
             closed = true;
             ready.clear();
-            byApp.values().forEach(polls -> polls.stream().filter(poll -> !poll.claiming).forEach(waiting::add));
+            byScope.values().forEach(polls -> polls.stream().filter(poll -> !poll.claiming).forEach(waiting::add));
         }
         waiting.forEach(poll -> poll.result.complete(EMPTY));
         claims.close();
@@ -279,6 +291,7 @@ public final class WindJobLongPollBroker implements AutoCloseable {
      */
     private static final class PendingPoll {
 
+        private final AppScope scope;
         private final WorkerPollRequest request;
         private final ShardLeaseCoordinator leases;
         private final long deadline;
@@ -289,7 +302,8 @@ public final class WindJobLongPollBroker implements AutoCloseable {
         private boolean retry;
         private @Nullable ScheduledFuture<?> timeout;
 
-        private PendingPoll(WorkerPollRequest request, ShardLeaseCoordinator leases, long deadline) {
+        private PendingPoll(AppScope scope, WorkerPollRequest request, ShardLeaseCoordinator leases, long deadline) {
+            this.scope = scope;
             this.request = request;
             this.leases = leases;
             this.deadline = deadline;

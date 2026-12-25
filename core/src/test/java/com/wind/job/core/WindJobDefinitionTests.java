@@ -5,14 +5,22 @@ import com.wind.job.core.definition.WindJobDispatch;
 import com.wind.job.core.definition.WindJobRetryPolicy;
 import com.wind.job.core.definition.WindJobTrigger;
 import com.wind.job.core.enums.DispatchMode;
+import com.wind.job.core.enums.AttemptStatus;
 import com.wind.job.core.enums.MisfirePolicy;
 import com.wind.job.core.enums.OverlapPolicy;
+import com.wind.job.core.protocol.ProtocolPreconditions;
+import com.wind.job.core.protocol.ShardAttemptId;
+import com.wind.job.core.protocol.WorkerCompleteRequest;
+import com.wind.job.core.protocol.WorkerHeartbeatRequest;
+import com.wind.job.core.protocol.WorkerPollRequest;
+import com.wind.job.core.protocol.WorkerRegisterRequest;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -118,5 +126,21 @@ class WindJobDefinitionTests {
         assertThrows(IllegalArgumentException.class, () -> WindJobDefinition.builder("job").build());
         assertThrows(IllegalArgumentException.class, () -> WindJobDefinition.builder("job").fixedRate(Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> WindJobDefinition.builder("job").fixedRate(Duration.ofNanos(100)));
+    }
+
+    @Test
+    void testNamespacePreconditionsAndProtocolDefaulting() {
+        assertEquals("default", ProtocolPreconditions.normalizeNamespace(null));
+        assertEquals("sit-eu.1_a", ProtocolPreconditions.requireNamespace("sit-eu.1_a"));
+        for (String invalid : List.of("", " ", ".", "..", "dev/sit", "环境", "a".repeat(65))) {
+            assertFalse(ProtocolPreconditions.isValidNamespace(invalid), invalid);
+            assertThrows(IllegalArgumentException.class, () -> ProtocolPreconditions.requireNamespace(invalid));
+        }
+        ShardAttemptId attemptId = new ShardAttemptId("run-1", 0, 1);
+        assertEquals("default", new WorkerRegisterRequest(null, "nobe", "pod-1", Set.of("h"), 2, List.of()).namespace());
+        assertEquals("sit", new WorkerPollRequest("sit", "nobe", "pod-1", 2, 0).namespace());
+        assertEquals("default", new WorkerHeartbeatRequest("nobe", "pod-1", 1, List.of(), List.of()).namespace());
+        assertEquals("dev", new WorkerCompleteRequest("dev", "nobe", "pod-1", attemptId,
+                AttemptStatus.SUCCEEDED, false, null, List.of()).namespace());
     }
 }

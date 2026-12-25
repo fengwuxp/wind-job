@@ -4,6 +4,7 @@ import com.wind.job.core.WindJobShard;
 import com.wind.job.core.definition.WindJobDefinition;
 import com.wind.job.core.enums.ShardStatus;
 import com.wind.job.core.protocol.ShardAttemptId;
+import com.wind.job.server.domain.AppScope;
 import com.wind.job.server.domain.JobRun;
 import com.wind.job.server.domain.ShardTask;
 import com.wind.job.server.domain.WorkerNode;
@@ -26,15 +27,15 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * 逻辑分片的查询与围栏更新。领取比较旧代次，续租与释放还比较持有者，批量操作共用预编译语句。
+ * 逻辑分片的查询与围栏更新。按命名空间与应用隔离待领候选，领取比较旧代次，续租与释放还比较持有者。
  */
 @NullMarked
 public final class ShardRepository {
 
     private static final int INSERT_CHUNK_SIZE = 500;
     private static final String INSERT_PREFIX = "INSERT INTO wind_job_shard (run_id, shard_index, shard_total,"
-            + " shard_parameter, target_worker_id, app_code, handler_name, status, attempt_epoch, failure_count,"
-            + " failover_count, available_at, confirmed) VALUES ";
+            + " shard_parameter, target_worker_id, namespace, app_code, handler_name, status, attempt_epoch,"
+            + " failure_count, failover_count, available_at, confirmed) VALUES ";
     private static final String COLUMNS = "s.run_id, s.shard_index, s.shard_total, s.shard_parameter, s.target_worker_id,"
             + " s.status, s.attempt_epoch, s.failure_count, s.failover_count, s.available_at, s.lease_owner,"
             + " s.claimed_at, s.lease_expire_at, s.deadline_at, s.confirmed";
@@ -58,13 +59,14 @@ public final class ShardRepository {
             return;
         }
         String runId = run.runId();
+        String namespace = run.namespace();
         String appCode = run.appCode();
         String handlerName = run.definition().handlerName();
         for (int offset = 0; offset < tasks.size(); offset += INSERT_CHUNK_SIZE) {
             List<ShardTask> chunk = tasks.subList(offset, Math.min(tasks.size(), offset + INSERT_CHUNK_SIZE));
             String tuples = String.join(",", Collections.nCopies(chunk.size(),
-                    "(?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, FALSE)"));
-            Object[] args = new Object[chunk.size() * 9];
+                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, FALSE)"));
+            Object[] args = new Object[chunk.size() * 10];
             int pos = 0;
             for (ShardTask task : chunk) {
                 args[pos++] = runId;
@@ -72,6 +74,7 @@ public final class ShardRepository {
                 args[pos++] = task.shard().total();
                 args[pos++] = task.shard().parameter();
                 args[pos++] = task.targetWorkerId();
+                args[pos++] = namespace;
                 args[pos++] = appCode;
                 args[pos++] = handlerName;
                 args[pos++] = task.status().name();
@@ -101,23 +104,28 @@ public final class ShardRepository {
     }
 
     /**
-     * 一次查询所有等待应用的就绪处理器。结果只用于唤醒，实际发放仍受领取事务约束。
+     * 一次查询所有挂起等待作用域的就绪处理器。结果只用于唤醒，实际发放仍受领取事务约束。
      *
-     * @param apps 当前有挂起轮询的应用
-     * @param now 校准后的探测时间
-     * @return 按应用归组的处理器名称，未就绪的应用不返回
+     * @param scopes 当前有挂起轮询的命名空间与应用集合
+     * @param now    校准后的探测时间
+     * @return 按作用域归组的处理器名称，未就绪的作用域不返回
      */
-    public Map<String, Set<String>> readyHandlers(Set<String> apps, Instant now) {
-        if (apps.isEmpty()) {
+    public Map<AppScope, Set<String>> readyHandlers(Set<AppScope> scopes, Instant now) {
+        if (scopes.isEmpty()) {
             return Map.of();
         }
-        Map<String, Set<String>> ready = new HashMap<>();
-        List<Object> args = new ArrayList<>(apps);
+        Map<AppScope, Set<String>> ready = new HashMap<>();
+        List<Object> args = new ArrayList<>(scopes.size() * 2 + 1);
+        for (AppScope scope : scopes) {
+            args.add(scope.namespace());
+            args.add(scope.appCode());
+        }
         args.add(now.toEpochMilli());
-        String slots = String.join(",", Collections.nCopies(apps.size(), "?"));
-        jdbc.query("SELECT DISTINCT app_code, handler_name FROM wind_job_shard WHERE app_code IN (" + slots + ")"
+        String predicates = String.join(" OR ", Collections.nCopies(scopes.size(), "(namespace = ? AND app_code = ?)"));
+        jdbc.query("SELECT DISTINCT namespace, app_code, handler_name FROM wind_job_shard WHERE (" + predicates + ")"
                 + " AND status = 'PENDING' AND available_at <= ?", rs -> {
-            ready.computeIfAbsent(rs.getString("app_code"), key -> new HashSet<>()).add(rs.getString("handler_name"));
+            AppScope scope = new AppScope(rs.getString("namespace"), rs.getString("app_code"));
+            ready.computeIfAbsent(scope, key -> new HashSet<>()).add(rs.getString("handler_name"));
         }, args.toArray());
         return ready;
     }
@@ -125,13 +133,14 @@ public final class ShardRepository {
     /**
      * 从运行快照读出执行输入。同一运行的定义在本批只反序列化一次。
      *
-     * @param node 当前节点
-     * @param now 领取时刻
+     * @param node  当前节点
+     * @param now   领取时刻
      * @param limit 进入分配策略的候选数量上限
-     * @return 满足时间、能力和目标约束的候选，最终归属仍由条件更新裁决
+     * @return 满足命名空间、应用、时间、能力和目标约束的候选，最终归属仍由条件更新裁决
      */
     public List<Candidate> candidates(WorkerNode node, Instant now, int limit) {
         List<Object> args = new ArrayList<>();
+        args.add(node.namespace());
         args.add(node.appCode());
         args.add(now.toEpochMilli());
         args.add(node.workerId());
@@ -140,8 +149,9 @@ public final class ShardRepository {
         String handlers = String.join(",", Collections.nCopies(node.handlers().size(), "?"));
         Map<String, WindJobDefinition> snapshots = new HashMap<>();
         return jdbc.query("SELECT " + COLUMNS + ", r.snapshot_json, r.scheduled_at FROM wind_job_shard s"
-                        + " JOIN wind_job_run r ON r.run_id = s.run_id WHERE s.app_code = ? AND s.status = 'PENDING'"
-                        + " AND s.available_at <= ? AND (s.target_worker_id IS NULL OR s.target_worker_id = ?)"
+                        + " JOIN wind_job_run r ON r.run_id = s.run_id WHERE s.namespace = ? AND s.app_code = ?"
+                        + " AND s.status = 'PENDING' AND s.available_at <= ?"
+                        + " AND (s.target_worker_id IS NULL OR s.target_worker_id = ?)"
                         + " AND r.cancel_requested_at IS NULL AND s.handler_name IN (" + handlers + ")"
                         + " ORDER BY s.available_at, s.run_id, s.shard_index LIMIT ?", (rs, row) -> {
                     ShardTask task = map(rs);
@@ -155,24 +165,27 @@ public final class ShardRepository {
     }
 
     /**
-     * 按运行和节点汇总有效租约，不把已到期但尚未清理的记录计入负载。
+     * 按运行和节点汇总同一命名空间与应用内的有效租约，不把已到期但尚未清理的记录计入负载。
      *
-     * @param app 应用标识
-     * @param workers 活跃节点数
+     * @param namespace        命名空间标识
+     * @param app              应用标识
+     * @param workers          活跃节点数
      * @param workersByHandler 各处理器对应的活跃节点数
-     * @param now 负载快照时刻
+     * @param now              负载快照时刻
      * @return 分配策略所需的全局、按处理器与运行内持有量
      */
-    public ClusterLoadSnapshot load(String app, int workers, Map<String, Integer> workersByHandler, Instant now) {
+    public ClusterLoadSnapshot load(String namespace, String app, int workers, Map<String, Integer> workersByHandler,
+                                    Instant now) {
         Map<String, Integer> totals = new HashMap<>();
         Map<String, Map<String, Integer>> runs = new HashMap<>();
         jdbc.query("SELECT run_id, lease_owner, COUNT(*) AS held FROM wind_job_shard"
-                + " WHERE app_code = ? AND status = 'RUNNING' AND lease_expire_at > ? GROUP BY run_id, lease_owner", rs -> {
-            String workerId = rs.getString("lease_owner");
-            int count = rs.getInt("held");
-            totals.merge(workerId, count, Integer::sum);
-            runs.computeIfAbsent(rs.getString("run_id"), key -> new HashMap<>()).put(workerId, count);
-        }, app, now.toEpochMilli());
+                        + " WHERE namespace = ? AND app_code = ? AND status = 'RUNNING' AND lease_expire_at > ?"
+                        + " GROUP BY run_id, lease_owner", rs -> {
+                    String workerId = rs.getString("lease_owner");
+                    int count = rs.getInt("held");
+                    totals.merge(workerId, count, Integer::sum);
+                    runs.computeIfAbsent(rs.getString("run_id"), key -> new HashMap<>()).put(workerId, count);
+                }, namespace, app, now.toEpochMilli());
         return new ClusterLoadSnapshot(workers, workersByHandler, totals, runs);
     }
 
@@ -194,13 +207,15 @@ public final class ShardRepository {
     /**
      * 锁定节点持有的分片直至本轮心跳提交，确保日志、确认与续租落在同一代次。
      *
-     * @param app 所属应用
-     * @param workerId 进程标识
+     * @param namespace 所属命名空间
+     * @param app       所属应用
+     * @param workerId  进程标识
      * @return 此节点尚未释放的所有租约
      */
-    public List<ShardTask> lockHeld(String app, String workerId) {
-        return jdbc.query("SELECT " + COLUMNS + " FROM wind_job_shard s WHERE s.app_code = ? AND s.lease_owner = ?"
-                + " AND s.status = 'RUNNING' ORDER BY s.run_id, s.shard_index FOR UPDATE", MAPPER, app, workerId);
+    public List<ShardTask> lockHeld(String namespace, String app, String workerId) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM wind_job_shard s WHERE s.namespace = ? AND s.app_code = ?"
+                        + " AND s.lease_owner = ? AND s.status = 'RUNNING' ORDER BY s.run_id, s.shard_index FOR UPDATE",
+                MAPPER, namespace, app, workerId);
     }
 
     /**
@@ -265,8 +280,8 @@ public final class ShardRepository {
     public List<String> missingTargets(int limit) {
         return jdbc.queryForList("SELECT DISTINCT s.run_id FROM wind_job_shard s"
                 + " WHERE s.status = 'PENDING' AND s.target_worker_id IS NOT NULL"
-                + " AND NOT EXISTS (SELECT 1 FROM wind_job_worker w WHERE w.app_code = s.app_code"
-                + " AND w.worker_id = s.target_worker_id) LIMIT ?", String.class, limit);
+                + " AND NOT EXISTS (SELECT 1 FROM wind_job_worker w WHERE w.namespace = s.namespace"
+                + " AND w.app_code = s.app_code AND w.worker_id = s.target_worker_id) LIMIT ?", String.class, limit);
     }
 
     /**
@@ -278,7 +293,8 @@ public final class ShardRepository {
     public int failMissingTargets(String runId) {
         return jdbc.update("UPDATE wind_job_shard SET status = 'FAILED' WHERE run_id = ? AND status = 'PENDING'"
                 + " AND target_worker_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM wind_job_worker w"
-                + " WHERE w.app_code = wind_job_shard.app_code AND w.worker_id = wind_job_shard.target_worker_id)", runId);
+                + " WHERE w.namespace = wind_job_shard.namespace AND w.app_code = wind_job_shard.app_code"
+                + " AND w.worker_id = wind_job_shard.target_worker_id)", runId);
     }
 
     /**
@@ -296,14 +312,15 @@ public final class ShardRepository {
     /**
      * 仅扫描失联裁决所需的身份，避免在周期扫描中加载分片参数。
      *
-     * @param now 到期判定时刻
+     * @param now   到期判定时刻
      * @param limit 本批上限
      * @return 待复核的租约，扫描本身不加锁
      */
     public List<ExpiredLease> expired(Instant now, int limit) {
-        return jdbc.query("SELECT app_code, lease_owner, run_id, shard_index, attempt_epoch FROM wind_job_shard"
+        return jdbc.query("SELECT namespace, app_code, lease_owner, run_id, shard_index, attempt_epoch FROM wind_job_shard"
                         + " WHERE status = 'RUNNING' AND lease_expire_at <= ? ORDER BY lease_expire_at LIMIT ?",
-                (rs, row) -> new ExpiredLease(rs.getString("app_code"), rs.getString("lease_owner"),
+                (rs, row) -> new ExpiredLease(rs.getString("namespace"), rs.getString("app_code"),
+                        rs.getString("lease_owner"),
                         new ShardAttemptId(rs.getString("run_id"), rs.getInt("shard_index"), rs.getLong("attempt_epoch"))),
                 now.toEpochMilli(), limit);
     }
@@ -344,7 +361,7 @@ public final class ShardRepository {
     /**
      * 过期扫描捕获的持有者与代次，可能在回收前已发生变化。
      */
-    public record ExpiredLease(String appCode, String workerId, ShardAttemptId attemptId) {
+    public record ExpiredLease(String namespace, String appCode, String workerId, ShardAttemptId attemptId) {
     }
 
     private static ShardTask map(ResultSet rs) throws SQLException {

@@ -4,6 +4,8 @@ import com.wind.job.core.protocol.WindProtocolException;
 import com.wind.job.core.protocol.WindTransportAuthenticator;
 import com.wind.job.core.protocol.WorkerPollResponse;
 import com.wind.job.core.protocol.enums.ProtocolErrorCode;
+import com.wind.job.server.ServerOptions;
+import com.wind.job.server.clock.WindAuthoritativeClock;
 import com.wind.job.server.observability.ServerMetrics;
 import com.wind.job.server.service.Scheduler;
 import io.netty.buffer.Unpooled;
@@ -27,6 +29,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import javax.sql.DataSource;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -44,6 +47,7 @@ final class HttpEndpoints {
 
     private final WorkerEndpoints worker;
     private final ManagementEndpoints management;
+    private final ConsoleSessionManager sessions;
     private final Scheduler scheduler;
     private final DataSource dataSource;
     private final JdbcOperations jdbc;
@@ -53,9 +57,17 @@ final class HttpEndpoints {
     private final @Nullable String allowedOrigin;
     private final IntSupplier inflightRequests;
 
-    HttpEndpoints(Scheduler scheduler, HttpJson json, WindTransportAuthenticator authenticator,
-                  WindTransportAuthenticator metricsAuthenticator,
+    HttpEndpoints(ServerOptions options, Scheduler scheduler, HttpJson json,
+                  WindTransportAuthenticator authenticator, WindTransportAuthenticator metricsAuthenticator,
                   DataSource dataSource, @Nullable String allowedOrigin, IntSupplier inflightRequests) {
+        this(options, scheduler, json, authenticator, metricsAuthenticator, dataSource, allowedOrigin,
+                inflightRequests, Instant::now);
+    }
+
+    HttpEndpoints(ServerOptions options, Scheduler scheduler, HttpJson json,
+                  WindTransportAuthenticator authenticator, WindTransportAuthenticator metricsAuthenticator,
+                  DataSource dataSource, @Nullable String allowedOrigin, IntSupplier inflightRequests,
+                  WindAuthoritativeClock sessionClock) {
         this.scheduler = scheduler;
         this.dataSource = dataSource;
         this.json = json;
@@ -68,13 +80,14 @@ final class HttpEndpoints {
         this.jdbc = healthTemplate;
         this.worker = new WorkerEndpoints(scheduler, json);
         this.management = new ManagementEndpoints(scheduler.governance(), json);
+        this.sessions = new ConsoleSessionManager(options, authenticator, sessionClock);
     }
 
     /**
      * 请求获得唯一写回句柄。异步领取只绑定完成回调，其他操作直接交付响应。
      *
      * @param request 聚合后的请求
-     * @param reply 写回完成或连接断开时结清
+     * @param reply   写回完成或连接断开时结清
      */
     void handle(FullHttpRequest request, ChannelPromise reply) {
         FullHttpResponse response;
@@ -118,8 +131,8 @@ final class HttpEndpoints {
     /**
      * 断连取消原始等待项，每次完成都移除断连监听，避免长连接积累已经结束的轮询。
      *
-     * @param poll 本次领取句柄
-     * @param reply 对应连接的写回承诺
+     * @param poll      本次领取句柄
+     * @param reply     对应连接的写回承诺
      * @param keepAlive 写回完成后是否允许复用连接
      */
     private void bindPoll(CompletableFuture<WorkerPollResponse> poll, ChannelPromise reply, boolean keepAlive) {
@@ -174,19 +187,56 @@ final class HttpEndpoints {
         if (HttpMethod.OPTIONS.equals(request.method()) && originAllowed(request)) {
             return noContent();
         }
-        authenticate(request, authenticator);
-        Object data = management.route(request, ManagementRequest.parse(request, uri));
-        return json.write(HttpResponseStatus.OK, new ApiResponse<>(true, data, null, null, UUID.randomUUID().toString()));
+        String rawPath = uri.getRawPath();
+        Map<String, String> headers = collectHeaders(request);
+        if (ConsoleSessionManager.SESSION_PATH.equals(rawPath)) {
+            if (!HttpMethod.GET.equals(request.method())) {
+                throw new WindProtocolException(ProtocolErrorCode.METHOD_NOT_ALLOWED, "会话探测端点只支持 GET");
+            }
+            return okEnvelope(sessions.inspect(request, headers));
+        }
+        if (ConsoleSessionManager.LOGIN_PATH.equals(rawPath)) {
+            if (!HttpMethod.POST.equals(request.method())) {
+                throw new WindProtocolException(ProtocolErrorCode.METHOD_NOT_ALLOWED, "会话登录端点只支持 POST");
+            }
+            ConsoleSessionManager.LoginRequest credentials = json.read(request, ConsoleSessionManager.LoginRequest.class);
+            try {
+                return okEnvelope(sessions.login(credentials));
+            } catch (WindProtocolException unauthorized) {
+                if (unauthorized.getProtocolErrorCode() == ProtocolErrorCode.UNAUTHORIZED) {
+                    scheduler.metrics().recordHttpRejected(ServerMetrics.RejectReason.UNAUTHORIZED);
+                }
+                throw unauthorized;
+            }
+        }
+        String verifiedOperator;
+        try {
+            verifiedOperator = sessions.authenticateManagement(headers);
+        } catch (WindProtocolException unauthorized) {
+            scheduler.metrics().recordHttpRejected(ServerMetrics.RejectReason.UNAUTHORIZED);
+            throw unauthorized;
+        }
+        Object data = management.route(request, ManagementRequest.parse(request, uri, verifiedOperator));
+        return okEnvelope(data);
+    }
+
+    private FullHttpResponse okEnvelope(@Nullable Object data) {
+        String traceId = UUID.randomUUID().toString().replace("-", "");
+        return json.write(HttpResponseStatus.OK, new ApiResponse<>(true, data, null, null, traceId));
     }
 
     private void authenticate(HttpRequest request, WindTransportAuthenticator guard) {
-        Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        request.headers().iteratorAsString().forEachRemaining(entry ->
-                headers.merge(entry.getKey(), entry.getValue(), (left, right) -> left + "," + right));
-        if (!guard.verify(headers)) {
+        if (!guard.verify(collectHeaders(request))) {
             scheduler.metrics().recordHttpRejected(ServerMetrics.RejectReason.UNAUTHORIZED);
             throw new WindProtocolException(ProtocolErrorCode.UNAUTHORIZED, "传输凭证无效");
         }
+    }
+
+    private static Map<String, String> collectHeaders(HttpRequest request) {
+        Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        request.headers().iteratorAsString().forEachRemaining(entry ->
+                headers.merge(entry.getKey(), entry.getValue(), (left, right) -> left + "," + right));
+        return headers;
     }
 
     private boolean originAllowed(HttpRequest request) {
@@ -197,7 +247,7 @@ final class HttpEndpoints {
     /**
      * 管理接口的响应和传输层提前拒绝的请求都应向已配置来源返回跨域头。
      *
-     * @param request 原始请求头
+     * @param request  原始请求头
      * @param response 待写回的响应
      */
     void applyCors(HttpRequest request, FullHttpResponse response) {
@@ -218,8 +268,8 @@ final class HttpEndpoints {
     /**
      * 异步交给连接所属的事件循环写回，短连接仅在写回结束后关闭。
      *
-     * @param reply 本次请求的写回句柄
-     * @param response 转交给 Netty 释放的响应
+     * @param reply     本次请求的写回句柄
+     * @param response  转交给 Netty 释放的响应
      * @param keepAlive 是否允许复用连接
      */
     static void send(ChannelPromise reply, FullHttpResponse response, boolean keepAlive) {

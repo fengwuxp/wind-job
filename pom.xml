@@ -19,6 +19,7 @@
 
     <properties>
         <revision>1.0.0-SNAPSHOT</revision>
+        <wind-middleware.version>4.1.0-SNAPSHOT</wind-middleware.version>
     </properties>
 
     <modules>

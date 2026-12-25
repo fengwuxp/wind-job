@@ -3,6 +3,7 @@ package com.wind.job.server.http;
 import com.wind.job.core.protocol.WindTransportAuthenticator;
 import com.wind.job.core.protocol.enums.ProtocolErrorCode;
 import com.wind.job.server.ServerOptions;
+import com.wind.job.server.clock.WindAuthoritativeClock;
 import com.wind.job.server.observability.ServerMetrics;
 import com.wind.job.server.service.Scheduler;
 import com.wind.job.server.service.WindJobLongPollBroker;
@@ -95,6 +96,13 @@ public final class NettyHttpServerTransport implements AutoCloseable {
     public NettyHttpServerTransport(ServerOptions options, Scheduler scheduler, JsonMapper mapper,
                                     WindTransportAuthenticator authenticator, DataSource dataSource,
                                     int maxRequests, @Nullable String allowedOrigin) {
+        this(options, scheduler, mapper, authenticator, dataSource, maxRequests, allowedOrigin, java.time.Instant::now);
+    }
+
+    public NettyHttpServerTransport(ServerOptions options, Scheduler scheduler, JsonMapper mapper,
+                                    WindTransportAuthenticator authenticator, DataSource dataSource,
+                                    int maxRequests, @Nullable String allowedOrigin,
+                                    WindAuthoritativeClock clock) {
         this.requestedHost = options.host();
         this.requestedPort = options.port();
         this.maxRequests = maxRequests;
@@ -103,9 +111,9 @@ public final class NettyHttpServerTransport implements AutoCloseable {
         this.metrics = scheduler.metrics();
         this.json = new HttpJson(mapper);
         this.slots = new Semaphore(maxRequests);
-        this.endpoints = new HttpEndpoints(scheduler, json, authenticator,
+        this.endpoints = new HttpEndpoints(options, scheduler, json, authenticator,
                 options.metricsAuthenticator(authenticator), dataSource, allowedOrigin,
-                () -> Math.max(0, this.maxRequests - this.slots.availablePermits()));
+                () -> Math.max(0, this.maxRequests - this.slots.availablePermits()), clock);
     }
 
     public synchronized void start() throws IOException {

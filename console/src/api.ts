@@ -1,15 +1,62 @@
-import type { ApiResponse, Parameters } from './types';
+import type { ApiResponse, LoginResult, Parameters, SessionState } from './types';
 
 const origin = (import.meta.env.VITE_WIND_JOB_API_ORIGIN ?? '').replace(/\/$/, '');
 const base = origin + '/wind-job/api/v1';
-let accessToken = '';
 
-// 仅在当前页面内存中保存，空串表示清除。
-export function setAccessToken(value: string) {
-  if (value && !/^[\x21-\x7e]+$/.test(value)) {
-    throw new Error('访问令牌只能包含可见的 ASCII 字符，不能含空格。');
+const SESSION_TOKEN_KEY = 'wind.job.console.token';
+const OPERATOR_NAME_KEY = 'wind.job.console.operator';
+
+let sessionToken = readStorage(typeof sessionStorage === 'undefined' ? null : sessionStorage, SESSION_TOKEN_KEY);
+let operatorSignature = readStorage(typeof localStorage === 'undefined' ? null : localStorage, OPERATOR_NAME_KEY) || 'console';
+let unauthorizedListener: (() => void) | null = null;
+
+function readStorage(storage: Storage | null, key: string): string {
+  try {
+    return storage?.getItem(key) ?? '';
+  } catch {
+    return '';
   }
-  accessToken = value;
+}
+
+function writeStorage(storage: Storage | null, key: string, value: string) {
+  try {
+    if (value) {
+      storage?.setItem(key, value);
+    } else {
+      storage?.removeItem(key);
+    }
+  } catch {
+    // 隐私模式禁用存储时保持内存态运行。
+  }
+}
+
+export function setSessionToken(value: string) {
+  if (value && !/^[\x21-\x7e]+$/.test(value)) {
+    throw new Error('会话凭证格式无效。');
+  }
+  sessionToken = value;
+  writeStorage(typeof sessionStorage === 'undefined' ? null : sessionStorage, SESSION_TOKEN_KEY, value);
+}
+
+export function getSessionToken(): string {
+  return sessionToken;
+}
+
+export function getOperatorSignature(): string {
+  return operatorSignature;
+}
+
+export function setOperatorSignature(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed || Array.from(trimmed).length > 128 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('操作人署名需为 1 到 128 个非空白字符，且不含控制字符。');
+  }
+  operatorSignature = trimmed;
+  writeStorage(typeof localStorage === 'undefined' ? null : localStorage, OPERATOR_NAME_KEY, trimmed);
+}
+
+export function onUnauthorized(listener: (() => void) | null) {
+  unauthorizedListener = listener;
 }
 
 export class ApiError extends Error {
@@ -29,17 +76,30 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   signal?.addEventListener('abort', abort);
   try {
     const response = await fetch(base + path, {
-      method, cache: 'no-store', redirect: 'error', signal: controller.signal,
+      method,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: controller.signal,
       headers: {
         Accept: 'application/json',
-        ...(accessToken && { Authorization: 'Bearer ' + accessToken }),
-        ...(method !== 'GET' && { 'X-Operator': 'console' }),
+        ...(sessionToken && { Authorization: 'Bearer ' + sessionToken }),
+        ...(operatorSignature && { 'X-Operator': operatorSignature }),
         ...(body !== undefined && { 'Content-Type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.status === 401) {
-      throw new ApiError('访问令牌缺失或无效（401）。请在顶栏「访问令牌」中设置后重试。', 401, 'UNAUTHORIZED');
+      let msg = '登录会话已过期或凭证无效，请重新认证。';
+      try {
+        const errBody = (await response.json()) as Partial<ApiResponse<unknown>>;
+        if (errBody?.errorMessage) msg = errBody.errorMessage;
+      } catch {
+        // 保留默认提示
+      }
+      if (path !== '/session/login' && path !== '/session') {
+        unauthorizedListener?.();
+      }
+      throw new ApiError(msg, 401, 'UNAUTHORIZED');
     }
     const result: ApiResponse<T> = await response.json();
     if (!response.ok || result?.success !== true) {
@@ -51,7 +111,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
     return result.data;
   } catch (error) {
     if (error instanceof ApiError || signal?.aborted) throw error;
-    const detail = method === 'GET' ? '请检查连接后重试。' : '提交结果未知，请先核对运行历史或审计记录。';
+    const detail = method === 'GET' ? '请检查网络连接后重试。' : '提交结果未知，请先核对运行历史或审计记录。';
     throw new Error('未收到有效的调度服务响应。' + detail);
   } finally {
     signal?.removeEventListener('abort', abort);
@@ -59,19 +119,56 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   }
 }
 
+export function fetchSession(signal?: AbortSignal) {
+  return api<SessionState>('/session', 'GET', undefined, signal);
+}
+
+export async function loginConsole(username: string, password: string): Promise<LoginResult> {
+  const result = await api<LoginResult>('/session/login', 'POST', { username, password });
+  setSessionToken(result.token);
+  setOperatorSignature(result.operator);
+  return result;
+}
+
+export function logoutConsole() {
+  setSessionToken('');
+}
+
 export function segment(value: string) {
-  if (value === '.' || value === '..') throw new Error('网页路径不支持单独的 . 或 .. 标识。');
+  if (value === '.' || value === '..') throw new Error('路径标识不支持单独的 . 或 ..。');
   return encodeURIComponent(value);
 }
 
-export const appPath = (app: string) => '/apps/' + segment(app);
-export const jobPath = (app: string, jobCode: string) => appPath(app) + '/jobs/' + segment(jobCode);
-export const runPath = (app: string, runId: string) => appPath(app) + '/runs/' + segment(runId);
+export function validateNamespace(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64 || trimmed === '.' || trimmed === '..' || !/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+    throw new Error('命名空间需为 1 到 64 个字母、数字、点、下划线或短横线（不能为 . 或 ..）。');
+  }
+  return trimmed;
+}
+
+export const namespaceAppsPath = (namespace: string) =>
+  '/namespaces/' + segment(validateNamespace(namespace)) + '/apps';
+
+export const namespaceAppSummariesPath = (namespace: string) =>
+  '/namespaces/' + segment(validateNamespace(namespace)) + '/app-summaries';
+
+export const scopePath = (namespace: string, app: string) =>
+  '/namespaces/' + segment(validateNamespace(namespace)) + '/apps/' + segment(app);
+
+export const jobPath = (namespace: string, app: string, jobCode: string) =>
+  scopePath(namespace, app) + '/jobs/' + segment(jobCode);
+
+export const runPath = (namespace: string, app: string, runId: string) =>
+  scopePath(namespace, app) + '/runs/' + segment(runId);
 
 export function identifier(value: string, label: string, inPath = true) {
-  if (!value.trim() || Array.from(value).length > 256) throw new Error(label + '必须为 1 到 256 个非空白字符。');
-  if (inPath) segment(value);
-  return value;
+  const trimmed = value.trim();
+  if (!trimmed || Array.from(trimmed).length > 256) {
+    throw new Error(label + '必须为 1 到 256 个非空白字符。');
+  }
+  if (inPath) segment(trimmed);
+  return trimmed;
 }
 
 export function requestId() {
@@ -81,11 +178,16 @@ export function requestId() {
 
 export function parseParameters(value: string, label: string): Parameters {
   let parsed: unknown;
-  try { parsed = JSON.parse(value.trim() || '{}'); }
-  catch { throw new Error(label + '需要有效的 JSON，例如 {"limit":100}。'); }
+  try {
+    parsed = JSON.parse(value.trim() || '{}');
+  } catch {
+    throw new Error(label + '需要有效的 JSON，例如 {"limit":100}。');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(label + '必须是 JSON 对象。');
   }
-  if (Object.values(parsed).includes(null)) throw new Error(label + '的顶层键值不能为 null。');
+  if (Object.values(parsed).includes(null)) {
+    throw new Error(label + '的顶层键值不能为 null。');
+  }
   return parsed as Parameters;
 }

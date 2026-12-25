@@ -2,9 +2,11 @@ package com.wind.job.spring.boot;
 
 import com.wind.job.client.HttpWindJobClient;
 import com.wind.job.client.WindJobExecutionInterceptor;
+import com.wind.job.client.WindJobLogCollector;
 import com.wind.job.client.WindJobWorker;
 import com.wind.job.core.WindJobHandler;
 import com.wind.job.core.client.WindJobClient;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.WindTransportAuthenticator;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
@@ -27,7 +29,8 @@ import java.util.Set;
  *
  * <p>装配契约与生命周期顺序：
  * <ul>
- *   <li>配置 {@code wind.job.server-url} 后默认注册 {@link WindTransportAuthenticator} 与 {@link WindJobClient}，宿主自定义同类 Bean 优先；</li>
+ *   <li>配置 {@code wind.job.server-url} 后默认注册 {@link WindTransportAuthenticator}、{@link WindJobLogCollector} 与 {@link WindJobClient}，宿主自定义同类 Bean 优先；</li>
+ *   <li>未显式配置 {@code wind.job.namespace} 时，优先采用首个满足命名空间格式约束的 {@code spring.profiles.active}，无生效环境时回退至 {@code default}；</li>
  *   <li>容器中存在任一 {@link WindJobHandler}（含 {@code WindJob}、{@code WindCursorJobHandler}）Bean 时自动构建 {@link WindJobWorker}，
  *       并按 Spring 顺序织入所有 {@link WindJobExecutionInterceptor} Bean；</li>
  *   <li>通过 {@link SmartLifecycle} 最高阶段（{@link Integer#MAX_VALUE}）驱动 Worker 在所有业务依赖就绪后最后启动、在容器停机销毁数据源等基础设施前最先排空并主动归还未完成分片租约。</li>
@@ -52,20 +55,31 @@ public class WindJobAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
+    WindJobLogCollector windJobLogCollector(WindJobProperties properties) {
+        return properties.isLogCaptureEnabled()
+                ? WindJobLogCollector.autoDetect()
+                : WindJobLogCollector.noop();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
     WindJobClient windJobClient(WindJobProperties properties, Environment environment,
                                 WindTransportAuthenticator authenticator) {
-        return new HttpWindJobClient(properties.getServerUrl(), appCode(properties, environment), authenticator,
-                properties.getConnectionRotationInterval());
+        return new HttpWindJobClient(properties.getServerUrl(), resolveNamespace(properties, environment),
+                appCode(properties, environment), authenticator, properties.getConnectionRotationInterval());
     }
 
     @Bean
     @ConditionalOnBean(WindJobHandler.class)
     @ConditionalOnMissingBean
     WindJobWorker windJobWorker(WindJobProperties properties, Environment environment,
-                                WindTransportAuthenticator authenticator, List<WindJobHandler> handlers,
+                                WindTransportAuthenticator authenticator, WindJobLogCollector logCollector,
+                                List<WindJobHandler> handlers,
                                 ObjectProvider<WindJobExecutionInterceptor> interceptors) {
         WindJobWorker.Builder builder = WindJobWorker.builder(properties.getServerUrl(), appCode(properties, environment))
+                .namespace(resolveNamespace(properties, environment))
                 .authenticator(authenticator)
+                .logCollector(logCollector)
                 .activeProfiles(Set.of(environment.getActiveProfiles()))
                 .capacity(properties.getCapacity())
                 .virtualThreads(properties.isVirtualThreads())
@@ -90,6 +104,20 @@ public class WindJobAutoConfiguration {
     @ConditionalOnMissingBean(name = "windJobWorkerLifecycle")
     SmartLifecycle windJobWorkerLifecycle(WindJobWorker worker) {
         return new WorkerLifecycle(worker);
+    }
+
+    static String resolveNamespace(WindJobProperties properties, Environment environment) {
+        String configured = properties.getNamespace();
+        if (configured != null) {
+            return ProtocolPreconditions.requireNamespace(configured.trim());
+        }
+        for (String profile : environment.getActiveProfiles()) {
+            String candidate = profile.trim();
+            if (ProtocolPreconditions.isValidNamespace(candidate)) {
+                return candidate;
+            }
+        }
+        return ProtocolPreconditions.DEFAULT_NAMESPACE;
     }
 
     private static String appCode(WindJobProperties properties, Environment environment) {

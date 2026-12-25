@@ -11,11 +11,18 @@ import com.wind.job.core.protocol.ShardAttemptId;
 import com.wind.job.core.protocol.ShardExecutionTask;
 import com.wind.job.core.protocol.WorkerCompleteRequest;
 import com.wind.job.core.protocol.enums.AttemptDirective;
+import com.wind.logging.logback.mask.MaskingMessageConverter;
+import com.wind.mask.MaskRuleGroup;
+import com.wind.mask.WindMasker;
+import com.wind.trace.WindTracer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -44,6 +51,12 @@ class WorkerExecutionTests {
     void testInterceptorSeesAttemptTraceAndRestoresOriginalAfterFailure() {
         List<Map<String, String>> observed = new ArrayList<>();
         WindJobExecutionInterceptor interceptor = (context, chain) -> {
+            assertEquals("sit", chain.namespace());
+            assertEquals("app", chain.appCode());
+            assertEquals(new ShardAttemptId("run", 1, 2), chain.attemptId());
+            assertEquals("execution", chain.traceId());
+            assertEquals("execution", WindTracer.TRACER.requireTraceId());
+            assertEquals("sit", WindTracer.TRACER.getContextVariables().get("wind.job.namespace"));
             observed.add(Map.of(
                     "traceId", String.valueOf(MDC.get("traceId")),
                     "jobCode", String.valueOf(MDC.get("wind.job.jobCode")),
@@ -72,8 +85,10 @@ class WorkerExecutionTests {
             MDC.put("wind.job.runId", null);
             MDC.remove("wind.job.shardIndex");
             try {
-                WorkerCompleteRequest result = execution().execute(handler, List.of(interceptor), new ThreadLocal<>());
+                WorkerCompleteRequest result = new ShardExecution("sit", "app", "worker", task(), timers, 30_000, 10_000)
+                        .execute(handler, List.of(interceptor), new ThreadLocal<>());
 
+                assertTrue(WindTracer.TRACER.currentContext().isEmpty());
                 assertEquals(List.of(expected, expected), observed);
                 assertEquals("previous", MDC.get("traceId"));
                 assertEquals("outer-job", MDC.get("wind.job.jobCode"));
@@ -208,6 +223,58 @@ class WorkerExecutionTests {
         JsonMapper mapper = JsonMapper.builder().build();
         ShardExecutionTask task = task();
         assertEquals(task, mapper.readValue(mapper.writeValueAsBytes(task), ShardExecutionTask.class));
+    }
+
+    @Test
+    void testWindLoggingMasksSensitiveArgumentsAndCheckedExceptionsUnwrapCleanly() throws Exception {
+        MaskingMessageConverter.LOG_MASK_RULE_REGISTRY.registerRule(
+                MaskRuleGroup.builder().form(CardPayload.class).of(WindMasker.ASTERISK, "cardNo").last());
+        ThreadLocal<AttemptLogBuffer> activeLogs = new ThreadLocal<>();
+        Logger logger = LoggerFactory.getLogger(WorkerExecutionTests.class);
+        try (AutoCloseable ignored = TraceLogInterceptor.attach(WindJobLogCollector.autoDetect(), activeLogs)) {
+            WindJobHandler maskingAndCheckedFailure = new WindJobHandler() {
+                @Override
+                public String getName() {
+                    return "handler";
+                }
+
+                @Override
+                public void execute(WindJobContext context) throws Exception {
+                    logger.info("同步持卡人账单 {}", new CardPayload("4111222233334444"));
+                    throw new IOException("上游清算通道超时");
+                }
+            };
+            WorkerCompleteRequest result = execution().execute(maskingAndCheckedFailure, List.of(), activeLogs);
+            assertEquals(AttemptStatus.FAILED, result.status());
+            assertTrue(result.retryable());
+            assertTrue(result.errorMessage().startsWith("java.io.IOException: 上游清算通道超时"), result.errorMessage());
+            assertTrue(result.logs().stream().anyMatch(line -> line.contains("同步持卡人账单") && line.contains("******")),
+                    () -> "应包含脱敏星号: " + result.logs());
+            assertFalse(result.logs().stream().anyMatch(line -> line.contains("4111222233334444")),
+                    () -> "敏感卡号必须经 MaskingMessageConverter 脱敏: " + result.logs());
+        } finally {
+            MaskingMessageConverter.LOG_MASK_RULE_REGISTRY.clearRules(CardPayload.class);
+        }
+
+        // noop 采集器不应向分片尝试缓冲写入任何日志事件
+        try (AutoCloseable ignored = TraceLogInterceptor.attach(WindJobLogCollector.noop(), activeLogs)) {
+            WorkerCompleteRequest silent = execution().execute(new Handler(ctx -> logger.info("不应被远程采集")),
+                    List.of(), activeLogs);
+            assertEquals(AttemptStatus.SUCCEEDED, silent.status());
+            assertTrue(silent.logs().isEmpty());
+        }
+    }
+
+    private static final class CardPayload {
+        private final String cardNo;
+
+        private CardPayload(String cardNo) {
+            this.cardNo = cardNo;
+        }
+
+        public String getCardNo() {
+            return cardNo;
+        }
     }
 
     private ShardExecution execution() {

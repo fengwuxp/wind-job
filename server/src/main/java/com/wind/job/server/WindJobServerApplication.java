@@ -171,7 +171,7 @@ public final class WindJobServerApplication implements AutoCloseable {
             Scheduler scheduler = Scheduler.create(store, clock, options.settings(), strategy, allocation, metrics, alerts);
             int maxRequests = Math.max(256, dataSource.getMaximumPoolSize() * ServerOptions.REQUESTS_PER_CONNECTION);
             http = new NettyHttpServerTransport(options, scheduler, mapper, authenticator, dataSource,
-                    maxRequests, options.allowedOrigin());
+                    maxRequests, options.allowedOrigin(), clock);
             long period = options.settings().pollCheckInterval().toMillis();
             loops.scheduleWithFixedDelay(
                     guard("触发", ServerMetrics.LoopName.TRIGGER_SCAN, metrics, scheduler.triggers()::fireDue),

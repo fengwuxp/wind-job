@@ -33,5 +33,17 @@
             <artifactId>logback-classic</artifactId>
             <optional>true</optional>
         </dependency>
+        <dependency>
+            <groupId>com.wind.middleware</groupId>
+            <artifactId>wind-tracer</artifactId>
+            <version>${wind-middleware.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.wind.middleware</groupId>
+            <artifactId>wind-logging</artifactId>
+            <version>${wind-middleware.version}</version>
+            <optional>true</optional>
+        </dependency>
     </dependencies>
 </project>

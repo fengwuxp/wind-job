@@ -6,6 +6,7 @@ import com.wind.job.core.definition.WindJobDefinition;
 import com.wind.job.core.definition.WindJobTrigger;
 import com.wind.job.core.exception.WindJobException;
 import com.wind.job.core.protocol.JobRegistration;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.WindTransportAuthenticator;
 import com.wind.job.core.protocol.WorkerRegisterRequest;
 import org.jspecify.annotations.NullMarked;
@@ -48,6 +49,7 @@ public final class WindJobWorker implements AutoCloseable {
     private final WorkerHeartbeatSession session;
     private final WorkerPollLoop polls;
     private final Duration shutdownAwaitTimeout;
+    private final WindJobLogCollector logCollector;
     private final ThreadLocal<AttemptLogBuffer> activeLogs = new ThreadLocal<>();
     private final ExecutorService executor;
     private final boolean ownsExecutor;
@@ -59,6 +61,7 @@ public final class WindJobWorker implements AutoCloseable {
     private WindJobWorker(Builder builder) {
         this.registration = builder.registration();
         this.shutdownAwaitTimeout = builder.shutdownAwaitTimeout;
+        this.logCollector = builder.logCollector;
         this.transport = builder.resolveTransport();
         this.session = new WorkerHeartbeatSession(transport, registration, builder.heartbeatInterval);
         this.ownsExecutor = builder.executor == null;
@@ -68,10 +71,10 @@ public final class WindJobWorker implements AutoCloseable {
     }
 
     /**
-     * 为一个应用构造 Worker。
+     * 为一个应用构造 Worker（默认命名空间为 {@code default}，可通过 {@link Builder#namespace(String)} 指定）。
      *
      * @param serverUrls 逗号分隔的调度服务地址
-     * @param appCode 应用编码，最多 256 字符
+     * @param appCode    应用编码，最多 256 字符
      * @return 当前进程独占的构建器
      */
     public static Builder builder(String serverUrls, String appCode) {
@@ -81,7 +84,7 @@ public final class WindJobWorker implements AutoCloseable {
     /**
      * 首次注册遇通信失败或服务端暂不可用时转入后台重试，注册成功后才领取分片。重复启动无副作用。
      *
-     * @throws WindJobException 注册被明确拒绝或首次请求被中断
+     * @throws WindJobException      注册被明确拒绝或首次请求被中断
      * @throws IllegalStateException 已关闭
      */
     public synchronized void start() {
@@ -92,13 +95,22 @@ public final class WindJobWorker implements AutoCloseable {
             return;
         }
         session.start();
-        capture = TraceLogInterceptor.attach(activeLogs);
+        capture = TraceLogInterceptor.attach(logCollector, activeLogs);
         polls.start();
         started = true;
     }
 
     /**
-     * 获取当前 Worker 进程在应用内的唯一节点标识。
+     * 获取当前 Worker 所属的命名空间标识。
+     *
+     * @return 命名空间标识
+     */
+    public String getNamespace() {
+        return registration.namespace();
+    }
+
+    /**
+     * 获取当前 Worker 进程在命名空间与应用内的唯一节点标识。
      *
      * @return 节点标识
      */
@@ -150,6 +162,7 @@ public final class WindJobWorker implements AutoCloseable {
         private final Map<String, WindJobHandler> handlers = new LinkedHashMap<>();
         private final List<WindJobExecutionInterceptor> interceptors = new ArrayList<>();
 
+        private String namespace = ProtocolPreconditions.DEFAULT_NAMESPACE;
         private @Nullable String workerId;
         private int capacity = 4;
         private boolean virtualThreads = true;
@@ -160,11 +173,24 @@ public final class WindJobWorker implements AutoCloseable {
         private @Nullable Duration heartbeatInterval;
         private Duration shutdownAwaitTimeout = Duration.ofSeconds(30);
         private WindTransportAuthenticator authenticator = new WindTransportAuthenticator.Noop();
+        private WindJobLogCollector logCollector = WindJobLogCollector.autoDetect();
         private @Nullable WindWorkerTransport transport;
 
         private Builder(String serverUrls, String appCode) {
             this.serverUrls = serverUrls;
             this.appCode = identifier(appCode, "appCode", 256);
+        }
+
+        /**
+         * 指定当前 Worker 注册与领取分片所属的命名空间（缺省为 {@code default}）。
+         *
+         * @param namespace 命名空间标识（1..64 个 {@code [A-Za-z0-9._-]} 字符，禁止 {@code .} 与 {@code ..}）
+         * @return 当前构建器
+         * @throws IllegalArgumentException 命名空间格式非法
+         */
+        public Builder namespace(String namespace) {
+            this.namespace = ProtocolPreconditions.requireNamespace(namespace);
+            return this;
         }
 
         /**
@@ -183,7 +209,7 @@ public final class WindJobWorker implements AutoCloseable {
         }
 
         /**
-         * 注册业务拦截器，排在框架日志拦截器之后。
+         * 注册业务拦截器，排在框架追踪与日志拦截器之后。
          *
          * @param interceptor 可并发执行的拦截器
          * @return 当前构建器
@@ -194,7 +220,18 @@ public final class WindJobWorker implements AutoCloseable {
         }
 
         /**
-         * 设置启动环境。与代码作业忽略列表有交集时仅跳过定义同步。
+         * 替换或关闭分片尝试增量日志采集器（默认 {@link WindJobLogCollector#autoDetect()}，可通过 {@link WindJobLogCollector#noop()} 关闭）。
+         *
+         * @param logCollector 日志采集扩展实现
+         * @return 当前构建器
+         */
+        public Builder logCollector(WindJobLogCollector logCollector) {
+            this.logCollector = logCollector;
+            return this;
+        }
+
+        /**
+         * 设置启动环境。与代码任务忽略列表有交集时仅跳过定义同步。
          *
          * @param activeProfiles 生效的环境名集合
          * @return 当前构建器
@@ -259,12 +296,12 @@ public final class WindJobWorker implements AutoCloseable {
         /**
          * 指定进程身份。未设置时使用随机 UUID。
          *
-         * @param workerId 应用内唯一的进程标识，重启后应更换
+         * @param workerId 命名空间与应用内唯一的进程标识，重启后应更换
          * @return 当前构建器
-         * @throws IllegalArgumentException 标识空白或超过 512 字符
+         * @throws IllegalArgumentException 标识空白或超过 448 字符
          */
         public Builder workerId(String workerId) {
-            this.workerId = identifier(workerId, "workerId", 512);
+            this.workerId = identifier(workerId, "workerId", ProtocolPreconditions.MAX_WORKER_ID_LENGTH);
             return this;
         }
 
@@ -339,7 +376,7 @@ public final class WindJobWorker implements AutoCloseable {
          * 冻结当前配置并分配执行资源，调用 start 后才对外注册。
          *
          * @return 未启动的 Worker
-         * @throws IllegalArgumentException 缺少处理器、代码定义非法或出现重复作业
+         * @throws IllegalArgumentException 缺少处理器、代码定义非法或出现重复任务
          */
         public WindJobWorker build() {
             return new WindJobWorker(this);
@@ -374,7 +411,7 @@ public final class WindJobWorker implements AutoCloseable {
                     validate(definition);
                     JobRegistration entry = new JobRegistration(definition, job.isOverwrite());
                     if (jobs.putIfAbsent(entry.definition().jobCode(), entry) != null) {
-                        throw new IllegalArgumentException("代码作业编码重复 " + entry.definition().jobCode());
+                        throw new IllegalArgumentException("代码任务编码重复 " + entry.definition().jobCode());
                     }
                 }
             }
@@ -382,7 +419,8 @@ public final class WindJobWorker implements AutoCloseable {
             if (processId == null) {
                 processId = UUID.randomUUID().toString();
             }
-            return new WorkerRegisterRequest(appCode, processId, handlers.keySet(), capacity, List.copyOf(jobs.values()));
+            return new WorkerRegisterRequest(namespace, appCode, processId, handlers.keySet(), capacity,
+                    List.copyOf(jobs.values()));
         }
 
         /**
@@ -393,7 +431,7 @@ public final class WindJobWorker implements AutoCloseable {
          */
         private void validate(WindJobDefinition definition) {
             if (!handlers.containsKey(definition.handlerName())) {
-                throw new IllegalArgumentException("代码作业未声明对应处理器 " + definition.handlerName());
+                throw new IllegalArgumentException("代码任务未声明对应处理器 " + definition.handlerName());
             }
             WindJobTrigger trigger = definition.trigger();
             if (WindJobTrigger.TYPE_CRON.equals(trigger.type())) {

@@ -9,6 +9,7 @@ import org.jspecify.annotations.Nullable;
 import java.net.URI;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -26,6 +27,8 @@ import java.util.Map;
  * @param alertWebhookUrl    异常终态告警 HTTP(S) Webhook 地址，为空时不启用内置 Webhook 告警
  * @param alertWebhookSecret 内置 Webhook 的可选 HMAC-SHA256 签名密钥，为空时不附加签名头
  * @param metricsAuthToken   可选的 {@code GET /metrics} 独立只读 Bearer 令牌，配置后仅允许抓取指标而不能调用管理与 Worker 接口
+ * @param consoleUsers       可选的控制台登录账号与口令映射（人机凭证分离），为空时沿用 {@code authToken} 或内网免密模式
+ * @param traceUrlTemplate   可选的外部链路追踪跳转地址模板（必须以 {@code http://} 或 {@code https://} 开头且包含 {@code {traceId}}）
  * @author wuxp
  * @since 2026-12-23
  */
@@ -34,7 +37,8 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
                             @Nullable String jdbcPassword, SchedulerSettings settings,
                             @Nullable Integer maxDbPoolSize, @Nullable String allowedOrigin,
                             @Nullable String authToken, @Nullable URI alertWebhookUrl,
-                            @Nullable String alertWebhookSecret, @Nullable String metricsAuthToken) {
+                            @Nullable String alertWebhookSecret, @Nullable String metricsAuthToken,
+                            Map<String, String> consoleUsers, @Nullable String traceUrlTemplate) {
 
     public static final String DEFAULT_JDBC_URL = "jdbc:h2:file:./data/wind-job";
     static final int REQUESTS_PER_CONNECTION = 16;
@@ -67,16 +71,20 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
                 throw new IllegalArgumentException("配置 alertWebhookSecret 时必须同时指定 alertWebhookUrl");
             }
         }
+        consoleUsers = validateConsoleUsers(consoleUsers);
+        if (traceUrlTemplate != null) {
+            validateTraceUrlTemplate(traceUrlTemplate);
+        }
     }
 
     public ServerOptions(int port, String jdbcUrl, @Nullable String jdbcUser, @Nullable String jdbcPassword,
                          SchedulerSettings settings) {
-        this(null, port, jdbcUrl, jdbcUser, jdbcPassword, settings, null, null, null, null, null, null);
+        this(null, port, jdbcUrl, jdbcUser, jdbcPassword, settings, null, null, null, null, null, null, Map.of(), null);
     }
 
     public ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nullable String jdbcUser,
                          @Nullable String jdbcPassword, SchedulerSettings settings) {
-        this(host, port, jdbcUrl, jdbcUser, jdbcPassword, settings, null, null, null, null, null, null);
+        this(host, port, jdbcUrl, jdbcUser, jdbcPassword, settings, null, null, null, null, null, null, Map.of(), null);
     }
 
     public ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nullable String jdbcUser,
@@ -84,7 +92,7 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
                          @Nullable Integer maxDbPoolSize, @Nullable String allowedOrigin,
                          @Nullable String authToken) {
         this(host, port, jdbcUrl, jdbcUser, jdbcPassword, settings, maxDbPoolSize, allowedOrigin, authToken,
-                null, null, null);
+                null, null, null, Map.of(), null);
     }
 
     public ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nullable String jdbcUser,
@@ -93,7 +101,16 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
                          @Nullable String authToken, @Nullable URI alertWebhookUrl,
                          @Nullable String alertWebhookSecret) {
         this(host, port, jdbcUrl, jdbcUser, jdbcPassword, settings, maxDbPoolSize, allowedOrigin, authToken,
-                alertWebhookUrl, alertWebhookSecret, null);
+                alertWebhookUrl, alertWebhookSecret, null, Map.of(), null);
+    }
+
+    public ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nullable String jdbcUser,
+                         @Nullable String jdbcPassword, SchedulerSettings settings,
+                         @Nullable Integer maxDbPoolSize, @Nullable String allowedOrigin,
+                         @Nullable String authToken, @Nullable URI alertWebhookUrl,
+                         @Nullable String alertWebhookSecret, @Nullable String metricsAuthToken) {
+        this(host, port, jdbcUrl, jdbcUser, jdbcPassword, settings, maxDbPoolSize, allowedOrigin, authToken,
+                alertWebhookUrl, alertWebhookSecret, metricsAuthToken, Map.of(), null);
     }
 
     /**
@@ -136,23 +153,25 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
     }
 
     /**
-     * 诊断信息不包含数据库地址、账号、密码、访问令牌或 Webhook 地址与密钥。
+     * 诊断信息不包含数据库地址、账号、密码、访问令牌、控制台口令或 Webhook 地址与密钥。
      */
     @Override
     public String toString() {
         return "ServerOptions[host=" + host + ", port=" + port + ", settings=" + settings
                 + ", maxDbPoolSize=" + maxDbPoolSize + ", allowedOrigin=" + allowedOrigin
                 + ", bearerEnabled=" + (authToken != null)
+                + ", consoleUsersCount=" + consoleUsers.size()
                 + ", metricsBearerEnabled=" + (metricsAuthToken != null)
-                + ", alertWebhookEnabled=" + (alertWebhookUrl != null) + "]";
+                + ", alertWebhookEnabled=" + (alertWebhookUrl != null)
+                + ", traceUrlConfigured=" + (traceUrlTemplate != null) + "]";
     }
 
     /**
-     * 从环境变量读取监听、数据库、连接池、跨域、鉴权、告警 Webhook 及核心调度周期配置。
+     * 从环境变量读取监听、数据库、连接池、跨域、鉴权、控制台账号、告警 Webhook、链路跳转模板及核心调度周期配置。
      *
      * @param env 环境变量映射
      * @return 启动参数
-     * @throws IllegalArgumentException 监听、连接池、跨域来源、令牌、告警配置或调度参数非法
+     * @throws IllegalArgumentException 监听、连接池、跨域来源、令牌、控制台账号、告警配置或调度参数非法
      */
     public static ServerOptions fromEnvironment(Map<String, String> env) {
         String host = trimToNull(env.get("WIND_JOB_HOST"));
@@ -164,6 +183,8 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
         String metricsAuthToken = env.get("WIND_JOB_METRICS_AUTH_TOKEN");
         URI alertWebhookUrl = parseWebhookUrl(env.get("WIND_JOB_ALERT_WEBHOOK_URL"));
         String alertWebhookSecret = env.get("WIND_JOB_ALERT_WEBHOOK_SECRET");
+        Map<String, String> consoleUsers = parseConsoleUsers(env.get("WIND_JOB_CONSOLE_USERS"));
+        String traceUrlTemplate = parseTraceUrlTemplate(env.get("WIND_JOB_TRACE_URL_TEMPLATE"));
 
         SchedulerSettings defaults = SchedulerSettings.defaults();
         Duration lease = parseDuration(env, "WIND_JOB_LEASE_DURATION", defaults.leaseDuration());
@@ -176,7 +197,77 @@ public record ServerOptions(@Nullable String host, int port, String jdbcUrl, @Nu
 
         return new ServerOptions(host, port, jdbcUrl == null ? DEFAULT_JDBC_URL : jdbcUrl,
                 env.get("WIND_JOB_JDBC_USER"), env.get("WIND_JOB_JDBC_PASSWORD"), settings,
-                poolSize, allowedOrigin, authToken, alertWebhookUrl, alertWebhookSecret, metricsAuthToken);
+                poolSize, allowedOrigin, authToken, alertWebhookUrl, alertWebhookSecret, metricsAuthToken,
+                consoleUsers, traceUrlTemplate);
+    }
+
+    private static Map<String, String> parseConsoleUsers(@Nullable String raw) {
+        if (raw == null) {
+            return Map.of();
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("环境变量 WIND_JOB_CONSOLE_USERS 不能为空白");
+        }
+        Map<String, String> parsed = new LinkedHashMap<>();
+        for (String pair : trimmed.split(",", -1)) {
+            String item = pair.trim();
+            int sep = item.indexOf(':');
+            if (sep <= 0 || sep == item.length() - 1) {
+                throw new IllegalArgumentException("WIND_JOB_CONSOLE_USERS 格式必须为 user1:secret1,user2:secret2");
+            }
+            String username = item.substring(0, sep).trim();
+            String secret = item.substring(sep + 1);
+            if (parsed.putIfAbsent(username, secret) != null) {
+                throw new IllegalArgumentException("WIND_JOB_CONSOLE_USERS 存在重复用户名: " + username);
+            }
+        }
+        return validateConsoleUsers(parsed);
+    }
+
+    private static Map<String, String> validateConsoleUsers(Map<String, String> users) {
+        if (users.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> normalized = new LinkedHashMap<>(users.size());
+        for (Map.Entry<String, String> entry : users.entrySet()) {
+            String username = entry.getKey().trim();
+            String secret = entry.getValue();
+            if (username.isEmpty() || username.codePointCount(0, username.length()) > 128) {
+                throw new IllegalArgumentException("控制台用户名长度必须在 1 到 128 字符之间");
+            }
+            if (username.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7f || ch == ':')) {
+                throw new IllegalArgumentException("控制台用户名不能包含冒号或控制字符");
+            }
+            if (secret.isBlank() || !secret.equals(secret.trim())
+                    || secret.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7f)) {
+                throw new IllegalArgumentException("控制台口令不能为空白、含首尾空格或包含控制字符");
+            }
+            if (normalized.putIfAbsent(username, secret) != null) {
+                throw new IllegalArgumentException("控制台用户名重复: " + username);
+            }
+        }
+        return Map.copyOf(normalized);
+    }
+
+    private static @Nullable String parseTraceUrlTemplate(@Nullable String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("环境变量 WIND_JOB_TRACE_URL_TEMPLATE 不能为空白");
+        }
+        validateTraceUrlTemplate(trimmed);
+        return trimmed;
+    }
+
+    private static void validateTraceUrlTemplate(String template) {
+        boolean http = template.startsWith("http://") || template.startsWith("https://");
+        if (!http || !template.contains("{traceId}") || template.length() > 1024
+                || template.chars().anyMatch(ch -> ch <= 0x20 || ch == 0x7f)) {
+            throw new IllegalArgumentException("WIND_JOB_TRACE_URL_TEMPLATE 必须为包含 {traceId} 占位符的 HTTP(S) URL 模板");
+        }
     }
 
     private static @Nullable URI parseWebhookUrl(@Nullable String raw) {

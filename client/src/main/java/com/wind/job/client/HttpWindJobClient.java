@@ -6,6 +6,7 @@ import com.wind.job.core.client.WindJobView;
 import com.wind.job.core.definition.WindJobDefinition;
 import com.wind.job.core.enums.RerunScope;
 import com.wind.job.core.exception.WindJobException;
+import com.wind.job.core.protocol.ProtocolPreconditions;
 import com.wind.job.core.protocol.WindTransportAuthenticator;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -23,11 +24,11 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * 基于 JDK {@link java.net.http.HttpClient}（零 Netty 依赖）的线程安全作业管理客户端实现。
+ * 基于 JDK {@link java.net.http.HttpClient}（零 Netty 依赖）的线程安全任务管理客户端实现。
  *
  * <p>职责与容错边界：
  * <ul>
- *   <li>严格限定在构造绑定的单一应用（{@code appCode}）作用域内访问 {@code /wind-job/api/v1/apps/{appCode}} 管理契约；</li>
+ *   <li>严格限定在构造绑定的单一命名空间与应用（{@code namespace + appCode}）作用域内访问管理契约；</li>
  *   <li>每次写操作仅发送单次同步请求，网络超时或连接中断绝不自动重放写请求，防止产生非预期的重复触发或重跑；调用方如需重试应显式传入稳定 {@code requestId}；</li>
  *   <li>内置多 Server 副本故障切换与默认 3 分钟 HTTP 连接池平滑轮换，适配 Kubernetes Service 四层长连接负载均衡；实例不再使用时由调用方或容器调用 {@link #close()} 释放连接。</li>
  * </ul>
@@ -36,43 +37,96 @@ import java.util.Optional;
 public final class HttpWindJobClient implements WindJobClient, AutoCloseable {
 
     private final ServerConnection server;
+    private final String namespace;
     private final String basePath;
 
     /**
-     * 使用内网默认鉴权策略。
+     * 使用默认命名空间（{@code default}）与内网默认鉴权策略。
      *
      * @param serverUrls 逗号分隔的服务地址
-     * @param appCode 应用编码
+     * @param appCode    应用编码
      */
     public HttpWindJobClient(String serverUrls, String appCode) {
-        this(serverUrls, appCode, WindTransportAuthenticator.noop());
+        this(serverUrls, ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, WindTransportAuthenticator.noop(),
+                ServerConnection.DEFAULT_ROTATION);
     }
 
     /**
-     * 绑定应用并为每次请求单独写入凭证。
+     * 绑定指定命名空间与应用，使用内网默认鉴权策略。
      *
      * @param serverUrls 逗号分隔的服务地址
-     * @param appCode 应用编码，最多 256 字符
+     * @param namespace  命名空间标识
+     * @param appCode    应用编码
+     */
+    public HttpWindJobClient(String serverUrls, String namespace, String appCode) {
+        this(serverUrls, namespace, appCode, WindTransportAuthenticator.noop(), ServerConnection.DEFAULT_ROTATION);
+    }
+
+    /**
+     * 使用默认命名空间（{@code default}）绑定应用并为每次请求单独写入凭证。
+     *
+     * @param serverUrls    逗号分隔的服务地址
+     * @param appCode       应用编码，最多 256 字符
      * @param authenticator 并发安全的凭证提供方
-     * @throws IllegalArgumentException 服务地址或应用编码无效
      */
     public HttpWindJobClient(String serverUrls, String appCode, WindTransportAuthenticator authenticator) {
-        this(serverUrls, appCode, authenticator, ServerConnection.DEFAULT_ROTATION);
+        this(serverUrls, ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, authenticator,
+                ServerConnection.DEFAULT_ROTATION);
     }
 
     /**
-     * 按指定周期轮换管理请求的连接池，在途请求仍使用原连接完成。
+     * 绑定命名空间与应用并为每次请求单独写入凭证。
      *
-     * @param serverUrls 逗号分隔的服务地址
-     * @param appCode 应用编码，最多 256 字符
+     * @param serverUrls    逗号分隔的服务地址
+     * @param namespace     命名空间标识
+     * @param appCode       应用编码，最多 256 字符
      * @param authenticator 并发安全的凭证提供方
+     */
+    public HttpWindJobClient(String serverUrls, String namespace, String appCode,
+                             WindTransportAuthenticator authenticator) {
+        this(serverUrls, namespace, appCode, authenticator, ServerConnection.DEFAULT_ROTATION);
+    }
+
+    /**
+     * 使用默认命名空间（{@code default}）并按指定周期轮换管理请求的连接池。
+     *
+     * @param serverUrls       逗号分隔的服务地址
+     * @param appCode          应用编码，最多 256 字符
+     * @param authenticator    并发安全的凭证提供方
      * @param rotationInterval 连接池轮换周期
-     * @throws IllegalArgumentException 服务地址、应用编码无效或轮换周期非正
      */
     public HttpWindJobClient(String serverUrls, String appCode, WindTransportAuthenticator authenticator,
                              Duration rotationInterval) {
-        this.basePath = "/wind-job/api/v1/apps/" + segment(appCode);
+        this(serverUrls, ProtocolPreconditions.DEFAULT_NAMESPACE, appCode, authenticator, rotationInterval);
+    }
+
+    /**
+     * 绑定命名空间与应用并按指定周期轮换管理请求的连接池，在途请求仍使用原连接完成。
+     *
+     * @param serverUrls       逗号分隔的服务地址
+     * @param namespace        命名空间标识，1..64 个 {@code [A-Za-z0-9._-]} 字符
+     * @param appCode          应用编码，最多 256 字符
+     * @param authenticator    并发安全的凭证提供方
+     * @param rotationInterval 连接池轮换周期
+     * @throws IllegalArgumentException 服务地址、命名空间、应用编码无效或轮换周期非正
+     */
+    public HttpWindJobClient(String serverUrls, String namespace, String appCode,
+                             WindTransportAuthenticator authenticator, Duration rotationInterval) {
+        this.namespace = ProtocolPreconditions.requireNamespace(namespace);
+        String encodedApp = segment(appCode);
+        this.basePath = ProtocolPreconditions.DEFAULT_NAMESPACE.equals(this.namespace)
+                ? "/wind-job/api/v1/apps/" + encodedApp
+                : "/wind-job/api/v1/namespaces/" + segment(this.namespace) + "/apps/" + encodedApp;
         this.server = new ServerConnection(serverUrls, authenticator, rotationInterval);
+    }
+
+    /**
+     * 获取当前管理客户端绑定的命名空间标识。
+     *
+     * @return 命名空间标识
+     */
+    public String getNamespace() {
+        return namespace;
     }
 
     @Override

@@ -16,6 +16,12 @@
       "description": "璇玑 Server 地址，多个副本地址以英文逗号分隔。"
     },
     {
+      "name": "wind.job.namespace",
+      "type": "java.lang.String",
+      "sourceType": "com.wind.job.spring.boot.WindJobProperties",
+      "description": "当前所属命名空间（如 dev、sit、uat），未配置时优先取首个合法的 spring.profiles.active，无生效环境时回退为 default。"
+    },
+    {
       "name": "wind.job.app-code",
       "type": "java.lang.String",
       "sourceType": "com.wind.job.spring.boot.WindJobProperties",
@@ -25,7 +31,7 @@
       "name": "wind.job.worker-id",
       "type": "java.lang.String",
       "sourceType": "com.wind.job.spring.boot.WindJobProperties",
-      "description": "当前进程在应用内的唯一节点标识，未配置时启动自动生成随机 UUID。"
+      "description": "当前进程在命名空间与应用内的唯一节点标识，未配置时启动自动生成随机 UUID。"
     },
     {
       "name": "wind.job.auth-token",
@@ -46,6 +52,13 @@
       "sourceType": "com.wind.job.spring.boot.WindJobProperties",
       "defaultValue": true,
       "description": "是否默认使用虚拟线程执行业务分片；设为 false 时使用固定大小平台线程池。"
+    },
+    {
+      "name": "wind.job.log-capture-enabled",
+      "type": "java.lang.Boolean",
+      "sourceType": "com.wind.job.spring.boot.WindJobProperties",
+      "defaultValue": true,
+      "description": "是否开启分片尝试增量日志采集与上报；设为 false 时自动装配 WindJobLogCollector.noop()。"
     },
     {
       "name": "wind.job.heartbeat-interval",

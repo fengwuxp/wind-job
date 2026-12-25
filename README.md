@@ -34,7 +34,7 @@ curl -fsS http://127.0.0.1:8080/health
 npm --prefix console run dev
 ```
 
-打开 <http://127.0.0.1:8090>，输入应用编码。尚无 Worker 时可以保存作业和触发非广播运行，分片会等待匹配的节点。生产前端构建命令为 `npm --prefix console run build`。
+打开 <http://127.0.0.1:8090> 进入「应用管理」一屏巡检自动发现的应用，或预建新命名空间与应用。尚无 Worker 时可保存任务和触发非广播运行，分片会等待匹配的节点。生产前端构建命令为 `npm --prefix console run build`。
 
 | 配置 | 作用 |
 | --- | --- |
@@ -43,7 +43,9 @@ npm --prefix console run dev
 | `WIND_JOB_JDBC_USER`、`WIND_JOB_JDBC_PASSWORD` | 由运行环境提供数据库凭证 |
 | `WIND_JOB_DB_POOL_SIZE` | 可选，覆盖 HikariCP 最大连接数 |
 | `WIND_JOB_AUTH_TOKEN` | 启用管理与 Worker 共享 Bearer 鉴权。只填写令牌本身，使用不含空格的可见 ASCII 字符。显式空值或非法字符会使启动失败 |
+| `WIND_JOB_CONSOLE_USERS` | 可选，配置独立控制台登录账号口令（形如 `admin:secret1,oncall:secret2`），实现人机凭证分离与实名操作审计，签发仅限管理 API 的无状态短期 HMAC 会话票据 |
 | `WIND_JOB_METRICS_AUTH_TOKEN` | 可选，为 `GET /metrics` 配置独立的只读 Bearer 令牌（防止监控抓取端持有管理写权限）；未单独配置时沿用 `WIND_JOB_AUTH_TOKEN` |
+| `WIND_JOB_TRACE_URL_TEMPLATE` | 可选，配置外部全链路/日志平台跳转地址模板（含 `{traceId}` 占位符），供控制台日志抽屉一键外跳查询 |
 | `WIND_JOB_LEASE_DURATION`、`WIND_JOB_HEARTBEAT_INTERVAL`、`WIND_JOB_POLL_CHECK_INTERVAL` | ISO-8601 时长，至少 1 毫秒，默认分别为 `PT30S`、`PT10S`、`PT1S`。租约至少覆盖 3 个心跳周期 |
 | `WIND_JOB_HISTORY_RETENTION` | 已终结运行与审计保留时长，默认 `P7D`。设为 `none`、`off`、`0` 或零时长可禁用自动清理 |
 | `WIND_JOB_ALLOWED_ORIGIN` | 指定允许跨域访问管理 API 的完整前端来源，缺省使用同源代理 |
@@ -52,7 +54,7 @@ npm --prefix console run dev
 
 多副本使用同一 MySQL 8 库，如 `jdbc:mysql://mysql:3306/wind_job`。使用 InnoDB、16 KiB 页和 utf8mb4。启动时按数据库类型执行 [H2](server/src/main/resources/wind-job/schema-h2.sql) 或 [MySQL](server/src/main/resources/wind-job/schema-mysql.sql) 初始化脚本。容器镜像与部署参考清单见 [Server Dockerfile](server/Dockerfile)、[Console Dockerfile](console/Dockerfile)、[Docker Compose](deploy/docker-compose.yml) 及 [Kubernetes 清单](deploy/k8s.yaml)。请使用全新库，v2 不迁移旧表或旧接口。
 
-未配置令牌时使用 `WindTransportAuthenticator.noop()`，仅限隔离的可信内网。各 Server 副本配置相同的 `WIND_JOB_AUTH_TOKEN` 后，Worker、管理请求与 `GET /metrics`（Prometheus Text 0.0.4 运行指标）均需携带 `Authorization: Bearer <token>`。健康探测和允许来源的管理接口 OPTIONS 预检免验。Starter 配置 `wind.job.auth-token`，Console 在顶栏“访问令牌”中设置或清除。令牌仅保存在页面内存，刷新后需重新输入。凭证通过运行环境提供，跨网络传输应使用 HTTPS。
+未配置令牌与控制台账号时使用 `WindTransportAuthenticator.noop()`，仅限隔离的可信内网。各 Server 副本配置相同的 `WIND_JOB_AUTH_TOKEN` 后，Worker、管理请求与 `GET /metrics`（Prometheus Text 0.0.4 运行指标）均需携带 `Authorization: Bearer <token>`；若额外配置 `WIND_JOB_CONSOLE_USERS`，控制台可实现人机凭证分离的独立账号口令登录。健康探测、`GET /wind-job/api/v1/session`、`POST /wind-job/api/v1/session/login` 和允许来源的管理接口 OPTIONS 预检免验。Starter 配置 `wind.job.auth-token`；Console 自动弹出「璇玑 · 观星台」登录门禁，认证通过后签发仅保存在当前标签页 `sessionStorage` 的 8 小时短期无状态 HMAC 会话票据（仅限管理 API，强制绑定实名操作审计）。凭证通过运行环境提供，跨网络传输应使用 HTTPS。
 
 自定义鉴权或异常终态告警通道时，可将实现传给 `WindJobServerApplication.start(...)` 重载，在 Worker 与管理客户端配置同一凭证约定。Starter 优先使用自定义 `WindTransportAuthenticator` Bean。共享令牌不区分应用或角色，审计中的 `X-Operator` 仅表示请求声明的来源。
 
@@ -76,13 +78,15 @@ docker build -t wind-job-console:1.0.0-SNAPSHOT console
 
 ```yaml
 spring.application.name: order
+wind.job.namespace: dev
 wind.job.server-url: http://127.0.0.1:8080
 wind.job.capacity: 4
 wind.job.virtual-threads: true
+wind.job.log-capture-enabled: true
 wind.job.shutdown-await-timeout: 30s
 ```
 
-应用编码可用 `wind.job.app-code` 覆盖。Worker 可配置 `worker-id`、`heartbeat-interval`、`poll-wait`。多个进程不能共用同一个 Worker 标识，缺省时自动生成。管理客户端与 Worker 共用 `auth-token` 和 `connection-rotation-interval` 配置，各自轮换连接池。Starter 内置 `spring-configuration-metadata.json` 提供 IDE 提示。
+命名空间 `wind.job.namespace` 未显式配置时，优先取首个合法的 `spring.profiles.active`（如 `dev`、`sit`），无生效环境时回退为 `default`；应用编码可用 `wind.job.app-code` 覆盖。Worker 可配置 `worker-id`、`heartbeat-interval`、`poll-wait`、`log-capture-enabled`。多个进程不能共用同一个 Worker 标识，缺省时自动生成。管理客户端与 Worker 共用 `namespace`、`app-code`、`auth-token` 和 `connection-rotation-interval` 配置，各自轮换连接池。Starter 内置 `spring-configuration-metadata.json` 提供 IDE 提示。
 
 以 `getName()` 作为处理器名。下面的 Bean 按服务器可识别的时区和六段 Cron 创建两片作业，保留控制台后续改配。
 
@@ -168,7 +172,7 @@ public final class OrderSettleJob implements WindJob, WindCursorJobHandler<Order
 }
 ```
 
-非 Spring 应用可通过 `WindJobWorker.builder(serverUrl, appCode).handler(handler).build()` 创建 Worker，调用 `start()` 注册，退出时调用 `close()`。管理客户端使用 `new HttpWindJobClient(serverUrl, appCode)`。执行期间自动向 SLF4J MDC 绑定并恢复 `traceId`、`wind.job.jobCode`、`wind.job.runId` 与 `wind.job.shardIndex`。Logback 为可选日志后端，默认采集当前执行线程的日志，其他后端仍可执行任务。每次尝试最多保留 1,000 行、64 KiB，超限显示 `[TRUNCATED]`。
+非 Spring 应用可通过 `WindJobWorker.builder(serverUrl, appCode).namespace("dev").handler(handler).build()` 创建 Worker，调用 `start()` 注册，退出时调用 `close()`。管理客户端使用 `new HttpWindJobClient(serverUrl, "dev", appCode)`（双参构造默认 `default` 命名空间）。执行期间若类路径存在 `wind-tracer` / `wind-logging`，自动基于 JDK 25 `ScopedValue<WindTraceContext>` 绑定 32 位十六进制 `traceId` 与任务变量，并通过 `MaskingMessageConverter` 对采集日志自动脱敏（开放 `WindJobLogCollector` 与 `WindJobExecutionInterceptor` 拔插替换）；纯标准环境下自动回退 SLF4J MDC 与可选 Logback 采集。每次尝试最多保留 1,000 行、64 KiB，超限显示 `[TRUNCATED]`。
 
 默认每个分片使用独立虚拟线程。`virtualThreads(false)` 切换到固定平台线程池，`executor(executorService)` 优先使用调用方提供和关闭的执行器。三种方式都受 `capacity` 限制。Worker 构建时校验代码作业，内置 Cron 使用与 Server 相同的 Spring 解析器。业务 API 保持独立，Client 无 Netty 依赖。
 
@@ -187,7 +191,7 @@ Server 使用 Netty 4.2 HTTP 和受限的 JDK 25 虚拟线程。Worker 请求路
 - `complete` 在回收前仍匹配持有者和代次时采纳真实结果，已回收或已改派则返回 `409 LEASE_FENCED`。失联回收记为 `LOST`，排空超时主动归还记为 `WORKER_SHUTDOWN`。两者不消耗业务重试预算，广播分片不跨节点转移。
 - `TIMED_OUT` 表示执行超时，`CANCELLED` 表示主动取消。失联满租约时长，Worker 会自行停止。收到停止指令后先设置 `isStopRequested()`，一个心跳间隔后仍在执行才尝试中断线程。阻塞调用仍需设置业务超时。
 - 处理器或拦截器抛错时保存至多 2,048 字符的摘要及有界堆栈日志。普通异常按 `WindJobRetryPolicy` 退避，`WindJobNonRetryableException` 和 `Error` 不重试。`VirtualMachineError` 尽力回报后继续抛出。
-- 运行历史可按作业和状态组合筛选，例如 `GET /wind-job/api/v1/apps/order/runs?jobCode=report&status=FAILED`。终态运行从完成时起计留存期，分片、尝试和日志随运行一同清理。在途运行始终保留，操作审计从创建时起独立计时。
+- 运行历史可按任务关键字、标识和状态组合筛选，例如 `GET /wind-job/api/v1/namespaces/dev/apps/order/runs?keyword=report&status=FAILED`。终态运行从完成时起计留存期，分片、尝试和日志随运行一同清理。在途运行始终保留，操作审计从创建时起独立计时。
 - 手动触发和重跑的请求号随对应运行记录保留。记录仍在时可用同一请求号重试。记录清理后复用请求号可能再次执行，须先核实业务结果。省略请求号每次独立受理。
 - `jobs.rerun(runId, RerunScope.UNSUCCEEDED, requestId)` 只重跑未成功分片（`FAILED`、`CANCELLED`），保留原输入、计划时间、分片编号和总数。源运行已清理时返回 404。广播局部重跑要求原目标仍在线且支持处理器，否则返回 `409 CONFLICT`。全量广播重跑（`RerunScope.ALL`）按当前在线节点重新规划。
 - 可执行示例见 [处理器与游标](tests/src/test/java/com/wind/job/tests/WorkerEndToEndTests.java)、[Spring 装配](tests/src/test/java/com/wind/job/tests/SpringBootStarterTests.java) 和 [多副本与租约故障](tests/src/test/java/com/wind/job/tests/LeaseProtocolTests.java)。

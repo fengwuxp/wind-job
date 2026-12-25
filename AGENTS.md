@@ -18,8 +18,8 @@
 
 ## 必须保持的调度语义
 
-- Job、JobRun、ShardTask、TaskAttempt 各有身份；重试不改写历史，重跑生成新 Run。
-- 触发防重依赖条件更新加唯一键。手动触发和重跑在对应运行记录保留期间按应用、作业、操作类型和 `requestId` 防重。重跑须锁定仍存在的源运行。局部重跑保留 `FAILED` 与 `CANCELLED` 的原切片。全量广播重新采样在线目标，局部广播原目标离线时拒绝重投。
+- 任务按 `namespace → appCode → jobCode` 三级正交隔离（缺省命名空间为 `default`），Job、JobRun、ShardTask、TaskAttempt 各有身份；重试不改写历史，重跑生成新 Run。
+- 触发防重依赖条件更新加唯一键。手动触发和重跑在对应运行记录保留期间按命名空间、应用、任务、操作类型和 `requestId` 防重。重跑须锁定仍存在的源运行。局部重跑保留 `FAILED` 与 `CANCELLED` 的原切片。全量广播重新采样同一 `(namespace, appCode)` 在线目标，局部广播原目标离线时拒绝重投。
 - 历史清理只处理超过留存期的终态运行及所属明细，审计按创建时间独立过期。多副本分批取锁、跳过已锁记录，每批独立提交。
 - 领取先按集群和运行配额分配。非广播分片滞留满两个探测周期才允许用剩余槽位补领。多 Server 并发执行任一循环都必须安全。
 - 租约至少覆盖三个心跳周期。每次注册重置 `heartbeat_seq`，旧序号只返回各尝试标识对应的指令。未确认、未上报的领取经过两个心跳周期方可按孤儿收回，不扣预算。
@@ -31,11 +31,11 @@
 ## 通信与执行
 
 - Server 的 Netty 4.2 EventLoop 不等待 JDBC、业务处理或长轮询结果。请求在受限虚拟线程中执行，过载返回 `503 SERVER_BUSY`。禁止使用已过时的网络 API。
-- `tryClaim` 只执行一次短事务。`WindJobLongPollBroker` 按应用和处理器等待提交后的唤醒。每个请求挂起时不占线程、不查库，副本只在有等待者时每轮合并探测一次。断连取消等待，关停以空列表结清挂起请求。
+- `tryClaim` 只执行一次短事务。`WindJobLongPollBroker` 按 `(namespace, appCode, handlerName)` 等待提交后的唤醒。每个请求挂起时不占线程、不查库，副本只在有等待者时每轮合并探测一次。断连取消等待，关停以空列表结清挂起请求。
 - Client 使用 JDK HttpClient，保持零 Netty 依赖。默认三分钟轮换连接池，通信失败或 5xx 切换地址。静态配置和首次明确拒绝同步失败，暂时不可达时后台退避注册。
 - Worker 按 `ShardAttemptDirective.attemptId` 匹配指令。失联满租约时长本地自围栏。先协作停止，一个心跳间隔后仍未退出才中断一次。线程绑定与解绑必须互斥。
-- 分片默认运行于虚拟线程，所有执行器均受 `capacity` 限制。外部执行器由调用方关闭。执行线程通过最外层 `TraceLogInterceptor` 绑定并逐键精确恢复 MDC（`traceId`、`wind.job.jobCode`、`wind.job.runId`、`wind.job.shardIndex`）。捕获处理器与拦截器的 Throwable，保存摘要和尝试日志。Error 与明确不可重试异常禁止重试，VirtualMachineError 尽力回报后继续抛出。
-- `GET /metrics` 仅接受 `GET`，支持配置独立只读指标令牌或复用主鉴权令牌，指标标签严禁包含 `appCode`、`jobCode`、`runId`、`workerId` 等高基数标识。业务状态计数与 `RUN_FAILED`、`ATTEMPT_LOST` 告警仅在事务提交后更新或进入有界非阻塞队列，外部通知阻塞、异常或脱敏日志不得影响调度事务或泄露 Webhook 查询凭证。
+- 分片默认运行于虚拟线程，所有执行器均受 `capacity` 限制。外部执行器由调用方关闭。执行线程优先通过可选 `wind-tracer`（JDK 25 `ScopedValue<WindTraceContext>`）绑定 32 位十六进制 `traceId` 与任务上下文变量（未启用 Wind MDC 适配时回退标准 SLF4J MDC 逐键恢复），通过公开 `WindJobLogCollector` SPI（可选对接 `wind-logging` 的 `MaskingMessageConverter` 脱敏与 `MiddlewareTagTurboFilter` 分流，支持开关关闭）采集有界尝试日志。捕获处理器与拦截器的 Throwable，保存摘要和尝试日志。Error 与明确不可重试异常禁止重试，VirtualMachineError 尽力回报后继续抛出。
+- `GET /metrics` 仅接受 `GET`，支持配置独立只读指标令牌或复用主鉴权令牌，指标标签严禁包含 `namespace`、`appCode`、`jobCode`、`runId`、`workerId` 等动态标识。控制台支持免建用户表的三态会话门禁（`WIND_JOB_CONSOLE_USERS` 签发仅限管理 API 的无状态短期 HMAC 票据并强制绑定审计 `operator`）。业务状态计数与 `RUN_FAILED`、`ATTEMPT_LOST` 告警仅在事务提交后更新或进入有界非阻塞队列，外部通知阻塞、异常或脱敏日志不得影响调度事务或泄露 Webhook 查询凭证。
 
 ## Java/Wind 约规
 
